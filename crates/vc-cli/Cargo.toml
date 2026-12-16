@@ -1,0 +1,11 @@
+[package]
+name = "vc-cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vc-core = { path = "../vc-core" }

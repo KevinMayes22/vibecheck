@@ -1,7 +1,7 @@
 ---
 id: VC-01
 title: Workspace skeleton: cargo workspace, Tauri v2 + React/TS/Vite/Tailwind, CI
-status: todo
+status: review
 milestone: M0
 model: claude-sonnet-5-5
 effort: medium
@@ -27,3 +27,5 @@ An empty but buildable repo every other ticket can land in.
 
 ## Log
 - 2026-12-16 created.
+- 2026-12-16 built on agent/vc-01-workspace-skeleton: cargo workspace (vc-core, vc-cli, src-tauri crate `vibecheck`), Tauri 2.13 + React 19/TS strict/Vite 8/Tailwind 4/Zustand/Lucide/Vitest 5 with pnpm 11, CI, rust-toolchain/rustfmt/clippy config, CLAUDE.md, placeholder icons (generated; VC-22 replaces).
+- 2026-12-16 gates: cargo fmt OK; clippy -D warnings OK; cargo test 2 passed (vc-core); pnpm build OK; pnpm test 1 passed; `pnpm tauri build --debug --no-bundle` OK; launched vibecheck.exe, window title "VibeCheck", then closed it. `pnpm tauri dev` not run separately (same binary, devUrl 1420 configured).

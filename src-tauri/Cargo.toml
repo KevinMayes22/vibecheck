@@ -1,0 +1,20 @@
+[package]
+name = "vibecheck"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Local AI semantic search for music libraries"
+
+[lints]
+workspace = true
+
+[lib]
+name = "vibecheck_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+vc-core = { path = "../crates/vc-core" }

@@ -2,3 +2,9 @@
 target/
 node_modules/
 *.onnx
+dist/
+src-tauri/gen/
+tools/.venv/
+models/
+*.log
+.DS_Store

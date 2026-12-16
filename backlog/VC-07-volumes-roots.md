@@ -27,3 +27,4 @@ Library roots survive drive-letter changes and unplugging; nesting rules prevent
 
 ## Log
 - 2026-12-16 created.
+- 2026-12-16 coordinator (VC-05 review F3/F4): (a) headless songs — groups.main_audio_id ON DELETE SET NULL can leave a song with no embedded Main; when regrouping, demote/re-embed or delete such groups keeping the star. (b) group pack/name is last-writer-wins when identical audio lives in two packs; make it deterministic (e.g. derive from preferred_location, or keep the existing value while its source remains). Coordinate with VC-09.

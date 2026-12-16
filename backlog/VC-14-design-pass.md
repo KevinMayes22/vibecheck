@@ -23,3 +23,4 @@ A distinctive dark studio direction the owner approves before UI build starts.
 
 ## Log
 - 2026-12-16 created.
+- 2026-12-16 coordinator: owner reviewed the mocks and **approved 'tape-box shelf' as is**; per-window scores for the splice strip added to VC-08/VC-18; <1024 px column drop OK; PRODUCT.md inferred facts confirmed (used beside Premiere/Resolve/Reaper in a dim room; full keyboard + WCAG AA). Declined the optional impeccable self-update for now.

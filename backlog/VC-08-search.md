@@ -35,3 +35,4 @@ Fast, correct ranking over all window vectors in RAM, returning one row per song
 - 2026-12-16 created.
 - 2026-12-16 coordinator: added songs/take groups, pack and kind filters after surveying the owner's library.
 - 2026-12-16 coordinator (VC-05 review F7): add an #[ignore] benchmark loading 1.2M float16 window rows via store::load_embedding_matrix; report load time and memory; consider cache_size/mmap_size for the load.
+- 2026-12-16 coordinator: owner approved VC-14 splice-strip player timeline → search must also return a **per-window match score for the playing track** (every stored window: start_sec + score for the current query), cheap since all window vectors are stored. Expose it as an API VC-13/VC-18 can call for the now-playing track.

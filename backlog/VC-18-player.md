@@ -30,3 +30,5 @@ Instant auditioning and getting the winner into a DAW.
 
 ## Log
 - 2026-12-16 created.
+- 2026-12-16 coordinator: owner approved VC-14 direction. Build the player timeline as the **splice strip** in docs/design/DESIGN.md, fed by VC-08's per-window scores for the playing track. Below 1024 px the results table drops Rank/Kind/Best (owner approved).
+- 2026-12-16 coordinator (VC-14 review M1/L4): splice strip segments are positioned and sized by start_sec/len_sec over the track duration (gaps or stretched segments when the 24-cap applies; single segment for short clips), not equal-width flex — update docs/design/DESIGN.md:332-339 accordingly. Add 'Extract to…' and 'from start' to the player bar spec incl. < 1024 px behaviour.

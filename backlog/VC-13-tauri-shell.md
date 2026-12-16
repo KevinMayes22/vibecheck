@@ -34,3 +34,4 @@ Wire the engine into the app with typed commands/events; frontend gets a generat
 
 ## Log
 - 2026-12-16 created.
+- 2026-12-16 coordinator (VC-14 review): CSP must allow `font-src 'self'` (Archivo woff2 served as assets). Third-party notices in the installer must include the Archivo OFL (src/styles/fonts/OFL.txt).

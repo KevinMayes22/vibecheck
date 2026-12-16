@@ -30,3 +30,4 @@ Prove the Rust-native design: Rust produces the same embeddings as the Python re
 
 ## Log
 - 2026-12-16 created.
+- 2026-12-16 coordinator (VC-03 review): test decoded lengths against fixtures/golden index.json `native_frames` (symphonia `enable_gapless` for MP3, M4A edit list / AAC priming); tokenizer.json enables BatchLongest padding and the text graph has no attention_mask — use single `encode` or `with_padding(None)`, enforce 512 tokens yourself; guard the resampler against odd rates (huge filters) and zero-length input. ONNX outputs are not L2-normalised; goldens are.

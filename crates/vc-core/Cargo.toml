@@ -9,9 +9,12 @@ workspace = true
 
 [dependencies]
 crc32fast = "1.5.6"
+half = "2.7.1"
 lofty = "0.26.0"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 symphonia = { version = "0.6.1", features = ["all"] }
 thiserror = "2.0.21"
 
 [dev-dependencies]
 hound = "3.5.1"
+tempfile = "3.27.0"

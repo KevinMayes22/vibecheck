@@ -1,7 +1,7 @@
 ---
 id: VC-04
 title: Rust CLAP feature extractor + ort inference parity (GO/NO-GO)
-status: review
+status: done
 milestone: M0
 model: claude-opus-5-5
 effort: xhigh
@@ -75,3 +75,4 @@ Prove the Rust-native design: Rust produces the same embeddings as the Python re
   of both sides (no version changes). Gates on the merged tree: fmt ok; clippy -D warnings ok; cargo test --workspace
   = 165 unit (+1 ignored, VC-07's) + 19 audio + 14 parity + 3 ignored GPU (DirectML 2/2 rerun locally: pass);
   pnpm build ok; pnpm test 1/1.
+- 2026-12-16 coordinator: Opus review confirmed **GO**, MERGE WITH FOLLOW-UPS (numbers reproduced). Gates re-run on merged main (165 + 19 + 14 parity). Merged. Test hardening (S1 skip-on-incomplete-models, S2 tokenizer fixture for CI, id validation, query length cap, low-rate resample guard, CI ort cache) done as follow-up branch agent/vc-04-followups.

@@ -25,3 +25,4 @@ An installer the owner can hand to friends.
 ## Log
 - 2026-12-16 created.
 - 2026-12-16 coordinator: third-party notices must list symphonia (MPL-2.0), lofty (MIT/Apache-2.0) and Archivo (OFL).
+- 2026-12-16 coordinator (VC-04 review): ship DirectML.dll 1.15.4 (from target/<profile>/) next to vibecheck.exe plus app-local msvcp140.dll, msvcp140_1.dll, vcruntime140.dll, vcruntime140_1.dll (per-user installer can't run the VC++ redist). Consider /DELAYLOAD:DirectML.dll so the app starts on CPU if it is missing. Re-run dumpbin /dependents on the real vibecheck.exe. Third-party notices: ONNX Runtime ThirdPartyNotices (protobuf, abseil… statically linked), DirectML redistributable licence, tokenizers/onig/esaxx.

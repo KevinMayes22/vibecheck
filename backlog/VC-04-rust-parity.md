@@ -31,3 +31,4 @@ Prove the Rust-native design: Rust produces the same embeddings as the Python re
 ## Log
 - 2026-12-16 created.
 - 2026-12-16 coordinator (VC-03 review): test decoded lengths against fixtures/golden index.json `native_frames` (symphonia `enable_gapless` for MP3, M4A edit list / AAC priming); tokenizer.json enables BatchLongest padding and the text graph has no attention_mask — use single `encode` or `with_padding(None)`, enforce 512 tokens yourself; guard the resampler against odd rates (huge filters) and zero-length input. ONNX outputs are not L2-normalised; goldens are.
+- 2026-12-16 coordinator (VC-06 review): VC-04 owns fitting windows to the model input (exact / repeatpad <10 s / head-crop 10–15 s whole clip, target from preprocessor nb_max_samples). Replace vc-core audio/resample.rs with VC-03's spec'd resample_poly (Kaiser β=5, half_len=10·max(up,down), n_out=ceil) — VC-06's own resampler (β=10, 32 zc) won't match goldens; keep the single swap point.

@@ -24,3 +24,4 @@ An installer the owner can hand to friends.
 
 ## Log
 - 2026-12-16 created.
+- 2026-12-16 coordinator: third-party notices must list symphonia (MPL-2.0), lofty (MIT/Apache-2.0) and Archivo (OFL).

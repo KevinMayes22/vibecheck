@@ -11,9 +11,530 @@
   },
   "sample_rate": 48000,
   "window_rule": {
-    "crop_10_15s": "head",
-    "tail": "drop",
-    "status": "provisional, owned by VC-06 (tools/FEATURES.md section 2)"
+    "source": "docs/PLAN.md section 4 (settled, VC-06 review 2026-12-16); tools/FEATURES.md section 2",
+    "short_clip": "n <= 720000 (15 s): one window = whole clip, start 0",
+    "grid": "n > 720000: full 480000-sample windows at k * 480000 while k * 480000 + 480000 <= n",
+    "tail": "remainder r = n - (last_start + 480000); r >= 240000 (5 s): one more full window at n - 480000; else drop",
+    "cap": "more than 24 windows (tail included): 24 full windows at floor((n - 480000) * i / 23), i = 0..23",
+    "fit": "VC-04: len == 480000 exact | len < 480000 repeatpad | 480000 < len <= 720000 head crop [0, 480000)",
+    "status": "settled",
+    "cases": [
+      {
+        "n": 33600,
+        "windows": [
+          [
+            0,
+            33600
+          ]
+        ]
+      },
+      {
+        "n": 720000,
+        "windows": [
+          [
+            0,
+            720000
+          ]
+        ]
+      },
+      {
+        "n": 720001,
+        "windows": [
+          [
+            0,
+            480000
+          ],
+          [
+            240001,
+            480000
+          ]
+        ]
+      },
+      {
+        "n": 960000,
+        "windows": [
+          [
+            0,
+            480000
+          ],
+          [
+            480000,
+            480000
+          ]
+        ]
+      },
+      {
+        "n": 1199999,
+        "windows": [
+          [
+            0,
+            480000
+          ],
+          [
+            480000,
+            480000
+          ]
+        ]
+      },
+      {
+        "n": 1200000,
+        "windows": [
+          [
+            0,
+            480000
+          ],
+          [
+            480000,
+            480000
+          ],
+          [
+            720000,
+            480000
+          ]
+        ]
+      },
+      {
+        "n": 3600000,
+        "windows": [
+          [
+            0,
+            480000
+          ],
+          [
+            480000,
+            480000
+          ],
+          [
+            960000,
+            480000
+          ],
+          [
+            1440000,
+            480000
+          ],
+          [
+            1920000,
+            480000
+          ],
+          [
+            2400000,
+            480000
+          ],
+          [
+            2880000,
+            480000
+          ],
+          [
+            3120000,
+            480000
+          ]
+        ]
+      },
+      {
+        "n": 11520000,
+        "windows": [
+          [
+            0,
+            480000
+          ],
+          [
+            480000,
+            480000
+          ],
+          [
+            960000,
+            480000
+          ],
+          [
+            1440000,
+            480000
+          ],
+          [
+            1920000,
+            480000
+          ],
+          [
+            2400000,
+            480000
+          ],
+          [
+            2880000,
+            480000
+          ],
+          [
+            3360000,
+            480000
+          ],
+          [
+            3840000,
+            480000
+          ],
+          [
+            4320000,
+            480000
+          ],
+          [
+            4800000,
+            480000
+          ],
+          [
+            5280000,
+            480000
+          ],
+          [
+            5760000,
+            480000
+          ],
+          [
+            6240000,
+            480000
+          ],
+          [
+            6720000,
+            480000
+          ],
+          [
+            7200000,
+            480000
+          ],
+          [
+            7680000,
+            480000
+          ],
+          [
+            8160000,
+            480000
+          ],
+          [
+            8640000,
+            480000
+          ],
+          [
+            9120000,
+            480000
+          ],
+          [
+            9600000,
+            480000
+          ],
+          [
+            10080000,
+            480000
+          ],
+          [
+            10560000,
+            480000
+          ],
+          [
+            11040000,
+            480000
+          ]
+        ]
+      },
+      {
+        "n": 11759999,
+        "windows": [
+          [
+            0,
+            480000
+          ],
+          [
+            480000,
+            480000
+          ],
+          [
+            960000,
+            480000
+          ],
+          [
+            1440000,
+            480000
+          ],
+          [
+            1920000,
+            480000
+          ],
+          [
+            2400000,
+            480000
+          ],
+          [
+            2880000,
+            480000
+          ],
+          [
+            3360000,
+            480000
+          ],
+          [
+            3840000,
+            480000
+          ],
+          [
+            4320000,
+            480000
+          ],
+          [
+            4800000,
+            480000
+          ],
+          [
+            5280000,
+            480000
+          ],
+          [
+            5760000,
+            480000
+          ],
+          [
+            6240000,
+            480000
+          ],
+          [
+            6720000,
+            480000
+          ],
+          [
+            7200000,
+            480000
+          ],
+          [
+            7680000,
+            480000
+          ],
+          [
+            8160000,
+            480000
+          ],
+          [
+            8640000,
+            480000
+          ],
+          [
+            9120000,
+            480000
+          ],
+          [
+            9600000,
+            480000
+          ],
+          [
+            10080000,
+            480000
+          ],
+          [
+            10560000,
+            480000
+          ],
+          [
+            11040000,
+            480000
+          ]
+        ]
+      },
+      {
+        "n": 11760000,
+        "windows": [
+          [
+            0,
+            480000
+          ],
+          [
+            490434,
+            480000
+          ],
+          [
+            980869,
+            480000
+          ],
+          [
+            1471304,
+            480000
+          ],
+          [
+            1961739,
+            480000
+          ],
+          [
+            2452173,
+            480000
+          ],
+          [
+            2942608,
+            480000
+          ],
+          [
+            3433043,
+            480000
+          ],
+          [
+            3923478,
+            480000
+          ],
+          [
+            4413913,
+            480000
+          ],
+          [
+            4904347,
+            480000
+          ],
+          [
+            5394782,
+            480000
+          ],
+          [
+            5885217,
+            480000
+          ],
+          [
+            6375652,
+            480000
+          ],
+          [
+            6866086,
+            480000
+          ],
+          [
+            7356521,
+            480000
+          ],
+          [
+            7846956,
+            480000
+          ],
+          [
+            8337391,
+            480000
+          ],
+          [
+            8827826,
+            480000
+          ],
+          [
+            9318260,
+            480000
+          ],
+          [
+            9808695,
+            480000
+          ],
+          [
+            10299130,
+            480000
+          ],
+          [
+            10789565,
+            480000
+          ],
+          [
+            11280000,
+            480000
+          ]
+        ]
+      },
+      {
+        "n": 172800000,
+        "windows": [
+          [
+            0,
+            480000
+          ],
+          [
+            7492173,
+            480000
+          ],
+          [
+            14984347,
+            480000
+          ],
+          [
+            22476521,
+            480000
+          ],
+          [
+            29968695,
+            480000
+          ],
+          [
+            37460869,
+            480000
+          ],
+          [
+            44953043,
+            480000
+          ],
+          [
+            52445217,
+            480000
+          ],
+          [
+            59937391,
+            480000
+          ],
+          [
+            67429565,
+            480000
+          ],
+          [
+            74921739,
+            480000
+          ],
+          [
+            82413913,
+            480000
+          ],
+          [
+            89906086,
+            480000
+          ],
+          [
+            97398260,
+            480000
+          ],
+          [
+            104890434,
+            480000
+          ],
+          [
+            112382608,
+            480000
+          ],
+          [
+            119874782,
+            480000
+          ],
+          [
+            127366956,
+            480000
+          ],
+          [
+            134859130,
+            480000
+          ],
+          [
+            142351304,
+            480000
+          ],
+          [
+            149843478,
+            480000
+          ],
+          [
+            157335652,
+            480000
+          ],
+          [
+            164827826,
+            480000
+          ],
+          [
+            172320000,
+            480000
+          ]
+        ]
+      }
+    ]
   },
   "feature_shape": [
     1,
@@ -100,7 +621,7 @@
       "onnx": "xenova-clap-htsat-unfused",
       "audio_cos": {
         "min": 0.9999999998435348,
-        "mean": 0.9999999999741048,
+        "mean": 0.9999999999751225,
         "max": 0.9999999999970756
       },
       "text_cos": {
@@ -111,7 +632,7 @@
       "onnx_batch1_vs_batchN_cos": 1.0000000000000002,
       "onnx_raw_norm_audio": {
         "min": 3.8071322441101074,
-        "mean": 4.793586730957031,
+        "mean": 4.806374549865723,
         "max": 5.527536869049072
       },
       "templated_query_top_window": {
@@ -131,7 +652,7 @@
       "onnx": "larger_clap_general",
       "audio_cos": {
         "min": 0.9999999998811872,
-        "mean": 0.9999999999759857,
+        "mean": 0.999999999976581,
         "max": 0.9999999999919851
       },
       "text_cos": {
@@ -142,7 +663,7 @@
       "onnx_batch1_vs_batchN_cos": 0.9999999999999998,
       "onnx_raw_norm_audio": {
         "min": 6.4554762840271,
-        "mean": 8.836332321166992,
+        "mean": 8.855180740356445,
         "max": 10.102025032043457
       },
       "templated_query_top_window": {
@@ -481,6 +1002,19 @@
       "index": 14
     },
     {
+      "id": "orchestra_75s_mono_44k1#7",
+      "source": "orchestra_75s_mono_44k1",
+      "start": 3120000,
+      "length": 480000,
+      "synthetic": false,
+      "start_s": 65.0,
+      "extractor_path": "exact",
+      "fed_offset": 0,
+      "fed_length": 480000,
+      "mel_ref_vs_hf_max_abs_db": 0.0,
+      "index": 15
+    },
+    {
       "id": "synth_hiphop_20s_stereo_48k#0",
       "source": "synth_hiphop_20s_stereo_48k",
       "start": 0,
@@ -491,7 +1025,7 @@
       "fed_offset": 0,
       "fed_length": 480000,
       "mel_ref_vs_hf_max_abs_db": 0.0,
-      "index": 15,
+      "index": 16,
       "samples_file": "samples/synth_hiphop_20s_stereo_48k_w0.npy",
       "mel_file": "mel/synth_hiphop_20s_stereo_48k_w0.npy"
     },
@@ -506,7 +1040,7 @@
       "fed_offset": 0,
       "fed_length": 480000,
       "mel_ref_vs_hf_max_abs_db": 0.0,
-      "index": 16
+      "index": 17
     },
     {
       "id": "synth_hiphop_6s_mono_44k1_16bit#0",
@@ -519,7 +1053,7 @@
       "fed_offset": 0,
       "fed_length": 288000,
       "mel_ref_vs_hf_max_abs_db": 0.0,
-      "index": 17,
+      "index": 18,
       "samples_file": "samples/synth_hiphop_6s_mono_44k1_16bit_w0.npy",
       "mel_file": "mel/synth_hiphop_6s_mono_44k1_16bit_w0.npy"
     },
@@ -529,13 +1063,13 @@
       "start": 3360000,
       "length": 240000,
       "synthetic": true,
-      "note": "PLAN windows drop the < 10 s tail; this case exercises repeatpad on over-range audio",
+      "note": "the last 5 s of the over-range MP3 as a 5 s whole clip (<= 15 s: one window), fitted by repeatpad; the real 75 s file covers this tail with the end-aligned window #7",
       "start_s": 70.0,
       "extractor_path": "repeatpad",
       "fed_offset": 0,
       "fed_length": 240000,
       "mel_ref_vs_hf_max_abs_db": 0.0,
-      "index": 18,
+      "index": 19,
       "samples_file": "samples/synthetic_orchestra_75s_tail_5s.npy",
       "mel_file": "mel/synthetic_orchestra_75s_tail_5s.npy"
     },
@@ -545,13 +1079,13 @@
       "start": 0,
       "length": 576000,
       "synthetic": true,
-      "note": "the first 12 s of the 20 s FLAC: a 10-15 s whole-clip window, cut to 10 s at fed_offset by WINDOW_RULE.crop_10_15s (provisional, VC-06)",
+      "note": "the first 12 s of the 20 s FLAC as a 12 s whole clip (<= 15 s: one window), fitted by head crop to [0, 480000)",
       "start_s": 0.0,
-      "extractor_path": "crop",
+      "extractor_path": "head_crop",
       "fed_offset": 0,
       "fed_length": 480000,
       "mel_ref_vs_hf_max_abs_db": 0.0,
-      "index": 19,
+      "index": 20,
       "mel_file": "mel/ambient_pad_20s_mono_48k_16bit_w0.npy",
       "samples_pieces": [
         {
@@ -572,13 +1106,13 @@
       "start": 0,
       "length": 33600,
       "synthetic": true,
-      "note": "repeatpad: 14 repeats + 9600 zeros",
+      "note": "0.7 s whole clip, repeatpad: 14 repeats + 9600 zeros",
       "start_s": 0.0,
       "extractor_path": "repeatpad",
       "fed_offset": 0,
       "fed_length": 33600,
       "mel_ref_vs_hf_max_abs_db": 0.0,
-      "index": 20,
+      "index": 21,
       "samples_file": "samples/synthetic_ambient_pad_20s_head_0.7s.npy",
       "mel_file": "mel/synthetic_ambient_pad_20s_head_0.7s.npy"
     }

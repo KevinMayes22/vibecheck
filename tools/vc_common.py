@@ -36,6 +36,7 @@ SAMPLE_RATE = 48_000
 WINDOW_SAMPLES = 10 * SAMPLE_RATE  # 480000, the extractor's max_length
 SHORT_CLIP_MAX_SAMPLES = 15 * SAMPLE_RATE  # PLAN section 4: <= 15 s is one whole-clip window
 STRIDE_SAMPLES = 10 * SAMPLE_RATE
+MIN_TAIL_SAMPLES = 5 * SAMPLE_RATE  # PLAN section 4: a remainder >= 5 s gets one end-aligned full window
 MAX_WINDOWS = 24
 
 # Fixtures that are deliberately undecodable (see fixtures/audio/SOURCES.md).

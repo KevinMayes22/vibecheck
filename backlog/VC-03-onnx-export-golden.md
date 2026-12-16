@@ -67,3 +67,10 @@ ONNX audio/text encoders for both candidate models, plus golden reference output
   gets mel_file (deduped onto w0) + samples_pieces. scipy/tokenizers/huggingface-hub pinned in pyproject (re-locked; scipy
   1.15.3 for all Pythons).
 - 2026-12-16 coordinator (VC-06 review windowing ruling, PLAN §4): fix round 2 — update FEATURES.md §2 and golden.py: ≤15 s whole clip (head-crop 10–15 s stays, done in model input fitting); >15 s full windows on the 10 s grid + one end-aligned full window if remainder ≥ 5 s, else drop; cap 24 at floor((n−W)·i/23). Regenerate (orchestra_75s gains an exact window at 65 s; synthetic tail_5s becomes a short-whole-clip repeatpad case).
+- 2026-12-16 builder (fix round 2): merged main. WINDOW_RULE = the settled PLAN §4 rule (whole clip ≤ 15 s; grid + one
+  end-aligned full window if remainder ≥ 5 s, else drop; > 24 → floor((n−W)·i/23)); plan_windows checked against 11
+  hand-computed cases (recorded in index.json window_rule.cases, incl. 15 s ± 1 sample, 5 s remainder ± 1, 240/245 s, 1 h).
+  Fit path "crop" renamed "head_crop" (now settled). FEATURES.md §2 rewritten: settled, VC-06 = starts/lengths, VC-04 =
+  fit to model input. Goldens regenerated for both models: 22 windows (orchestra_75s #7 exact at 65 s; tail_5s is now a
+  5 s whole-clip repeatpad case); 94/94 checks; 19.66 MB; byte-identical across two runs; stdout redirected to a file.
+  Stored samples/mels unchanged (the new #7 has embeddings only). Deleted models/larger_clap_music (probe uses PyTorch).

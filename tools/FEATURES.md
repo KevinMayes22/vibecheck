@@ -3,7 +3,7 @@
 This is the exact behaviour of the reference pipeline used to build `fixtures/golden/` (`tools/golden.py`).
 It was **verified, not just described**: `golden.py` contains an independent numpy implementation of steps 3–4 below
 (`mel_reference`) and asserts it equals the HF `ClapFeatureExtractor` output for every golden window. The max abs
-difference is **0.0 dB** on all 21 windows. The resampler in step 1 is asserted equal to `scipy.signal.resample_poly`
+difference is **0.0 dB** on all 22 windows. The resampler in step 1 is asserted equal to `scipy.signal.resample_poly`
 (max abs diff ≤ 6e-8).
 
 Reference versions: transformers 5.20.2, torch 2.14.1+cpu, onnxruntime 1.23.2, numpy 2.2.6, tokenizers 0.23.3,
@@ -51,32 +51,50 @@ Samples outside `x` count as zero (no edge padding or reflection). The output is
   `480000 // 0` (division by zero). The decode step must turn an empty or all-dropped signal into a **decode error**
   (the file is skipped and reported), so no zero-length window ever reaches the extractor.
 
-## 2. Windows (PLAN section 4) and how each one is fed
+## 2. Windows (PLAN section 4, settled) and how each one is fed
 
-PLAN section 4 settles the 10 s window, "≤ 15 s is one whole-clip window" and the cap of 24. Three details below are
-**provisional windowing decisions owned by VC-06** (under review there now), marked *provisional*: the crop of
-10–15 s clips, the < 10 s tail, and how the cap picks windows. The goldens encode the current choices, so **if VC-06
-decides differently, the goldens must be regenerated** (and VC-04 tests that hard-code window counts or ids updated):
-`windows[]`, the audio embedding rows and, for a different crop, the 12 s case's mel all change. The rule lives in one
-place, `WINDOW_RULE` in `tools/golden.py` (`{"crop_10_15s": "head" | "centre", "tail": "drop" | "end_aligned"}`):
-change that one line and rerun `golden.py`. `index.json` → `window_rule` records the rule the files were built with.
+The rule is **settled** in PLAN section 4 (coordinator ruling from the VC-06 review, 2026-12-16). It has two parts with
+different owners:
+- **VC-06 (`vc-core` audio windowing) produces the windows**: start and length in 48 kHz samples. A window is either
+  a full 10 s window or a whole clip up to 15 s long (so it can be shorter *or longer* than 10 s).
+- **VC-04 (model layer) fits each window to the 10 s model input** (`nb_max_samples = 480000` from
+  `preprocessor_config.json`): exact, repeatpad or head crop (table below). VC-06 never pads or crops.
 
-Let `n` be the 48 kHz mono length.
-- `n <= 720000` (≤ 15 s): one window, the whole clip, `start = 0`.
-- Otherwise: full 10 s windows at `start = k * 480000` for `k = 0 .. (n - 480000) / 480000` (integer division).
-  *Provisional* (`tail: "drop"`): a trailing remainder shorter than 10 s is **dropped** (`"end_aligned"` would add one
-  full window ending at `n`). *Provisional* cap: keep `round(linspace(0, count-1, 24))` of the window starts. No fixture
-  reaches the cap, so the goldens do not pin it. The `synthetic:orchestra_75s_tail_5s` case feeds a short tail through
-  repeatpad, whatever the tail rule.
+`golden.py` implements the two parts as `plan_windows` and `extractor_input`. `WINDOW_RULE` in `golden.py` states the
+rule in words and `index.json` → `window_rule` records it, with `status: "settled"` and `cases`: hand-computed
+`{n, windows: [[start, length], ...]}` edge cases that `golden.py` checks `plan_windows` against (useful as VC-06 and
+VC-04 unit-test vectors).
 
+### Window starts and lengths (VC-06)
+Let `n` be the 48 kHz mono length (`n > 0`; section 1) and `W = 480000` (10 s).
+1. `n <= 720000` (≤ 15 s): **one window = the whole clip**, `start = 0`, `length = n`.
+2. `n > 720000`: full windows (`length = W`) on the 10 s grid while they fit: `start = k * 480000` for
+   `k = 0 .. (n - W) / 480000` (integer division). Let `r = n - (last_start + W)` be the uncovered remainder.
+   If `r >= 240000` (≥ 5 s), add **one more full window aligned to the track end**, `start = n - W` (it overlaps the
+   previous window). Otherwise the remainder is **dropped**.
+3. If step 2 gives **more than 24** windows (the end-aligned one counts), use instead exactly 24 full windows at
+   `start_i = floor((n - W) * i / 23)`, `i = 0..23` (integer arithmetic; the first starts at 0, the last ends at `n`).
+
+Every window of a clip longer than 15 s is exactly `W` samples. Examples (also in `cases`): 15 s → `[0, 720000)`;
+15 s + 1 sample → `0` and `240001`; 20 s → `0, 480000`; 24.99998 s (remainder 239999) → `0, 480000`; 25 s → `0, 480000,
+720000`; 75 s → `0, 10, …, 60 s` + `65 s`; 240 s → 24 grid windows (no cap); 245 s → 25 → capped.
+
+On the golden fixtures: the 6 s and 8 s files are whole clips (repeatpad); the four 20 s files get two exact windows
+each (remainder 0); `orchestra_75s_mono_44k1` gets 7 grid windows + the end-aligned window `#7` at 65 s
+(`start 3120000`). No real fixture reaches the cap or a dropped remainder; `cases` cover them. The three synthetic
+windows are cut-outs used as whole clips: `synthetic:orchestra_75s_tail_5s` (the last 5 s of the over-range MP3 as a
+5 s clip → repeatpad), `synthetic:ambient_pad_20s_head_12s` (12 s clip → head crop) and
+`synthetic:ambient_pad_20s_head_0.7s` (0.7 s clip → repeatpad, many repeats).
+
+### Fitting a window to the model input (VC-04)
 Each window's samples `w` (float32) go to the extractor as follows (`extractor_path`, `fed_offset`, `fed_length` in
-`index.json`):
+`index.json`; `fed_offset` is always 0 under this rule):
 
 | Window length | Path | What happens |
 |---|---|---|
-| `len(w) == 480000` | `exact` | Used as is. Every > 15 s window takes this path, so **no randomness, padding or cropping**. |
+| `len(w) == 480000` | `exact` | Used as is. Every window of a > 15 s clip takes this path, so **no randomness, padding or cropping**. |
 | `len(w) < 480000` | `repeatpad` | `w = tile(w, 480000 // len(w))`, then right-pad with **zeros** to 480000. Examples: 6 s (288000) → `480000 // 288000 = 1` copy + 192000 zeros (no partial repeat); 0.7 s (33600) → 14 copies + 9600 zeros. `len(w) == 0` must never get here (section 1, decode error). |
-| `480000 < len(w) <= 720000` (10–15 s clip) | `crop` | HF `rand_trunc` would crop at `np.random.randint(0, len-480000+1)`: **random**. To be deterministic we cut `w[off : off+480000]` before calling the extractor; *provisional* (`crop_10_15s: "head"`): `off = 0`, the head. Rust must do the same. Golden case `synthetic:ambient_pad_20s_head_12s` (the first 12 s of the 20 s FLAC) encodes the crop: `golden.py` checks that its mel equals the mel of `ambient_pad_20s_mono_48k_16bit#0` (the 10 s window that starts at the crop offset), and its `mel_file` points at that window's mel. With another crop rule it gets its own mel file. |
+| `480000 < len(w) <= 720000` (10–15 s whole clip) | `head_crop` | **Head crop** `w[0 : 480000]`, done before calling the extractor. HF's `rand_trunc` would crop at `np.random.randint(0, len-480000+1)`, which is **random**; the extractor never sees more than 480000 samples here, so it never reaches that code. Rust does the same head crop. Golden case `synthetic:ambient_pad_20s_head_12s` (the first 12 s of the 20 s FLAC) encodes it: `golden.py` checks that its mel equals the mel of `ambient_pad_20s_mono_48k_16bit#0` (the 10 s window at the same start), and its `mel_file` points at that window's mel. |
 
 `is_longer` (the extractor's second output) is ignored by both models (`enable_fusion = false`) and is **not** an input
 of the ONNX graphs. The `fusion` truncation (random crops plus `is_longer` randomisation) is never used.
@@ -178,32 +196,36 @@ byte-identical to Xenova's (top of this file, section 4), so `mel/` stays shared
 4. **Float64 internals**: padding, framing, windowing, FFT, power, the mel matmul and the log all run in float64. Only
    the input (float32), the STFT storage (complex64) and the output (float32) are single precision. Doing everything in
    f32 adds about 1e-4–1e-3 dB error. That is probably fine for embeddings, but it breaks a tight mel test.
-5. **Crop** (provisional: head) replaces HF's random crop for 10–15 s clips (see section 2). A test against an
+5. **Head crop** replaces HF's random crop for 10–15 s clips (see section 2). A test against an
    *unpatched* HF call on a 12 s clip would be random.
 6. **DirectML**: `Resize` (bicubic) and the attention kernels may differ from CPU at about 1e-5 in the embedding. Use
    cosine, not max-abs.
 7. **Over-range input** (> 1.0) must pass through unclamped. Clamping changes the mel of `orchestra_75s_*`.
 
-## 7. Golden files (`fixtures/golden/`, 19.64 MB, regenerated byte-identically by `golden.py`)
+## 7. Golden files (`fixtures/golden/`, 19.66 MB, regenerated byte-identically by `golden.py`)
 
 | Path | Content |
 |---|---|
-| `index.json` | Generator versions, model repos/revisions + ONNX manifests (SHA-256, size), parity results, `fixtures[]` (native rate/channels/frames, 48 kHz length, peak, RMS, SHA-256 of the full 48 kHz float32 LE mono signal), `window_rule` (section 2), `windows[]` (`index`, `id`, `source`, `start`, `length`, `start_s`, `extractor_path`, `fed_offset`, `fed_length`, optional `samples_file`, `mel_file`, `samples_pieces`), `texts[]` (`index`, `kind` raw/templated, `query`, `text`, `input_ids`). |
-| `samples/<win>.npy` | float32 `[length]`: the 48 kHz mono samples of that window **before** repeatpad/crop. 11 windows (9 real + 2 synthetic) cover: 24-bit PCM, 16-bit FLAC, AIFF (big-endian 16-bit) + resample, MP3 at 48 kHz (no resample), Vorbis, AAC/M4A, over-range MP3, resampled repeatpad, many-repeat repeatpad. |
+| `index.json` | Generator versions, model repos/revisions + ONNX manifests (SHA-256, size), parity results, `fixtures[]` (native rate/channels/frames, 48 kHz length, peak, RMS, SHA-256 of the full 48 kHz float32 LE mono signal), `window_rule` (section 2, with `cases`), `windows[]` (`index`, `id`, `source`, `start`, `length`, `start_s`, `extractor_path`, `fed_offset`, `fed_length`, optional `samples_file`, `mel_file`, `samples_pieces`), `texts[]` (`index`, `kind` raw/templated, `query`, `text`, `input_ids`). |
+| `samples/<win>.npy` | float32 `[length]`: the 48 kHz mono samples of that window **before** repeatpad/head crop. 11 windows (9 real + 2 synthetic) cover: 24-bit PCM, 16-bit FLAC, AIFF (big-endian 16-bit) + resample, MP3 at 48 kHz (no resample), Vorbis, AAC/M4A, over-range MP3 (window 0 and the 5 s whole-clip repeatpad case), resampled repeatpad, many-repeat repeatpad. |
 | `mel/<win>.npy` | float32 `[1001, 64]`: the extractor output for that window (shared by both models). A window whose mel is byte-identical to one already stored points at that file (`synthetic:ambient_pad_20s_head_12s` → `ambient_pad_20s_mono_48k_16bit_w0.npy`). |
-| `<model>/audio_embeds.npy` | float32 `[21, 512]`, L2-normalised, PyTorch `ClapModel.get_audio_features`, row = `windows[].index`. |
-| `<model>/audio_embeds_onnx.npy` | Same from onnxruntime CPU, batch 21, normalised (Rust `ort` CPU should match this almost exactly). |
+| `<model>/audio_embeds.npy` | float32 `[22, 512]`, L2-normalised, PyTorch `ClapModel.get_audio_features`, row = `windows[].index`. |
+| `<model>/audio_embeds_onnx.npy` | Same from onnxruntime CPU, batch 22, normalised (Rust `ort` CPU should match this almost exactly). |
 | `<model>/text_embeds.npy`, `text_embeds_onnx.npy` | float32 `[20, 512]`, row = `texts[].index`. |
 
 Deviations from "save everything": mels and samples are stored for an 11-window subset to stay under 20 MB
 (`golden.py` fails if the directory reaches 20 000 000 bytes). The full decoded audio of all 8 fixtures would be
-33.6 MB. Every window still has embeddings, and every fixture has exact length and checksum metadata.
+33.6 MB. Every window still has embeddings, and every fixture has exact length and checksum metadata. Windows
+without stored samples/mel are the redundant extra exact windows of the same files: the second window of
+`dark_alley_20s`, `orchestra_20s` and `synth_hiphop_20s_stereo_48k`, and windows `#1`–`#7` of `orchestra_75s` (including
+the end-aligned `#7`; recompute its input from the decoded file, `start 3120000`). `index.json` → `windows[]`
+records what is stored per window (`samples_file`, `mel_file`, `samples_pieces`).
 `synthetic:ambient_pad_20s_head_12s` has no own sample file: `samples_pieces` lists them
 (`ambient_pad_20s_mono_48k_16bit_w0.npy` followed by the first 96000 samples of `..._w1.npy`).
 
 Measured on these files (`index.json` → `parity`):
 
-| Model | ONNX vs PyTorch audio cos (min / mean) | text cos (min / mean) | batch 1 vs batch 21 |
+| Model | ONNX vs PyTorch audio cos (min / mean) | text cos (min / mean) | batch 1 vs batch 22 |
 |---|---|---|---|
 | clap-htsat-unfused (Xenova ONNX vs laion PyTorch) | 0.99999999984 / 0.99999999997 | 0.99999999999 / 0.999999999998 | 1.0 |
 | larger_clap_general (our ONNX vs laion PyTorch) | 0.99999999988 / 0.99999999998 | 0.999999999998 / 0.999999999999 | 1.0 |

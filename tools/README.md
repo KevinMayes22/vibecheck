@@ -34,6 +34,7 @@ uv run python golden.py --check-only # checks only
 uv run python probe_models.py        # embedding-collapse probe, pinned revisions (FEATURES.md section 8)
 ```
 `FEATURES.md` is the exact feature-extraction spec that the Rust side (VC-04) implements, plus the golden file layout.
-`golden.py` exits non-zero if any check fails, and its output is byte-identical across runs. The provisional windowing
-rule (owned by VC-06) is `WINDOW_RULE` in `golden.py`; change it there and regenerate.
+`golden.py` exits non-zero if any check fails, and its output is byte-identical across runs. The windowing rule is
+the settled PLAN section 4 rule (`WINDOW_RULE` in `golden.py`, FEATURES.md section 2); if PLAN changes it, change it
+there and regenerate.
 Set `HF_HUB_OFFLINE=1` once the checkpoints are cached.

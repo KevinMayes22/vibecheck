@@ -7,8 +7,10 @@ Writes fixtures/golden/ (see FEATURES.md section "Golden files"). --check-only r
 
 Reference pipeline (spec in FEATURES.md):
   ffmpeg decode (native rate, native channels, f32) -> mono mean (f64) -> polyphase Kaiser-sinc resample to 48 kHz (f64)
-  -> float32 -> PLAN section 4 windows (WINDOW_RULE) -> HF ClapProcessor (repeatpad) -> ClapModel.get_audio_features.
+  -> float32 -> PLAN section 4 windows (WINDOW_RULE) -> fit to 10 s (exact / HF repeatpad / head crop) -> HF
+  ClapProcessor -> ClapModel.get_audio_features.
 Checks (any failure exits non-zero):
+  * plan_windows == the hand-computed WINDOW_RULE_CASES
   * our numpy resampler == scipy.signal.resample_poly (max abs < 1e-6)
   * our numpy mel implementation of FEATURES.md == HF ClapFeatureExtractor (max abs < 1e-3 dB)
   * both models' processors produce byte-identical mels and token ids; tokenizers.Tokenizer(tokenizer.json) == HF ids
@@ -40,6 +42,7 @@ from vc_common import (
     FIXTURES_AUDIO,
     GOLDEN_DIR,
     MAX_WINDOWS,
+    MIN_TAIL_SAMPLES,
     MODELS,
     SAMPLE_RATE,
     SHORT_CLIP_MAX_SAMPLES,
@@ -69,7 +72,7 @@ QUERIES = [
     "HEAVY METAL guitar riff, 120 BPM",
 ]
 
-# Windows whose samples (the window's 48 kHz mono samples, before repeatpad/crop) and mel are stored; the rest only
+# Windows whose samples (the window's 48 kHz mono samples, before repeatpad/head crop) and mel are stored; the rest only
 # get embeddings. Chosen to cover every code path while keeping fixtures/golden < 20 MB.  Key: window id.
 STORE_SAMPLES = {
     "ambient_pad_6s_mono_48k_24bit#0",  # 24-bit PCM, 48 kHz (no resample), repeatpad
@@ -81,10 +84,10 @@ STORE_SAMPLES = {
     "dark_alley_20s_stereo_44k1#0",  # Vorbis + resample + downmix
     "orchestra_20s_stereo_44k1#0",  # AAC in M4A (moov at end) + resample + downmix
     "orchestra_75s_mono_44k1#0",  # over-range MP3 (> 1.0), resample
-    "synthetic:orchestra_75s_tail_5s",  # over-range, repeatpad
+    "synthetic:orchestra_75s_tail_5s",  # over-range 5 s whole clip, repeatpad
     "synthetic:ambient_pad_20s_head_0.7s",  # many repeats + zero tail
 }
-# Plus mel only for the 10-15 s crop case: its samples are pieces of stored windows (samples_pieces). A mel that is
+# Plus mel only for the 10-15 s head-crop case: its samples are pieces of stored windows (samples_pieces). A mel that is
 # byte-identical to one already stored points at that file instead of being written twice.
 STORE_MEL = STORE_SAMPLES | {"synthetic:ambient_pad_20s_head_12s"}
 
@@ -162,55 +165,59 @@ def to_48k_mono(data: np.ndarray, rate: int) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Windowing. PLAN section 4 fixes the 10 s window, "<= 15 s is one whole-clip window" and the cap of 24. The choices
-# in WINDOW_RULE are PROVISIONAL and owned by VC-06; this is the only place they live. To regenerate the goldens with
-# another rule, edit WINDOW_RULE and rerun golden.py (index.json records the rule used, windows[] the result).
+# Windowing: the settled PLAN section 4 rule (VC-06 review ruling, 2026-12-16). plan_windows is the VC-06 part (window
+# starts/lengths, a whole clip up to 15 s long); extractor_input is the VC-04 part (fit a window to the 10 s input).
 # ---------------------------------------------------------------------------------------------------------------
 
 
-WINDOW_RULE = {"crop_10_15s": "head", "tail": "drop"}
-# crop_10_15s: where a 10-15 s whole-clip window is cut to 10 s.  "head": offset 0 | "centre": (len - 480000) // 2.
-#              (HF's rand_trunc would pick a random offset; any fixed rule makes it deterministic.)
-# tail:        > 15 s clips, remainder < 10 s after the last full stride window.  "drop" | "end_aligned": add one
-#              full window ending at the end of the clip (it overlaps the previous one).
-# The cap spread (round(linspace) over the window starts) is a placeholder too; no fixture reaches the cap.
+WINDOW_RULE = {
+    "source": "docs/PLAN.md section 4 (settled, VC-06 review 2026-12-16); tools/FEATURES.md section 2",
+    "short_clip": "n <= 720000 (15 s): one window = whole clip, start 0",
+    "grid": "n > 720000: full 480000-sample windows at k * 480000 while k * 480000 + 480000 <= n",
+    "tail": "remainder r = n - (last_start + 480000); r >= 240000 (5 s): one more full window at n - 480000; else drop",
+    "cap": "more than 24 windows (tail included): 24 full windows at floor((n - 480000) * i / 23), i = 0..23",
+    "fit": "VC-04: len == 480000 exact | len < 480000 repeatpad | 480000 < len <= 720000 head crop [0, 480000)",
+}
 
 
 def plan_windows(n: int) -> list[tuple[int, int]]:
-    """(start, length) in 48 kHz samples, per WINDOW_RULE."""
+    """(start, length) in 48 kHz samples, per WINDOW_RULE (VC-06's part)."""
+    assert n > 0
     if n <= SHORT_CLIP_MAX_SAMPLES:
         return [(0, n)]
     count = (n - WINDOW_SAMPLES) // STRIDE_SAMPLES + 1
     starts = [k * STRIDE_SAMPLES for k in range(count)]
-    if WINDOW_RULE["tail"] == "end_aligned":
-        if starts[-1] + WINDOW_SAMPLES < n:
-            starts.append(n - WINDOW_SAMPLES)
-    elif WINDOW_RULE["tail"] != "drop":
-        raise ValueError(f"unknown tail rule {WINDOW_RULE['tail']!r}")
+    if n - (starts[-1] + WINDOW_SAMPLES) >= MIN_TAIL_SAMPLES:
+        starts.append(n - WINDOW_SAMPLES)
     if len(starts) > MAX_WINDOWS:
-        idx = np.round(np.linspace(0, len(starts) - 1, MAX_WINDOWS)).astype(int)
-        starts = [starts[i] for i in idx]
+        starts = [(n - WINDOW_SAMPLES) * i // (MAX_WINDOWS - 1) for i in range(MAX_WINDOWS)]
     return [(s, WINDOW_SAMPLES) for s in starts]
 
 
-def crop_offset(n: int) -> int:
-    """Offset of the 10 s crop inside a 10-15 s whole-clip window of n samples, per WINDOW_RULE."""
-    rule = WINDOW_RULE["crop_10_15s"]
-    if rule == "head":
-        return 0
-    if rule == "centre":
-        return (n - WINDOW_SAMPLES) // 2
-    raise ValueError(f"unknown crop rule {rule!r}")
+# Hand-computed edge cases of plan_windows (checked by golden.py, recorded in index.json for VC-06/VC-04 tests).
+_W = WINDOW_SAMPLES
+WINDOW_RULE_CASES = [
+    (33_600, [(0, 33_600)]),  # 0.7 s whole clip
+    (720_000, [(0, 720_000)]),  # exactly 15 s: whole clip
+    (720_001, [(0, _W), (240_001, _W)]),  # just over 15 s: remainder 240001 >= 5 s -> end-aligned
+    (960_000, [(0, _W), (_W, _W)]),  # 20 s: remainder 0
+    (1_199_999, [(0, _W), (_W, _W)]),  # 24.99998 s: remainder 239999 < 5 s -> dropped
+    (1_200_000, [(0, _W), (_W, _W), (720_000, _W)]),  # 25 s: remainder exactly 5 s -> end-aligned at 15 s
+    (3_600_000, [(k * _W, _W) for k in range(7)] + [(3_120_000, _W)]),  # 75 s: 7 grid + end-aligned at 65 s
+    (24 * _W, [(k * _W, _W) for k in range(24)]),  # 240 s: 24 grid windows, no cap
+    (24 * _W + 239_999, [(k * _W, _W) for k in range(24)]),  # 244.99998 s: tail dropped, still 24, no cap
+    (24 * _W + 240_000, [((24 * _W + 240_000 - _W) * i // 23, _W) for i in range(24)]),  # 245 s: 25 -> cap
+    (3600 * 48_000, [((3600 * 48_000 - _W) * i // 23, _W) for i in range(24)]),  # 1 h: cap
+]
 
 
 def extractor_input(wave: np.ndarray) -> tuple[np.ndarray, str, int]:
-    """What we hand to the HF extractor for one window: (samples, extractor path, their offset in the window).
+    """Fit one window to the 10 s model input (VC-04's part): (samples handed to the HF extractor, path, offset).
 
-    Windows > 10 s (only 10-15 s whole clips) are cut by crop_offset before the extractor, which then sees exactly
-    480000 samples and never reaches its random rand_trunc. Shorter windows go through the extractor's repeatpad."""
+    A 10-15 s whole clip is head-cropped to [0, 480000) before the extractor, which then sees exactly 480000 samples
+    and never reaches its random rand_trunc. Shorter windows go through the extractor's repeatpad."""
     if len(wave) > WINDOW_SAMPLES:
-        off = crop_offset(len(wave))
-        return wave[off: off + WINDOW_SAMPLES], "crop", off
+        return wave[:WINDOW_SAMPLES], "head_crop", 0
     if len(wave) == WINDOW_SAMPLES:
         return wave, "exact", 0
     return wave, "repeatpad", 0
@@ -326,6 +333,9 @@ def main() -> None:
         if not (d / "onnx" / "audio_model.onnx").exists():
             sys.exit(f"missing {d}; run fetch_xenova.py and export_onnx.py first")
 
+    for n, expected in WINDOW_RULE_CASES:
+        fails.check(plan_windows(n) == expected, f"plan_windows({n}) == {len(expected)} hand-computed window(s)")
+
     # ---- decode every fixture ----------------------------------------------------------------------------------
     fixtures = []
     waves: dict[str, np.ndarray] = {}
@@ -369,14 +379,15 @@ def main() -> None:
     tail_src = waves["orchestra_75s_mono_44k1"]
     windows.append({"id": "synthetic:orchestra_75s_tail_5s", "source": "orchestra_75s_mono_44k1",
                     "start": 70 * SAMPLE_RATE, "length": len(tail_src) - 70 * SAMPLE_RATE, "synthetic": True,
-                    "note": "PLAN windows drop the < 10 s tail; this case exercises repeatpad on over-range audio"})
+                    "note": "the last 5 s of the over-range MP3 as a 5 s whole clip (<= 15 s: one window), fitted by "
+                            "repeatpad; the real 75 s file covers this tail with the end-aligned window #7"})
     windows.append({"id": "synthetic:ambient_pad_20s_head_12s", "source": "ambient_pad_20s_mono_48k_16bit",
                     "start": 0, "length": 12 * SAMPLE_RATE, "synthetic": True,
-                    "note": "the first 12 s of the 20 s FLAC: a 10-15 s whole-clip window, cut to 10 s at fed_offset "
-                            "by WINDOW_RULE.crop_10_15s (provisional, VC-06)"})
+                    "note": "the first 12 s of the 20 s FLAC as a 12 s whole clip (<= 15 s: one window), fitted by "
+                            "head crop to [0, 480000)"})
     windows.append({"id": "synthetic:ambient_pad_20s_head_0.7s", "source": "ambient_pad_20s_mono_48k_16bit",
                     "start": 0, "length": int(0.7 * SAMPLE_RATE), "synthetic": True,
-                    "note": "repeatpad: 14 repeats + 9600 zeros"})
+                    "note": "0.7 s whole clip, repeatpad: 14 repeats + 9600 zeros"})
     for w in windows:
         w["start_s"] = w["start"] / SAMPLE_RATE
 
@@ -402,15 +413,11 @@ def main() -> None:
         fails.check(err < 1e-3, f"FEATURES.md mel == HF for {w['id']} ({mode}, max abs {err:.2e} dB)")
         feats.append(mel_hf)
     feats_arr = np.stack(feats)[:, None]  # [N, 1, 1001, 64]
-    # The crop rule, encoded: the 12 s window's mel equals that of any 10 s window starting where the crop starts
-    # (with crop_10_15s="head", ambient_pad_20s_mono_48k_16bit#0; another rule has no such window and gets its own mel).
-    head12 = next(i for i, w in enumerate(windows) if w["id"] == "synthetic:ambient_pad_20s_head_12s")
-    w12 = windows[head12]
-    for i, w in enumerate(windows):
-        if (i != head12 and w["source"] == w12["source"] and w["length"] == WINDOW_SAMPLES
-                and w["start"] == w12["start"] + w12["fed_offset"]):
-            fails.check(np.array_equal(feats_arr[head12], feats_arr[i]),
-                        f"crop_10_15s={WINDOW_RULE['crop_10_15s']}: 12 s window mel == {w['id']} mel")
+    # The head crop, encoded: the 12 s whole clip's mel equals that of the 10 s window at the same start.
+    ids = [w["id"] for w in windows]
+    head12, w0 = ids.index("synthetic:ambient_pad_20s_head_12s"), ids.index("ambient_pad_20s_mono_48k_16bit#0")
+    fails.check(np.array_equal(feats_arr[head12], feats_arr[w0]),
+                "head crop: 12 s whole-clip mel == ambient_pad_20s_mono_48k_16bit#0 mel")
 
     # ---- tokens ---------------------------------------------------------------------------------------------------
     texts = [{"kind": "raw", "query": q, "text": q} for q in QUERIES]
@@ -529,7 +536,8 @@ def main() -> None:
             "ffmpeg": ffmpeg_version(),
         },
         "sample_rate": SAMPLE_RATE,
-        "window_rule": {**WINDOW_RULE, "status": "provisional, owned by VC-06 (tools/FEATURES.md section 2)"},
+        "window_rule": {**WINDOW_RULE, "status": "settled",
+                        "cases": [{"n": n, "windows": [list(w) for w in exp]} for n, exp in WINDOW_RULE_CASES]},
         "feature_shape": [1, 1001, 64],
         "template": TEMPLATE,
         "embeddings": "rows are L2-normalised float32 [n, 512]; audio rows follow windows[].index, text rows follow "

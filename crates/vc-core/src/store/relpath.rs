@@ -1,5 +1,6 @@
-//! Volume-relative path helpers used for root nesting. Paths are `/`-separated with no leading or
-//! trailing slash; the volume top is the empty string. Comparisons are case-insensitive (NTFS).
+//! Relative-path helpers (normalising, nesting tests, parent stripping) used for roots and for the
+//! root-relative paths of containers, loose files and scan errors. Paths are `/`-separated with no
+//! leading or trailing slash; the empty string is the top. Comparisons are case-insensitive (NTFS).
 
 use super::{Result, StoreError};
 

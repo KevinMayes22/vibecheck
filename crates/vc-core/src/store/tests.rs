@@ -1491,3 +1491,285 @@ fn gc_reports_deleted_ids_for_matrix_updates() {
     assert_eq!(report.group_ids, vec![group]);
     assert_eq!((report.audio_deleted, report.groups_deleted), (1, 1));
 }
+
+// ---- fix round 2 -----------------------------------------------------------------------------
+
+#[test]
+fn takes_whose_members_are_all_in_a_song_are_a_noop_and_do_not_abort_the_unit() {
+    let s = store();
+    let m = audio(&s, 1, 1);
+    let v1 = audio(&s, 2, 2);
+    let v2 = audio(&s, 3, 3);
+    let g_song = s.upsert_group(&song(m, &[v1, v2])).unwrap();
+
+    // The Extracted folder has `X Intensity 1/2` but no Main; scanned after the zip held the song.
+    let outcome = s
+        .atomic(|s| {
+            let extra = s.upsert_audio(&AudioSpec {
+                size: 9,
+                crc32: 9,
+                ..AudioSpec::default()
+            })?;
+            let g = s.upsert_group(&takes(&[v1, v2]))?;
+            Ok((extra, g))
+        })
+        .unwrap();
+    assert_eq!(outcome.1, g_song);
+    // The unit's other writes survived, and no group was created.
+    assert!(s.get_audio(outcome.0).unwrap().is_some());
+    assert_eq!(s.list_groups().unwrap().len(), 1);
+    let song_group = s.get_group(g_song).unwrap().unwrap();
+    assert_eq!(song_group.group_type, GroupType::Song);
+    assert_eq!(song_group.members.len(), 3);
+    // Idempotent: every scan yields the same answer.
+    assert_eq!(s.upsert_group(&takes(&[v2, v1])).unwrap(), g_song);
+    assert_eq!(s.list_groups().unwrap().len(), 1);
+}
+
+#[test]
+fn a_song_absorbing_a_takes_group_drops_the_versions_embeddings() {
+    let s = store();
+    let m = audio(&s, 1, 1);
+    let v1 = audio(&s, 2, 2);
+    let v2 = audio(&s, 3, 3);
+    // Takes first (the Extracted folder), then the song from the zip.
+    let g_takes = s.upsert_group(&takes(&[v1, v2])).unwrap();
+    s.star_group(g_takes, 5).unwrap();
+    for (a, seed) in [(m, 1.0), (v1, 2.0), (v2, 3.0)] {
+        embed(&s, a, seed);
+    }
+    assert_eq!(s.load_embedding_matrix(MODEL).unwrap().rows(), 6);
+
+    let g = s
+        .atomic(|s| {
+            let g = s.upsert_group(&song(m, &[v1, v2]))?;
+            // And the takes spec again in the same unit changes nothing.
+            assert_eq!(s.upsert_group(&takes(&[v1, v2]))?, g);
+            Ok(g)
+        })
+        .unwrap();
+    assert_eq!(g, g_takes);
+    let group = s.get_group(g).unwrap().unwrap();
+    assert_eq!(group.group_type, GroupType::Song);
+    assert_eq!(group.members.len(), 3);
+    assert!(s.is_starred(g).unwrap());
+    assert_eq!(s.list_groups().unwrap().len(), 1);
+
+    // Only the Main still ranks.
+    let matrix = s.load_embedding_matrix(MODEL).unwrap();
+    assert_eq!(matrix.rows(), 2);
+    assert!(matrix.audio_ids.iter().all(|a| *a == m));
+    assert!(!s.has_embeddings(v1, MODEL).unwrap());
+    assert!(!s.has_embeddings(v2, MODEL).unwrap());
+}
+
+#[test]
+fn a_one_member_takes_group_is_downgraded_by_a_later_single() {
+    let s = store();
+    let t: Vec<_> = (0..2).map(|i| audio(&s, 10 + i, 10 + i as u32)).collect();
+    let new_main = audio(&s, 20, 20);
+    let g_t = s.upsert_group(&takes(&t)).unwrap();
+    // A song steals one take: the remainder is a takes group with one member.
+    s.upsert_group(&song(new_main, &[t[0]])).unwrap();
+    let rest = s.get_group(g_t).unwrap().unwrap();
+    assert_eq!((rest.group_type, rest.members.len()), (GroupType::Takes, 1));
+    // A later single spec for that audio downgrades it.
+    assert_eq!(s.upsert_group(&single(t[1], "t1")).unwrap(), g_t);
+    assert_eq!(
+        s.get_group(g_t).unwrap().unwrap().group_type,
+        GroupType::Single
+    );
+}
+
+#[test]
+fn prune_of_one_root_keeps_orphans_left_by_a_cancelled_scan_of_another() {
+    let s = store();
+    let v = volume(&s, "g1");
+    let root_a = root(&s, v, "A");
+    let root_b = root(&s, v, "B");
+    let g1 = s.begin_generation().unwrap();
+    let x = audio(&s, 1, 1);
+    let y = audio(&s, 2, 2);
+    let stale = audio(&s, 3, 3);
+    let loc_a = s
+        .upsert_location(x, root_a, &loose("a.wav"), 1, 1, g1)
+        .unwrap();
+    s.upsert_location(stale, root_b, &loose("stale.wav"), 3, 3, g1)
+        .unwrap();
+    embed(&s, x, 1.0);
+    let group = s.upsert_group(&single(x, "x")).unwrap();
+    s.star_group(group, 7).unwrap();
+
+    // A scan of root A re-points a.wav to different content (x moved to a path not scanned yet)
+    // and is then cancelled: it is never finished.
+    let g2 = s.begin_generation().unwrap();
+    s.upsert_location(y, root_a, &loose("a.wav"), 2, 2, g2)
+        .unwrap();
+    assert_eq!(s.get_location(loc_a).unwrap().unwrap().audio_id, y);
+
+    // A complete scan + prune of root B must not collect x.
+    let g3 = s.begin_generation().unwrap();
+    s.finish_root_scan(root_b, g3).unwrap();
+    let report = s
+        .prune_unseen(root_b, g3, RootAvailability::Available)
+        .unwrap();
+    assert_eq!(report.locations_removed, 1);
+    assert_eq!(report.gc.audio_ids, vec![stale]);
+    assert!(s.get_audio(x).unwrap().is_some());
+    assert!(s.has_embeddings(x, MODEL).unwrap());
+    assert!(s.is_starred(group).unwrap());
+
+    // So does removing root B.
+    assert_eq!(s.remove_root(root_b).unwrap(), GcReport::default());
+    assert!(s.get_audio(x).unwrap().is_some());
+
+    // A later complete scan of root A that does not find x anywhere collects it.
+    let g4 = s.begin_generation().unwrap();
+    s.mark_subtree_seen(root_a, "", g4).unwrap();
+    s.finish_root_scan(root_a, g4).unwrap();
+    let report = s
+        .prune_unseen(root_a, g4, RootAvailability::Available)
+        .unwrap();
+    assert_eq!(report.gc.audio_ids, vec![x]);
+    assert_eq!(report.gc.group_ids, vec![group]);
+    assert!(s.get_audio(x).unwrap().is_none());
+    assert!(!s.is_starred(group).unwrap());
+    assert!(s.get_audio(y).unwrap().is_some());
+}
+
+#[test]
+fn orphan_found_again_in_the_same_root_is_not_collected_and_gc_orphans_stays_global() {
+    let s = store();
+    let v = volume(&s, "g1");
+    let root_a = root(&s, v, "A");
+    let g1 = s.begin_generation().unwrap();
+    let x = audio(&s, 1, 1);
+    let y = audio(&s, 2, 2);
+    s.upsert_location(x, root_a, &loose("a.wav"), 1, 1, g1)
+        .unwrap();
+    // Content swap in one pass: a.wav now holds y, b.wav now holds x.
+    let g2 = s.begin_generation().unwrap();
+    s.upsert_location(y, root_a, &loose("a.wav"), 2, 2, g2)
+        .unwrap();
+    s.upsert_location(x, root_a, &loose("b.wav"), 1, 1, g2)
+        .unwrap();
+    s.finish_root_scan(root_a, g2).unwrap();
+    let report = s
+        .prune_unseen(root_a, g2, RootAvailability::Available)
+        .unwrap();
+    assert_eq!(report, PruneReport::default());
+    assert!(s.get_audio(x).unwrap().is_some());
+
+    // A location-less audio nobody marked is only collected by the explicit call.
+    let stray = audio(&s, 5, 5);
+    let g3 = s.begin_generation().unwrap();
+    s.mark_subtree_seen(root_a, "", g3).unwrap();
+    s.finish_root_scan(root_a, g3).unwrap();
+    s.prune_unseen(root_a, g3, RootAvailability::Available)
+        .unwrap();
+    assert!(s.get_audio(stray).unwrap().is_some());
+    let report = s.gc_orphans().unwrap();
+    assert_eq!(report.audio_ids, vec![stray]);
+}
+
+#[test]
+fn removing_a_root_collects_what_its_cancelled_scans_orphaned() {
+    let s = store();
+    let v = volume(&s, "g1");
+    let r = root(&s, v, "A");
+    let g1 = s.begin_generation().unwrap();
+    let x = audio(&s, 1, 1);
+    let y = audio(&s, 2, 2);
+    s.upsert_location(x, r, &loose("a.wav"), 1, 1, g1).unwrap();
+    let g2 = s.begin_generation().unwrap();
+    s.upsert_location(y, r, &loose("a.wav"), 2, 2, g2).unwrap();
+    let report = s.remove_root(r).unwrap();
+    assert_eq!(report.audio_deleted, 2);
+    assert_eq!(s.count_audio().unwrap(), 0);
+}
+
+#[test]
+fn absorbing_a_root_keeps_its_orphan_marks_and_empty_scan_error_locations() {
+    let s = store();
+    let v = volume(&s, "g1");
+    let child = root(&s, v, "Music/Ovani");
+    let g1 = s.begin_generation().unwrap();
+    let x = audio(&s, 1, 1);
+    let y = audio(&s, 2, 2);
+    s.upsert_location(x, child, &loose("a.wav"), 1, 1, g1)
+        .unwrap();
+    let g2 = s.begin_generation().unwrap();
+    s.upsert_location(y, child, &loose("a.wav"), 2, 2, g2)
+        .unwrap();
+    s.add_scan_error(child, "", "could not list root", 3)
+        .unwrap();
+
+    let out = s.add_root(v, "Music", "E:\\Music", 2).unwrap();
+    let errors = s.list_scan_errors(out.root_id).unwrap();
+    assert_eq!(errors[0].location, "Ovani");
+
+    // The orphan mark follows the absorbed root, so the parent's own prune still collects it.
+    let g3 = s.begin_generation().unwrap();
+    s.mark_subtree_seen(out.root_id, "", g3).unwrap();
+    s.finish_root_scan(out.root_id, g3).unwrap();
+    let report = s
+        .prune_unseen(out.root_id, g3, RootAvailability::Available)
+        .unwrap();
+    assert_eq!(report.gc.audio_ids, vec![x]);
+}
+
+#[test]
+fn finishing_a_generation_that_was_never_started_is_refused() {
+    let s = store();
+    let v = volume(&s, "g1");
+    let r = root(&s, v, "Music");
+    let g = s.begin_generation().unwrap();
+    assert!(matches!(
+        s.finish_root_scan(r, Generation(g.0 + 1)),
+        Err(StoreError::Invalid(_))
+    ));
+    assert_eq!(s.get_root(r).unwrap().unwrap().last_scanned_at, None);
+    s.finish_root_scan(r, g).unwrap();
+    assert!(matches!(
+        s.finish_root_scan(RootId(999), g),
+        Err(StoreError::NotFound(_))
+    ));
+}
+
+#[test]
+fn nested_atomic_inner_panic_rolls_back_only_the_inner_unit() {
+    let s = store();
+    s.atomic(|s| {
+        audio(s, 1, 1);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: Result<()> = s.atomic(|s| {
+                audio(s, 2, 2);
+                panic!("inner boom");
+            });
+        }));
+        assert!(outcome.is_err());
+        // Still inside the outer unit, which stays usable.
+        assert!(!s.conn().is_autocommit());
+        assert_eq!(s.depth.get(), 1);
+        audio(s, 3, 3);
+        Ok(())
+    })
+    .unwrap();
+    assert!(s.find_audio(1, 1).unwrap().is_some());
+    assert!(s.find_audio(2, 2).unwrap().is_none());
+    assert!(s.find_audio(3, 3).unwrap().is_some());
+    assert!(s.conn().is_autocommit());
+    assert_eq!(s.depth.get(), 0);
+}
+
+#[test]
+fn atomic_depth_returns_to_zero_after_errors() {
+    let s = store();
+    let result: Result<()> = s.atomic(|s| {
+        s.atomic(|_| Err::<(), _>(StoreError::Invalid("inner".into())))?;
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(s.depth.get(), 0);
+    assert!(s.conn().is_autocommit());
+}

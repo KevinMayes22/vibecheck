@@ -46,7 +46,15 @@ pub struct PruneReport {
 impl Store {
     /// Record that the scan of `root_id` under generation `seen` walked the whole root. Only a
     /// finished generation can be pruned; call it last, never after a cancel or fatal error.
+    /// A generation that [`Store::begin_generation`] has not handed out yet is refused.
     pub fn finish_root_scan(&self, root_id: RootId, seen: Generation) -> Result<()> {
+        let current = self.current_generation()?;
+        if seen.0 > current {
+            return Err(StoreError::Invalid(format!(
+                "generation {} has not been started (current: {current})",
+                seen.0
+            )));
+        }
         let n = self.conn().execute(
             "UPDATE roots SET completed_gen = ?2 WHERE id = ?1",
             params![root_id, seen],
@@ -58,7 +66,9 @@ impl Store {
     }
 
     /// Remove locations and containers of `root_id` that were not marked seen in generation `seen`
-    /// or later, then garbage-collect orphaned audio.
+    /// or later, then garbage-collect the audio that lost a location this way, plus audio that
+    /// this root's own earlier scans orphaned (generation `seen` or older). Audio orphaned by other
+    /// roots is left alone, so a cancelled scan elsewhere cannot lose its content here.
     ///
     /// `seen` must be the generation recorded by [`Store::finish_root_scan`] for this root (the
     /// last completed scan); any other generation is refused with [`StoreError::Invalid`], so a
@@ -86,12 +96,27 @@ impl Store {
                 .ok_or(StoreError::NotFound("root"))?;
             if completed != Some(seen) {
                 return Err(StoreError::Invalid(format!(
-                    "generation {} of root {} was not completed (last completed: {:?});                      refusing to prune",
+                    "generation {} of root {} was not completed (last completed: {:?}); \
+                     refusing to prune",
                     seen.0,
                     root_id.0,
                     completed.map(|g| g.0)
                 )));
             }
+            let mut lost = s.query_audio_ids(
+                "SELECT DISTINCT audio_id FROM locations WHERE root_id = ?1 AND seen_gen < ?2",
+                params![root_id, seen],
+            )?;
+            lost.extend(s.query_audio_ids(
+                "WITH RECURSIVE doomed(id) AS (
+                    SELECT id FROM containers WHERE root_id = ?1 AND seen_gen < ?2
+                    UNION
+                    SELECT c.id FROM containers c JOIN doomed d ON c.parent_container_id = d.id
+                 )
+                 SELECT DISTINCT audio_id FROM locations
+                 WHERE container_id IN (SELECT id FROM doomed)",
+                params![root_id, seen],
+            )?);
             let locations_removed = s.conn().execute(
                 "DELETE FROM locations WHERE root_id = ?1 AND seen_gen < ?2",
                 params![root_id, seen],
@@ -100,7 +125,7 @@ impl Store {
                 "DELETE FROM containers WHERE root_id = ?1 AND seen_gen < ?2",
                 params![root_id, seen],
             )?;
-            let gc = s.gc_orphans()?;
+            let gc = s.gc_audio_ids(&lost, Some((root_id, seen)))?;
             Ok(PruneReport {
                 locations_removed,
                 containers_removed,

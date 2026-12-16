@@ -164,9 +164,14 @@ impl Store {
             params![child, parent, prefix],
         )?;
         conn.execute(
-            "UPDATE scan_errors SET root_id = ?2, location = ?3 || '/' || location
+            "UPDATE scan_errors SET root_id = ?2,
+                location = CASE WHEN location = '' THEN ?3 ELSE ?3 || '/' || location END
              WHERE root_id = ?1",
             params![child, parent, prefix],
+        )?;
+        conn.execute(
+            "UPDATE audio SET orphaned_root_id = ?2 WHERE orphaned_root_id = ?1",
+            params![child, parent],
         )?;
         conn.execute("DELETE FROM roots WHERE id = ?1", params![child])?;
         Ok(())
@@ -214,27 +219,36 @@ impl Store {
     }
 
     /// Explicitly remove a root (user action) with its containers, locations and scan errors, then
-    /// garbage-collect audio that no other root still references.
+    /// garbage-collect the audio that no other root still references. Only audio that lost a
+    /// location here, or that this root's scans orphaned, is collected.
     pub fn remove_root(&self, id: RootId) -> Result<GcReport> {
         self.atomic(|s| {
+            let lost = s.query_audio_ids(
+                "SELECT DISTINCT audio_id FROM locations WHERE root_id = ?1",
+                params![id],
+            )?;
             let n = s
                 .conn()
                 .execute("DELETE FROM roots WHERE id = ?1", params![id])?;
             if n == 0 {
                 return Err(StoreError::NotFound("root"));
             }
-            s.gc_orphans()
+            s.gc_audio_ids(&lost, Some((id, Generation(i64::MAX))))
         })
+    }
+
+    /// The newest generation handed out so far (0 before the first scan).
+    pub(crate) fn current_generation(&self) -> Result<i64> {
+        Ok(self
+            .get_meta("scan_generation")?
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0))
     }
 
     /// Start a new scan generation (monotonic, persisted).
     pub fn begin_generation(&self) -> Result<Generation> {
         self.atomic(|s| {
-            let current = s
-                .get_meta("scan_generation")?
-                .and_then(|v| v.parse::<i64>().ok())
-                .unwrap_or(0);
-            let next = current + 1;
+            let next = s.current_generation()? + 1;
             s.set_meta("scan_generation", &next.to_string())?;
             Ok(Generation(next))
         })

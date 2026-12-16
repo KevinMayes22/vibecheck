@@ -216,8 +216,17 @@ impl Store {
     ///
     /// Members are added/updated, never dropped. A spec takes members from other groups only if
     /// its rank is at least theirs, and never another song's main audio; groups emptied by the move
-    /// are deleted with their star transferred. The target's final shape is re-validated
+    /// are deleted with their star transferred. A member that stops being embedded (a take absorbed
+    /// by a song) loses its embeddings. The target's final shape is re-validated
     /// ([`StoreError::Invalid`], nothing written). Returns the group id.
+    ///
+    /// A spec none of whose members may be placed (every audio sits in a higher-ranked group, e.g.
+    /// takes naming only versions of a song that is already stored) is a no-op that returns the
+    /// group holding its first member, so a caller's surrounding [`Store::atomic`] is not aborted.
+    ///
+    /// Known quirk: when a higher-ranked spec takes members out of a takes group, the remainder can
+    /// be a takes group of a single member. A later `Single` spec for that audio refreshes it and
+    /// downgrades it to a single (type `single`); a later takes spec grows it again.
     pub fn upsert_group(&self, spec: &GroupSpec) -> Result<GroupId> {
         validate(spec)?;
         self.atomic(|s| {
@@ -247,6 +256,15 @@ impl Store {
             }
             .map(|h| h.id);
 
+            // Whether `m` may not move into `target` (`None` = a group yet to be created).
+            let is_blocked = |m: &GroupMemberSpec, target: Option<GroupId>| {
+                holders.iter().any(|h| {
+                    Some(h.id) != target
+                        && h.members.contains(&m.audio_id)
+                        && (spec_rank(spec.group_type) < h.rank() || h.main == Some(m.audio_id))
+                })
+            };
+
             let target = match target {
                 Some(id) => {
                     conn.execute(
@@ -264,6 +282,14 @@ impl Store {
                     id
                 }
                 None => {
+                    // Nothing could be placed in a new group: keep the holder, write nothing.
+                    if spec.members.iter().all(|m| is_blocked(m, None))
+                        && let Some(first) = spec.members.first()
+                        && let Some(held) =
+                            holders.iter().find(|h| h.members.contains(&first.audio_id))
+                    {
+                        return Ok(held.id);
+                    }
                     conn.execute(
                         "INSERT INTO groups (type, pack, name, kind, main_audio_id)
                          VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -280,6 +306,11 @@ impl Store {
             };
 
             {
+                // A member that was embedded and no longer is must not keep ranking in searches.
+                let mut drop_vectors = conn.prepare_cached(
+                    "DELETE FROM embeddings WHERE audio_id = ?1 AND EXISTS
+                        (SELECT 1 FROM group_members WHERE audio_id = ?1 AND embedded = 1)",
+                )?;
                 let mut stmt = conn.prepare_cached(
                     "INSERT INTO group_members (group_id, audio_id, label, sort, embedded)
                      VALUES (?1, ?2, ?3, ?4, ?5)
@@ -288,12 +319,10 @@ impl Store {
                         sort = excluded.sort, embedded = excluded.embedded",
                 )?;
                 for m in &spec.members {
-                    let blocked = holders.iter().any(|h| {
-                        h.id != target
-                            && h.members.contains(&m.audio_id)
-                            && (spec_rank(spec.group_type) < h.rank() || h.main == Some(m.audio_id))
-                    });
-                    if !blocked {
+                    if !is_blocked(m, Some(target)) {
+                        if !m.embedded {
+                            drop_vectors.execute(params![m.audio_id])?;
+                        }
                         stmt.execute(params![target, m.audio_id, m.label, m.sort, m.embedded])?;
                     }
                 }

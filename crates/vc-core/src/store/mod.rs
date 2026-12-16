@@ -39,6 +39,10 @@
 //! any generation that was not finished (so pruning after a cancel is impossible). Orphaned audio
 //! (no location left) is only collected by prune / `gc_orphans` / explicit removals, never as a
 //! side effect of re-pointing a location, so content that moved keeps its vectors, group and star.
+//! Collection is scoped: prune and removals delete only audio that lost a location in that very
+//! operation, plus audio that a scan of the same root orphaned by re-pointing (marked with the
+//! root and generation), so a cancelled scan of another root never loses its content to a prune.
+//! [`Store::gc_orphans`] is the explicit, global maintenance call.
 //!
 //! # Embedding blob layout
 //! `embeddings.vector` is [`EMBEDDING_DIM`] IEEE-754 binary16 (`f16`) values, each stored as two
@@ -60,6 +64,7 @@ mod roots;
 #[cfg(test)]
 mod tests;
 
+use std::cell::Cell;
 use std::path::Path;
 
 use rusqlite::Connection;
@@ -220,19 +225,28 @@ sql_enum! {
 /// The library database.
 pub struct Store {
     conn: Connection,
+    /// Number of open [`Store::atomic`] units.
+    depth: Cell<usize>,
 }
 
-/// Rolls the innermost `vc_sp` savepoint back when dropped while armed.
+/// Rolls the innermost `vc_sp` savepoint back when dropped while armed, and tracks nesting depth.
 struct SavepointGuard<'a> {
-    conn: &'a Connection,
+    store: &'a Store,
     armed: bool,
 }
 
 impl Drop for SavepointGuard<'_> {
     fn drop(&mut self) {
+        let depth = self.store.depth.get();
+        self.store.depth.set(depth.saturating_sub(1));
         if self.armed {
             // Best effort: the original error (or panic) is the interesting one.
-            let _ = self.conn.execute_batch("ROLLBACK TO vc_sp; RELEASE vc_sp");
+            let conn = &self.store.conn;
+            let _ = conn.execute_batch("ROLLBACK TO vc_sp; RELEASE vc_sp");
+            // The outermost level must not leave a transaction open, whatever the batch managed.
+            if depth <= 1 && !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
         }
     }
 }
@@ -254,7 +268,10 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        let store = Self { conn };
+        let store = Self {
+            conn,
+            depth: Cell::new(0),
+        };
         migrations::migrate(&store.conn)?;
         Ok(store)
     }
@@ -272,8 +289,9 @@ impl Store {
     /// The savepoint is rolled back on `Err`, on panic and when the final `RELEASE` fails.
     pub fn atomic<T>(&self, f: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
         self.conn.execute_batch("SAVEPOINT vc_sp")?;
+        self.depth.set(self.depth.get() + 1);
         let mut guard = SavepointGuard {
-            conn: &self.conn,
+            store: self,
             armed: true,
         };
         let value = f(self)?;

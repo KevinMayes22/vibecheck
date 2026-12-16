@@ -1,10 +1,16 @@
 //! Windowing per PLAN section 4. Pure arithmetic on sample counts at 48 kHz; no audio data is touched here.
 //!
-//! * Duration <= `whole_clip_max_secs` (15 s): one window covering the whole clip.
-//! * Otherwise windows of `window_secs` (10 s) every `stride_secs` (10 s). A final partial window is kept when it is
-//!   at least `min_tail_secs` long (default 5 s) so the end of a track is not ignored; shorter leftovers are dropped.
-//! * If that gives more than `max_windows` (24), the cap applies: exactly `max_windows` **full-length** windows whose
-//!   starts are spread evenly from 0 to `duration - window` (first window at the start, last ending at the end).
+//! With `n` the 48 kHz length, `W` = `window_secs` (10 s) and the tail threshold `min_tail_secs` (5 s):
+//!
+//! 1. `n <= whole_clip_max_secs` (15 s): one window, the whole clip, starting at 0. It may be shorter than `W` and up to
+//!    15 s long.
+//! 2. Longer: full `W` windows on the `stride_secs` grid while they fit. If the uncovered remainder after the last one is
+//!    at least `min_tail_secs`, one more full window aligned to the track end (`start = n - W`) is added; otherwise the
+//!    remainder is dropped. Every window of a longer track is therefore exactly `W` long.
+//! 3. More than `max_windows` (24) of those: exactly `max_windows` full windows at
+//!    `start_i = floor((n - W) * i / (max_windows - 1))`, first at the start, last ending at the track end.
+//!
+//! Fitting a window to the model's 10 s input (repeat-pad short, head-crop long) is the preprocessor's job (VC-04).
 
 use super::TARGET_SAMPLE_RATE;
 use super::error::AudioError;
@@ -66,7 +72,7 @@ impl WindowConfig {
 pub struct WindowSpec {
     /// First sample (48 kHz) of the window.
     pub start_sample: usize,
-    /// Length in samples (shorter than the window length only for a whole short clip or a kept tail).
+    /// Length in samples: the whole clip (<= 15 s) for a short track, otherwise exactly the window length.
     pub len: usize,
 }
 
@@ -97,46 +103,38 @@ pub fn plan_windows(
         }]);
     }
     let win = secs_to_samples(cfg.window_secs).max(1);
-    let stride = secs_to_samples(cfg.stride_secs).max(1);
-    let min_tail = secs_to_samples(cfg.min_tail_secs);
-
-    let mut specs = Vec::new();
-    let mut start = 0usize;
-    let mut over_cap = false;
-    while start < total_samples {
-        let avail = total_samples - start;
-        if avail >= win {
-            specs.push(WindowSpec {
-                start_sample: start,
-                len: win,
-            });
-        } else if avail >= min_tail.max(1) {
-            specs.push(WindowSpec {
-                start_sample: start,
-                len: avail,
-            });
-        } else {
-            break;
-        }
-        if specs.len() > cfg.max_windows {
-            over_cap = true;
-            break;
-        }
-        start += stride;
+    if total_samples < win {
+        // Only reachable with a whole-clip limit below the window length.
+        return Ok(vec![WindowSpec {
+            start_sample: 0,
+            len: total_samples,
+        }]);
     }
-    if !over_cap {
-        if specs.is_empty() {
-            // Total is above the whole-clip limit but shorter than min_tail (only possible with odd configs).
+    let stride = secs_to_samples(cfg.stride_secs).max(1);
+    let min_tail = secs_to_samples(cfg.min_tail_secs).max(1);
+
+    // Full windows on the stride grid while they fit, then maybe one end-aligned window for a long enough remainder.
+    let full = (total_samples - win) / stride + 1;
+    let covered_end = (full - 1) * stride + win;
+    let has_tail = total_samples - covered_end >= min_tail;
+    if full + usize::from(has_tail) <= cfg.max_windows {
+        let mut specs: Vec<WindowSpec> = (0..full)
+            .map(|i| WindowSpec {
+                start_sample: i * stride,
+                len: win,
+            })
+            .collect();
+        if has_tail {
             specs.push(WindowSpec {
-                start_sample: 0,
-                len: total_samples.min(win),
+                start_sample: total_samples - win,
+                len: win,
             });
         }
         return Ok(specs);
     }
 
     // Cap applies: evenly spread full-length windows across the track.
-    let span = total_samples.saturating_sub(win);
+    let span = total_samples - win;
     let n = cfg.max_windows;
     let specs = (0..n)
         .map(|i| {
@@ -147,7 +145,7 @@ pub fn plan_windows(
             };
             WindowSpec {
                 start_sample: start,
-                len: win.min(total_samples),
+                len: win,
             }
         })
         .collect();
@@ -187,9 +185,19 @@ mod tests {
     fn medium_tracks_use_ten_second_stride() {
         let w = plan(35.0);
         let starts: Vec<f64> = w.iter().map(WindowSpec::start_sec).collect();
-        assert_eq!(starts, vec![0.0, 10.0, 20.0, 30.0]);
-        assert_eq!(w[0].len, 10 * SR);
-        assert_eq!(w[3].len, 5 * SR, "5 s tail is kept");
+        assert_eq!(starts, vec![0.0, 10.0, 20.0, 25.0]);
+        assert!(w.iter().all(|s| s.len == 10 * SR), "every window is 10 s");
+        assert_eq!(w[3].start_sample + w[3].len, 35 * SR, "end-aligned tail");
+
+        let w = plan(25.0);
+        let starts: Vec<f64> = w.iter().map(WindowSpec::start_sec).collect();
+        assert_eq!(starts, vec![0.0, 10.0, 15.0]);
+        assert!(w.iter().all(|s| s.len == 10 * SR));
+
+        // Just over the whole-clip limit: one full window plus an end-aligned one.
+        let w = plan_windows(15 * SR + 1, &WindowConfig::default()).unwrap();
+        assert_eq!(w.len(), 2);
+        assert_eq!(w[1].start_sample, 5 * SR + 1);
     }
 
     #[test]
@@ -199,6 +207,19 @@ mod tests {
         assert!(w.iter().all(|s| s.len == 10 * SR));
         let w = plan(20.5);
         assert_eq!(w.len(), 2);
+        // Remainder of 4.999.. s is dropped, exactly 5 s is kept.
+        assert_eq!(
+            plan_windows(25 * SR - 1, &WindowConfig::default())
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            plan_windows(25 * SR, &WindowConfig::default())
+                .unwrap()
+                .len(),
+            3
+        );
     }
 
     #[test]
@@ -259,7 +280,15 @@ mod tests {
         };
         let w = plan_windows(30 * SR, &cfg).unwrap();
         let starts: Vec<f64> = w.iter().map(WindowSpec::start_sec).collect();
-        assert_eq!(starts, vec![0.0, 5.0, 10.0, 15.0, 20.0, 25.0]);
+        assert_eq!(starts, vec![0.0, 5.0, 10.0, 15.0, 20.0]);
+        let cfg = WindowConfig {
+            stride_secs: 5.0,
+            min_tail_secs: 2.0,
+            ..WindowConfig::default()
+        };
+        let w = plan_windows(33 * SR, &cfg).unwrap();
+        let starts: Vec<f64> = w.iter().map(WindowSpec::start_sec).collect();
+        assert_eq!(starts, vec![0.0, 5.0, 10.0, 15.0, 20.0, 23.0]);
     }
 
     #[test]
@@ -295,6 +324,7 @@ mod tests {
             let total = (secs * SR as f64) as usize;
             for s in plan_windows(total, &WindowConfig::default()).unwrap() {
                 assert!(s.start_sample + s.len <= total, "{secs}");
+                assert_eq!(s.len, 10 * SR, "{secs}");
             }
         }
     }

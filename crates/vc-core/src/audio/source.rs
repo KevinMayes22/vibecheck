@@ -42,13 +42,25 @@ pub fn load_file(path: &Path, max_bytes: u64) -> Result<LoadedSource, AudioError
             limit: max_bytes,
         });
     }
-    load_reader(file, max_bytes)
+    let hint = file.metadata().map_or(0, |m| m.len());
+    load_reader_with_hint(file, max_bytes, hint)
 }
 
 /// Reads any (possibly non-seekable) stream fully, hashing as it goes.
-pub fn load_reader<R: Read>(mut reader: R, max_bytes: u64) -> Result<LoadedSource, AudioError> {
+pub fn load_reader<R: Read>(reader: R, max_bytes: u64) -> Result<LoadedSource, AudioError> {
+    load_reader_with_hint(reader, max_bytes, 0)
+}
+
+/// Like [`load_reader`], with the expected size in bytes (e.g. a zip entry's uncompressed size) used to reserve the
+/// buffer up front. The hint is never trusted beyond `max_bytes`; a wrong hint only costs capacity.
+pub fn load_reader_with_hint<R: Read>(
+    mut reader: R,
+    max_bytes: u64,
+    size_hint: u64,
+) -> Result<LoadedSource, AudioError> {
     let mut hasher = crc32fast::Hasher::new();
-    let mut bytes: Vec<u8> = Vec::new();
+    let mut bytes: Vec<u8> =
+        Vec::with_capacity(usize::try_from(size_hint.min(max_bytes).min(1 << 28)).unwrap_or(0));
     let mut chunk = vec![0u8; CHUNK];
     loop {
         let n = match reader.read(&mut chunk) {
@@ -111,6 +123,21 @@ mod tests {
     fn missing_file_is_io_error() {
         let r = load_file(Path::new("definitely/not/here.wav"), 10);
         assert!(matches!(r, Err(AudioError::Io(_))));
+    }
+
+    #[test]
+    fn size_hints_never_change_the_result() {
+        let data = vec![7u8; 5000];
+        for hint in [0, 10, 5000, 1 << 40, u64::MAX] {
+            let s = load_reader_with_hint(Cursor::new(data.clone()), 1 << 20, hint).unwrap();
+            assert_eq!(s.bytes, data, "hint {hint}");
+            assert_eq!(s.crc32, crc32_of(&data));
+        }
+        // The limit still applies whatever the hint says.
+        assert!(matches!(
+            load_reader_with_hint(Cursor::new(data), 100, 5000),
+            Err(AudioError::TooLarge { .. })
+        ));
     }
 
     #[test]

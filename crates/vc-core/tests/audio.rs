@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use hound::{SampleFormat, WavSpec, WavWriter};
 use vc_core::audio::{
     AnalyzedAudio, AudioError, AudioOptions, TARGET_SAMPLE_RATE, WindowConfig, analyze_file,
-    analyze_reader, crc32_of, should_index, should_index_path,
+    analyze_reader, crc32_of, decode_bytes, should_index, should_index_path,
 };
 
 fn data_dir() -> PathBuf {
@@ -120,8 +120,11 @@ fn committed_vectors_decode_from_path_and_stream() {
         assert_eq!(from_path.info.crc32, crc32_of(&raw), "{name}");
         assert_eq!(from_path.info.sample_rate, rate, "{name}");
         assert_eq!(from_path.info.channels, 2, "{name}");
+        // Gapless: exactly one second of native frames, no codec priming or padding left.
+        let decoded = decode_bytes(&raw, ext, 3600.0).unwrap();
+        assert_eq!(decoded.mono.len(), rate as usize, "{name}: native frames");
         assert!(
-            (from_path.info.duration_secs - 1.0).abs() < 0.1,
+            (from_path.info.duration_secs - 1.0).abs() < 1e-9,
             "{name}: {}",
             from_path.info.duration_secs
         );
@@ -129,11 +132,7 @@ fn committed_vectors_decode_from_path_and_stream() {
         assert_eq!(from_path.windows.len(), 1, "{name}");
         let w = &from_path.windows[0];
         assert_eq!(w.start_sec, 0.0);
-        assert!(
-            (w.samples.len() as i64 - 48_000).abs() < 4_800,
-            "{name}: {} samples",
-            w.samples.len()
-        );
+        assert_eq!(w.samples.len(), 48_000, "{name}: 48 kHz samples");
         // Mono mix of 440 Hz + 660 Hz: both tones present, nothing at 3 kHz.
         let p440 = tone_power(&w.samples, TARGET_SAMPLE_RATE, 440.0);
         let p660 = tone_power(&w.samples, TARGET_SAMPLE_RATE, 660.0);
@@ -218,8 +217,9 @@ fn window_counts_and_starts_for_synthetic_signals() {
     };
     check(3.0, &[0.0], Some(3.0)); // short: whole clip
     check(15.0, &[0.0], Some(15.0)); // boundary: still whole clip
-    check(25.0, &[0.0, 10.0, 20.0], Some(5.0)); // medium with kept 5 s tail
-    check(34.0, &[0.0, 10.0, 20.0], Some(10.0)); // 4 s tail dropped
+    check(25.0, &[0.0, 10.0, 15.0], Some(10.0)); // medium: 5 s remainder -> end-aligned full window
+    check(35.0, &[0.0, 10.0, 20.0, 25.0], Some(10.0));
+    check(34.0, &[0.0, 10.0, 20.0], Some(10.0)); // 4 s remainder dropped
 
     // Long: capped at 24 evenly spread, full length, last window ends at the end.
     let a = analyze_bytes(sine_wav(rate, 1, 260.0), "wav").unwrap();
@@ -412,6 +412,7 @@ fn fixtures_dir_if_present() {
         return;
     };
     let mut n = 0;
+    let mut frame_counts = Vec::new();
     for e in entries.flatten() {
         let p = e.path();
         if !p.is_file() || !should_index_path(&p) {
@@ -437,6 +438,7 @@ fn fixtures_dir_if_present() {
         }
         let a =
             analyze_file(&p, &AudioOptions::default()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let decoded = decode_bytes(&raw, ext, 3600.0).unwrap();
         let b = analyze_reader(
             DripReader(Cursor::new(raw.clone())),
             ext,
@@ -451,19 +453,33 @@ fn fixtures_dir_if_present() {
             .split('_')
             .find_map(|t| t.strip_suffix('s').and_then(|d| d.parse::<f64>().ok()))
         {
-            assert!(
-                (a.info.duration_secs - secs).abs() < 0.3,
-                "{name}: {}",
-                a.info.duration_secs
-            );
+            // Every fixture is exactly its nominal length at its native rate (gapless decode).
+            let expect = (secs * f64::from(decoded.sample_rate)).round() as usize;
+            assert_eq!(decoded.mono.len(), expect, "{name}: native frames");
+            frame_counts.push(format!(
+                "{name}: {} (expected {expect})",
+                decoded.mono.len()
+            ));
             let full = (secs / 10.0).floor() as usize;
-            // A kept tail (>= 5 s) may add one more window.
-            let ok = if secs <= 15.0 {
-                a.windows.len() == 1
+            let tail = secs - full as f64 * 10.0 >= 5.0;
+            let expect_windows = if secs <= 15.0 {
+                1
             } else {
-                (full..=full + 1).contains(&a.windows.len())
+                full + usize::from(tail)
             };
-            assert!(ok, "{name}: {} windows", a.windows.len());
+            assert_eq!(a.windows.len(), expect_windows, "{name}: windows");
+            if secs > 15.0 {
+                assert!(
+                    a.windows.iter().all(|w| w.samples.len() == 480_000),
+                    "{name}: every window is 10 s"
+                );
+            } else {
+                assert_eq!(
+                    a.windows[0].samples.len(),
+                    (secs * 48_000.0).round() as usize,
+                    "{name}: whole clip"
+                );
+            }
         }
         assert!(
             a.windows
@@ -474,6 +490,78 @@ fn fixtures_dir_if_present() {
         n += 1;
     }
     eprintln!("decoded {n} fixture clips");
+    for line in frame_counts {
+        eprintln!("  {line}");
+    }
+}
+
+#[test]
+fn lossy_decode_is_not_clamped() {
+    // MP3 overshoots full scale after decoding; the pipeline must keep it (no clamp, no normalisation).
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("fixtures")
+        .join("audio");
+    let p = dir.join("orchestra_75s_mono_44k1.mp3");
+    if !p.is_file() {
+        eprintln!("fixture not present; skipping");
+        return;
+    }
+    let raw = std::fs::read(&p).unwrap();
+    let decoded = decode_bytes(&raw, Some("mp3"), 3600.0).unwrap();
+    let peak = decoded.mono.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(peak > 1.0, "decoded peak {peak}");
+    let a = analyze_file(&p, &AudioOptions::default()).unwrap();
+    let wpeak = a
+        .windows
+        .iter()
+        .flat_map(|w| w.samples.iter())
+        .fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(wpeak > 1.0, "window peak {wpeak}");
+}
+
+#[test]
+fn over_range_float_wav_is_preserved() {
+    // 32-bit float WAV with samples at +/-1.5 and -2.0; written directly (the `wav_bytes` helper clamps).
+    let spec = WavSpec {
+        channels: 1,
+        sample_rate: 48_000,
+        bits_per_sample: 32,
+        sample_format: SampleFormat::Float,
+    };
+    let mut cur = Cursor::new(Vec::new());
+    {
+        let mut w = WavWriter::new(&mut cur, spec).unwrap();
+        for i in 0..48_000 {
+            w.write_sample([1.5f32, -2.0, 0.25, -1.5][i % 4]).unwrap();
+        }
+        w.finalize().unwrap();
+    }
+    let bytes = cur.into_inner();
+    let decoded = decode_bytes(&bytes, Some("wav"), 3600.0).unwrap();
+    assert_eq!(decoded.mono.len(), 48_000);
+    assert_eq!(&decoded.mono[..4], &[1.5, -2.0, 0.25, -1.5]);
+    let a = analyze_bytes(bytes, "wav").unwrap();
+    let peak = a.windows[0]
+        .samples
+        .iter()
+        .fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(peak > 1.5, "window peak {peak}");
+}
+
+#[test]
+fn invalid_max_duration_is_an_error() {
+    let bytes = sine_wav(8_000, 1, 1.0);
+    for bad in [f64::NAN, 0.0, -1.0, f64::INFINITY] {
+        assert!(
+            matches!(
+                decode_bytes(&bytes, Some("wav"), bad),
+                Err(AudioError::InvalidConfig(_))
+            ),
+            "{bad}"
+        );
+    }
 }
 
 // --- helpers -------------------------------------------------------------------------------------------------

@@ -2,7 +2,7 @@
 //! empty [`Tags`].
 
 use std::io::Cursor;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::catch_unwind;
 
 use lofty::file::{TaggedFile, TaggedFileExt};
 use lofty::probe::Probe;
@@ -30,7 +30,7 @@ impl Tags {
 
 /// Reads tags from an in-memory file. Format is detected from content. Never panics, never errors.
 pub fn read_tags(bytes: &[u8]) -> Tags {
-    catch_unwind(AssertUnwindSafe(|| read_tags_inner(bytes))).unwrap_or_default()
+    catch_unwind(|| read_tags_inner(bytes)).unwrap_or_default()
 }
 
 fn read_tags_inner(bytes: &[u8]) -> Tags {
@@ -45,8 +45,13 @@ fn read_tags_inner(bytes: &[u8]) -> Tags {
     // Merge: prefer the primary tag but fill gaps from any other tag in the file.
     let mut out = Tags::default();
     let primary = file.primary_tag();
-    for tag in primary.into_iter().chain(file.tags().iter()) {
-        merge(&mut out, tag);
+    if let Some(p) = primary {
+        merge(&mut out, p);
+    }
+    for tag in file.tags() {
+        if !primary.is_some_and(|p| std::ptr::eq(p, tag)) {
+            merge(&mut out, tag);
+        }
     }
     out
 }

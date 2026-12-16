@@ -13,6 +13,7 @@
 mod decode;
 mod error;
 mod junk;
+mod mp4;
 mod resample;
 mod source;
 mod tags;
@@ -21,14 +22,16 @@ mod window;
 use std::io::Read;
 use std::path::Path;
 
-pub use decode::{DecodedAudio, decode_bytes};
+pub use decode::{DecodedAudio, MAX_DECODED_SAMPLES, decode_bytes};
 pub use error::AudioError;
 pub use junk::{
     SUPPORTED_EXTENSIONS, extension_of, has_supported_extension, is_junk_path,
     is_supported_extension, should_index, should_index_path,
 };
 pub use resample::{Resampler, resample};
-pub use source::{DEFAULT_MAX_INPUT_BYTES, LoadedSource, crc32_of, load_file, load_reader};
+pub use source::{
+    DEFAULT_MAX_INPUT_BYTES, LoadedSource, crc32_of, load_file, load_reader, load_reader_with_hint,
+};
 pub use tags::{Tags, read_tags};
 pub use window::{WindowConfig, WindowSpec, plan_windows};
 
@@ -81,7 +84,8 @@ pub struct AudioInfo {
 pub struct AudioWindow {
     /// Start of the window within the track, seconds.
     pub start_sec: f64,
-    /// Mono samples at [`TARGET_SAMPLE_RATE`]. Shorter than the window length only for a short clip or kept tail.
+    /// Mono samples at [`TARGET_SAMPLE_RATE`]. A clip of up to 15 s is one window of its own length (any length up to
+    /// 15 s); every window of a longer track is exactly 10 s. Fitting to the model input is the preprocessor's job.
     pub samples: Vec<f32>,
 }
 

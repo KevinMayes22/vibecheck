@@ -1,10 +1,14 @@
 //! symphonia decoding of an in-memory buffer into mono `f32` at the file's native sample rate.
 //!
 //! Corrupt packets are skipped and counted (`skipped_packets`); a file that yields no audio at all is an error.
-//! Panics inside the decoder (possible with hostile input) are caught and reported as [`AudioError::Corrupt`].
+//! Panics inside the decoder (possible with hostile input) are caught and reported as [`AudioError::Corrupt`]; this
+//! relies on `panic = "unwind"` (see the root `Cargo.toml`).
+//!
+//! Output is gapless: MP3 (LAME tag) and Vorbis are trimmed by symphonia; AAC/ALAC in MP4 is trimmed here from the edit
+//! list / `iTunSMPB` (symphonia 0.6 does not apply them), see `mp4.rs`.
 
 use std::io::Cursor;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::catch_unwind;
 
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error as SymError;
@@ -15,6 +19,7 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 
 use super::error::AudioError;
+use super::mp4;
 
 /// Decoded, downmixed audio at its native rate.
 #[derive(Debug, Clone)]
@@ -36,24 +41,67 @@ impl DecodedAudio {
     }
 }
 
+/// Hard ceiling on decoded mono samples, independent of the native rate: one hour at 48 kHz (~690 MB of `f32`).
+pub const MAX_DECODED_SAMPLES: usize = 3600 * 48_000;
+
 /// Decodes `bytes`. `ext_hint` (e.g. `"wav"`) only helps format detection; content decides.
-/// `max_duration_secs` bounds memory: decoding stops with [`AudioError::TooLong`] beyond it.
+/// `max_duration_secs` (finite, > 0) bounds memory: decoding stops with [`AudioError::TooLong`] beyond it, and never
+/// holds more than [`MAX_DECODED_SAMPLES`] samples whatever the sample rate.
 pub fn decode_bytes(
     bytes: &[u8],
     ext_hint: Option<&str>,
     max_duration_secs: f64,
 ) -> Result<DecodedAudio, AudioError> {
+    if !max_duration_secs.is_finite() || max_duration_secs <= 0.0 {
+        return Err(AudioError::InvalidConfig(
+            "max_duration_secs must be finite and > 0".into(),
+        ));
+    }
     if bytes.is_empty() {
         return Err(AudioError::Empty);
     }
-    match catch_unwind(AssertUnwindSafe(|| {
-        decode_inner(bytes, ext_hint, max_duration_secs)
-    })) {
+    match catch_unwind(|| decode_inner(bytes, ext_hint, max_duration_secs)) {
         Ok(r) => r,
-        Err(_) => Err(AudioError::Corrupt(
-            "decoder panicked on malformed input".into(),
-        )),
+        Err(payload) => Err(AudioError::Corrupt(format!(
+            "decoder panicked: {}",
+            panic_message(payload.as_ref())
+        ))),
     }
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".into())
+}
+
+/// Largest number of samples to hold for a stream at `rate` Hz.
+fn sample_cap(rate: u32, max_duration_secs: f64) -> usize {
+    let by_duration = (f64::from(rate) * max_duration_secs).min(usize::MAX as f64) as usize;
+    by_duration.min(MAX_DECODED_SAMPLES)
+}
+
+/// Checks the frame count a container header declares against the cap. Returns how many samples to reserve: only a
+/// hint, so a hostile header cannot reserve more than the input could plausibly decode to.
+fn check_declared_frames(
+    frames: u64,
+    rate: u32,
+    max_samples: usize,
+    input_len: usize,
+) -> Result<usize, AudioError> {
+    if frames > max_samples as u64 {
+        return Err(AudioError::TooLong {
+            limit_secs: cap_secs(max_samples, rate),
+        });
+    }
+    Ok((frames as usize).min(input_len.saturating_mul(64)))
+}
+
+/// The limit in seconds that `cap` samples at `rate` Hz correspond to (reported in [`AudioError::TooLong`]).
+fn cap_secs(cap: usize, rate: u32) -> f64 {
+    cap as f64 / f64::from(rate.max(1))
 }
 
 fn decode_inner(
@@ -95,12 +143,23 @@ fn decode_inner(
             other => AudioError::Corrupt(other.to_string()),
         })?;
 
+    let mut max_samples = usize::MAX;
+    let mut mono: Vec<f32> = Vec::new();
+    if let Some(rate) = params.sample_rate.filter(|&r| r > 0) {
+        max_samples = sample_cap(rate, max_duration_secs);
+        if let Some(frames) = track.num_frames {
+            mono.reserve(check_declared_frames(
+                frames,
+                rate,
+                max_samples,
+                bytes.len(),
+            )?);
+        }
+    }
     let mut sample_rate: Option<u32> = None;
     let mut channels: usize = 0;
-    let mut mono: Vec<f32> = Vec::new();
     let mut interleaved: Vec<f32> = Vec::new();
     let mut skipped_packets = 0u32;
-    let mut max_samples = usize::MAX;
 
     loop {
         let packet = match format.next_packet() {
@@ -138,8 +197,7 @@ fn decode_inner(
                     None => {
                         sample_rate = Some(rate);
                         channels = ch;
-                        max_samples =
-                            (f64::from(rate) * max_duration_secs).min(usize::MAX as f64) as usize;
+                        max_samples = sample_cap(rate, max_duration_secs);
                     }
                     Some(r) if r != rate || channels != ch => {
                         return Err(AudioError::Unsupported(
@@ -162,7 +220,7 @@ fn decode_inner(
                 }
                 if mono.len() > max_samples {
                     return Err(AudioError::TooLong {
-                        limit_secs: max_duration_secs,
+                        limit_secs: cap_secs(max_samples, rate),
                     });
                 }
             }
@@ -189,6 +247,16 @@ fn decode_inner(
     if mono.is_empty() {
         return Err(AudioError::NoAudio);
     }
+    if let Some(trim) = mp4::read_trim(bytes) {
+        let (skip, keep) = trim.at_rate(sample_rate);
+        // A trim that would leave nothing is bogus metadata: keep the untrimmed audio.
+        if skip < mono.len() {
+            mono.drain(..skip);
+            if let Some(keep) = keep.filter(|&k| k > 0) {
+                mono.truncate(keep);
+            }
+        }
+    }
     Ok(DecodedAudio {
         sample_rate,
         channels: channels.min(usize::from(u16::MAX)) as u16,
@@ -199,4 +267,53 @@ fn decode_inner(
 
 fn finite(v: f32) -> f32 {
     if v.is_finite() { v } else { 0.0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_cap_is_fixed_regardless_of_rate() {
+        assert_eq!(sample_cap(48_000, 3600.0), MAX_DECODED_SAMPLES);
+        assert_eq!(sample_cap(192_000, 3600.0), MAX_DECODED_SAMPLES);
+        assert_eq!(sample_cap(384_000, 1e12), MAX_DECODED_SAMPLES);
+        assert_eq!(sample_cap(8_000, 3600.0), 28_800_000);
+        assert_eq!(sample_cap(44_100, 1.0), 44_100);
+        assert!((cap_secs(MAX_DECODED_SAMPLES, 192_000) - 900.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn declared_frames_are_checked_before_decoding() {
+        let cap = sample_cap(8_000, 3600.0);
+        assert!(matches!(
+            check_declared_frames(1_000_000_000, 8_000, cap, 1_000),
+            Err(AudioError::TooLong { limit_secs }) if (limit_secs - 3600.0).abs() < 1e-9
+        ));
+        // 192 kHz is held to the fixed sample ceiling: 900 s, not 3600 s.
+        let cap = sample_cap(192_000, 3600.0);
+        assert!(check_declared_frames(cap as u64, 192_000, cap, 1 << 30).is_ok());
+        assert!(check_declared_frames(cap as u64 + 1, 192_000, cap, 1 << 30).is_err());
+        // The reserve is bounded by the input size.
+        assert_eq!(
+            check_declared_frames(1_000_000, 8_000, cap, 100).ok(),
+            Some(6_400)
+        );
+        assert_eq!(
+            check_declared_frames(100, 8_000, cap, 1 << 20).ok(),
+            Some(100)
+        );
+    }
+
+    #[test]
+    fn panic_payload_is_reported() {
+        let payload =
+            catch_unwind(|| -> u8 { std::panic::panic_any("static message") }).unwrap_err();
+        assert_eq!(panic_message(payload.as_ref()), "static message");
+        let payload =
+            catch_unwind(|| -> u8 { std::panic::panic_any(String::from("owned")) }).unwrap_err();
+        assert_eq!(panic_message(payload.as_ref()), "owned");
+        let payload = catch_unwind(|| -> u8 { std::panic::panic_any(5u8) }).unwrap_err();
+        assert_eq!(panic_message(payload.as_ref()), "unknown panic");
+    }
 }

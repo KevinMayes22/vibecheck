@@ -8,7 +8,8 @@
 //!   e.g. to skip an already-embedded duplicate before spending decode time.
 //! * [`should_index`] and friends - the shared junk filter (`__MACOSX/`, `._*`, `.DS_Store`, non-audio).
 //!
-//! The resampler lives behind [`resample`]/[`Resampler`] in `resample.rs`; see its docs for how VC-04 can swap it.
+//! The resampler lives behind [`resample`]/[`Resampler`] in `resample.rs` (the single swap point); since VC-04 it is
+//! the golden reference's `resample_poly` (Kaiser beta 5), see its docs.
 
 mod decode;
 mod error;
@@ -28,7 +29,7 @@ pub use junk::{
     SUPPORTED_EXTENSIONS, extension_of, has_supported_extension, is_junk_path,
     is_supported_extension, should_index, should_index_path,
 };
-pub use resample::{Resampler, resample};
+pub use resample::{MAX_RATIO_FACTOR, ResamplePath, Resampler, resample};
 pub use source::{
     DEFAULT_MAX_INPUT_BYTES, LoadedSource, crc32_of, load_file, load_reader, load_reader_with_hint,
 };

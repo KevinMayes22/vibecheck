@@ -1,7 +1,7 @@
 ---
 id: VC-03
 title: ONNX export (both models) + golden parity fixtures
-status: review
+status: done
 milestone: M0
 model: claude-opus-5-5
 effort: high
@@ -74,3 +74,4 @@ ONNX audio/text encoders for both candidate models, plus golden reference output
   fit to model input. Goldens regenerated for both models: 22 windows (orchestra_75s #7 exact at 65 s; tail_5s is now a
   5 s whole-clip repeatpad case); 94/94 checks; 19.66 MB; byte-identical across two runs; stdout redirected to a file.
   Stored samples/mels unchanged (the new #7 has embeddings only). Deleted models/larger_clap_music (probe uses PyTorch).
+- 2026-12-16 coordinator: Opus review CHANGES REQUIRED (Windows stdout crash, FEATURES.md ownership/tokenizer notes) → fixed r1; owner switched candidate 2 to larger_clap_general (Apache-2.0, unfused, 512, same preprocessor/tokenizer) → r1; settled windowing rule → r2 (22 windows, 94/94 checks, 19.66 MB, byte-deterministic). Gates re-run on merged main. Merged.

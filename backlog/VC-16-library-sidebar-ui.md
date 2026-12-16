@@ -1,0 +1,25 @@
+---
+id: VC-16
+title: Library sidebar UI: folders, scan progress, offline, scan errors
+status: todo
+milestone: M3
+model: claude-sonnet-5-5
+effort: medium
+depends-on: [VC-15]
+branch: agent/vc-16-library-sidebar-ui
+---
+
+## Goal
+Manage library roots and watch scans.
+
+## Scope
+- Add Music Folder (native dialog), root list with track counts, offline indicator + volume label, Re-scan / Remove (confirm).
+- Nesting messages from backend shown inline. Root-missing confirmation dialog (prune or keep).
+- Live progress bar, current file, processed/total/skipped/errors, queued scans, Cancel.
+- Scan errors panel (file, error, time).
+
+## Acceptance
+- Component tests with mocked events; manual run against fixtures.
+
+## Log
+- 2026-12-16 created.

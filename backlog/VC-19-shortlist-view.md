@@ -1,0 +1,24 @@
+---
+id: VC-19
+title: Shortlist view
+status: todo
+milestone: M3
+model: claude-haiku-5-5
+effort: medium
+depends-on: [VC-18]
+branch: agent/vc-19-shortlist-view
+---
+
+## Goal
+See and audition starred tracks.
+
+## Scope
+- Sidebar entry "Shortlist (N)"; view lists starred tracks (newest first) using the same row component as results
+  (no match pill); unstar; play; reveal; drag-out; offline greyed.
+- Backend commands already exist (VC-13); add none unless missing (then stop and report).
+
+## Acceptance
+- Component test: star from results appears in shortlist; unstar removes it.
+
+## Log
+- 2026-12-16 created.

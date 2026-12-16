@@ -1,0 +1,27 @@
+---
+id: VC-21
+title: Model update prompt + background re-index + atomic swap
+status: todo
+milestone: M4
+model: claude-opus-5-5
+effort: high
+depends-on: [VC-12, VC-13]
+branch: agent/vc-21-model-update-reindex
+---
+
+## Goal
+Move a library to a new model revision without ever mixing vectors or losing search.
+
+## Scope
+- Detect when the manifest's pinned model id/revision differs from the active one in `meta`.
+- Prompt (Update / Later) with size and "your library will be re-indexed".
+- Download new model; re-index all online roots under the new model id in the background while search keeps using the old
+  model; offline roots are re-indexed when they reconnect (track per-root completion).
+- Swap the active model atomically when complete (or when the user chooses "switch now, re-index offline drives later";
+  results from un-reindexed roots are hidden until done). Delete old vectors and model files after swap.
+
+## Acceptance
+- Tests: two fake model ids, search never mixes, swap is atomic, interrupted re-index resumes.
+
+## Log
+- 2026-12-16 created.

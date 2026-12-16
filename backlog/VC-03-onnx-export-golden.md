@@ -1,0 +1,33 @@
+---
+id: VC-03
+title: ONNX export (both models) + golden parity fixtures
+status: todo
+milestone: M0
+model: claude-opus-5-5
+effort: high
+depends-on: [VC-02]
+branch: agent/vc-03-onnx-export-golden
+---
+
+## Goal
+ONNX audio/text encoders for both candidate models, plus golden reference outputs the Rust side must match.
+
+## Scope
+- `tools/fetch_xenova.py`: download `Xenova/clap-htsat-unfused` (`onnx/audio_model.onnx`, `onnx/text_model.onnx`,
+  `tokenizer.json`, `preprocessor_config.json`) to a local dir outside git; record revision + SHA-256 + size.
+- `tools/export_onnx.py`: export `laion/larger_clap_music` audio and text encoders (projected 512-dim outputs) to ONNX with
+  the same input/output signatures as the Xenova files. Document opset and dynamic axes (batch of audio windows).
+- `tools/golden.py`: for every fixture and both models, using the **PyTorch HF reference** (`ClapProcessor` + `ClapModel`):
+  decode to 48 kHz mono, apply PLAN section 4 windowing, save mel input features, audio embeddings, and text embeddings +
+  token ids for ~10 fixed queries (raw and templated). Save under `fixtures/golden/<model>/` as `.npy` + JSON index
+  (keep < 20 MB; store mels for a subset if needed).
+- Verify ONNX vs PyTorch embeddings (cosine >= 0.9999) for both models; confirm Xenova export matches `laion/clap-htsat-unfused`.
+- Write `tools/FEATURES.md`: the exact feature-extractor behaviour for our windows (truncation/padding mode, STFT/mel params,
+  normalisation, resampler used). This is the spec VC-04 implements.
+
+## Acceptance
+- Golden files committed; ONNX files NOT committed (gitignored) but reproducible from the scripts.
+- Final report includes a table of ONNX-vs-PyTorch cosine per model.
+
+## Log
+- 2026-12-16 created.

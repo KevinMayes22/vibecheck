@@ -1,0 +1,24 @@
+---
+id: VC-24
+title: README + user guide
+status: todo
+milestone: M4
+model: claude-haiku-5-5
+effort: medium
+depends-on: [VC-22]
+branch: agent/vc-24-readme-user-guide
+---
+
+## Goal
+Friends can install and use it without asking.
+
+## Scope
+- README: what it is, privacy (100% local), install (SmartScreen "More info -> Run anyway"), first run model download,
+  adding folders, external drives, searching tips, shortlist, drag-out, where data lives, logs for bug reports, uninstall.
+- Dev section: prerequisites, gates, layout (link PLAN/backlog).
+
+## Acceptance
+- Every claim matches current app behaviour (check against PLAN and code).
+
+## Log
+- 2026-12-16 created.

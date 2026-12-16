@@ -1,0 +1,26 @@
+---
+id: VC-22
+title: Installer: NSIS per-user, icons, versioning, release smoke test
+status: todo
+milestone: M4
+model: claude-sonnet-5-5
+effort: medium
+depends-on: [VC-19]
+branch: agent/vc-22-installer
+---
+
+## Goal
+An installer the owner can hand to friends.
+
+## Scope
+- Tauri bundler NSIS, `installMode: currentUser`, WebView2 download bootstrapper, app icons, version from Cargo/package.
+- ONNX Runtime DirectML DLLs bundled correctly (verify `ort` load on a clean user profile).
+- `scripts/release.ps1`: gates + `pnpm tauri build`, outputs installer path + SHA-256.
+- Smoke test: install as a fresh Windows user, first-run Setup, download, scan fixtures, search, play, uninstall leaves
+  `%LOCALAPPDATA%` data (document it).
+
+## Acceptance
+- Installer built; smoke test steps and results recorded in the Log.
+
+## Log
+- 2026-12-16 created.

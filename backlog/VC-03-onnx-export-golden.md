@@ -48,3 +48,21 @@ ONNX audio/text encoders for both candidate models, plus golden reference output
   (mteb #5069, HF discussion #2). Export/parity are fine; the candidate choice (PLAN section 3) is not changed here.
   larger_clap_music_and_speech and larger_clap_general probe healthy (4/4).
 - 2026-12-16 coordinator: owner chose `laion/larger_clap_general` to replace the broken `larger_clap_music` (PLAN §3 updated). Fix round: export + goldens for larger_clap_general, confirm its licence and no-fusion/512-dim config.
+- 2026-12-16 builder (fix round 1): larger_clap_music replaced by laion/larger_clap_general @ ada0c23a (latest; weights in
+  bd550275). Licence Apache-2.0 (model card front matter + Hub tag; recorded in MANIFEST.json). Unfused (enable_fusion absent
+  -> default False, asserted), projection_dim 512 (asserted); preprocessor_config.json and tokenizer.json byte-identical to
+  Xenova's, so mel/ stays shared. Our opset-17 export: audio 279977921 B sha256 0f376daf…, text 501431430 B 4044d0cc…
+  (two exports byte-identical). larger_clap_music dropped from MODELS/export/goldens; probe_models.py keeps it, every
+  revision now pinned in vc_common.py.
+- 2026-12-16 builder: golden.py 81/81 checks; ONNX vs PyTorch cos min audio 0.99999999984 / text 0.99999999999 (unfused,
+  Xenova), 0.99999999988 / 0.999999999998 (larger_clap_general); own unfused re-export == Xenova. probe: general 4/4,
+  text-text off-diag 0.168, audio-audio 0.464 (music still 1/4, 0.999 / 0.962). fixtures/golden 19.64 MB (golden.py fails at
+  >= 20 MB), byte-identical across two runs.
+- 2026-12-16 builder: review fixes. sys.stdout.reconfigure(utf-8) in golden.py and probe_models.py (verified with stdout
+  redirected to a file). Window rule moved to one WINDOW_RULE dict in golden.py (crop_10_15s head|centre, tail
+  drop|end_aligned), recorded in index.json; windows record fed_offset; path "head_crop" renamed "crop". FEATURES.md:
+  crop/tail/cap labelled provisional (VC-06), goldens DO change if the rule changes; tokenizer BatchLongest padding trap
+  (with_padding(None) or single encode) and null truncation (enforce 512; 513 fails in ORT Gather); resampler filter-size
+  guard (47999 Hz -> 960001 taps) and zero-length decode -> decode error. AIFF window 0 samples + mel stored; 12 s crop case
+  gets mel_file (deduped onto w0) + samples_pieces. scipy/tokenizers/huggingface-hub pinned in pyproject (re-locked; scipy
+  1.15.3 for all Pythons).

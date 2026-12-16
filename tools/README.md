@@ -27,12 +27,13 @@ Model files are **never committed**. They go to `VC_MODELS_DIR` if set, otherwis
 Nothing is ever uploaded.
 ```
 uv run python fetch_xenova.py        # Xenova/clap-htsat-unfused ONNX + tokenizer + preprocessor -> MANIFEST.json (sha256, size)
-uv run python export_onnx.py         # laion/larger_clap_music -> ONNX (opset 17), same signatures as Xenova
+uv run python export_onnx.py         # laion/larger_clap_general -> ONNX (opset 17), same signatures as Xenova
 uv run python export_onnx.py --model clap-htsat-unfused   # optional: exporter cross-check against Xenova
 uv run python golden.py              # all parity checks, then rewrites ../fixtures/golden/ (needs ffmpeg on PATH)
 uv run python golden.py --check-only # checks only
-uv run python probe_models.py        # embedding-collapse probe (see FEATURES.md section 8)
+uv run python probe_models.py        # embedding-collapse probe, pinned revisions (FEATURES.md section 8)
 ```
 `FEATURES.md` is the exact feature-extraction spec that the Rust side (VC-04) implements, plus the golden file layout.
-`golden.py` exits non-zero if any check fails, and its output is byte-identical across runs.
+`golden.py` exits non-zero if any check fails, and its output is byte-identical across runs. The provisional windowing
+rule (owned by VC-06) is `WINDOW_RULE` in `golden.py`; change it there and regenerate.
 Set `HF_HUB_OFFLINE=1` once the checkpoints are cached.

@@ -7,7 +7,7 @@ Writes fixtures/golden/ (see FEATURES.md section "Golden files"). --check-only r
 
 Reference pipeline (spec in FEATURES.md):
   ffmpeg decode (native rate, native channels, f32) -> mono mean (f64) -> polyphase Kaiser-sinc resample to 48 kHz (f64)
-  -> float32 -> PLAN section 4 windows -> HF ClapProcessor (rand_trunc / repeatpad) -> ClapModel.get_audio_features.
+  -> float32 -> PLAN section 4 windows (WINDOW_RULE) -> HF ClapProcessor (repeatpad) -> ClapModel.get_audio_features.
 Checks (any failure exits non-zero):
   * our numpy resampler == scipy.signal.resample_poly (max abs < 1e-6)
   * our numpy mel implementation of FEATURES.md == HF ClapFeatureExtractor (max abs < 1e-3 dB)
@@ -52,6 +52,9 @@ from vc_common import (
 )
 
 COS_MIN = 0.9999
+GOLDEN_MAX_BYTES = 20_000_000
+# Where each model's ONNX files live under models_dir(): the published Xenova export for unfused, ours for general.
+ONNX_DIRS = {"clap-htsat-unfused": "xenova-clap-htsat-unfused", "larger_clap_general": "larger_clap_general"}
 TEMPLATE = "This is a piece of music that sounds like: {query}"
 QUERIES = [
     "Summery upbeat acoustic",
@@ -66,11 +69,12 @@ QUERIES = [
     "HEAVY METAL guitar riff, 120 BPM",
 ]
 
-# Windows whose fed samples and mel are stored (the rest only get embeddings), chosen to cover every code path
-# while keeping fixtures/golden < 20 MB.  Key: window id.
-STORE_MEL = {
+# Windows whose samples (the window's 48 kHz mono samples, before repeatpad/crop) and mel are stored; the rest only
+# get embeddings. Chosen to cover every code path while keeping fixtures/golden < 20 MB.  Key: window id.
+STORE_SAMPLES = {
     "ambient_pad_6s_mono_48k_24bit#0",  # 24-bit PCM, 48 kHz (no resample), repeatpad
     "guitar_solo_8s_mono_44k1_16bit#0",  # 44.1 kHz -> resampler, repeatpad with zero tail
+    "synth_hiphop_6s_mono_44k1_16bit#0",  # AIFF (big-endian PCM) + resample, repeatpad
     "ambient_pad_20s_mono_48k_16bit#0",  # lossless exact 10 s windows
     "ambient_pad_20s_mono_48k_16bit#1",
     "synth_hiphop_20s_stereo_48k#0",  # MP3 at 48 kHz: decoder only, stereo downmix
@@ -80,6 +84,9 @@ STORE_MEL = {
     "synthetic:orchestra_75s_tail_5s",  # over-range, repeatpad
     "synthetic:ambient_pad_20s_head_0.7s",  # many repeats + zero tail
 }
+# Plus mel only for the 10-15 s crop case: its samples are pieces of stored windows (samples_pieces). A mel that is
+# byte-identical to one already stored points at that file instead of being written twice.
+STORE_MEL = STORE_SAMPLES | {"synthetic:ambient_pad_20s_head_12s"}
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -155,33 +162,72 @@ def to_48k_mono(data: np.ndarray, rate: int) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Windowing (PLAN section 4) and the deterministic replacement for rand_trunc
+# Windowing. PLAN section 4 fixes the 10 s window, "<= 15 s is one whole-clip window" and the cap of 24. The choices
+# in WINDOW_RULE are PROVISIONAL and owned by VC-06; this is the only place they live. To regenerate the goldens with
+# another rule, edit WINDOW_RULE and rerun golden.py (index.json records the rule used, windows[] the result).
 # ---------------------------------------------------------------------------------------------------------------
 
 
+WINDOW_RULE = {"crop_10_15s": "head", "tail": "drop"}
+# crop_10_15s: where a 10-15 s whole-clip window is cut to 10 s.  "head": offset 0 | "centre": (len - 480000) // 2.
+#              (HF's rand_trunc would pick a random offset; any fixed rule makes it deterministic.)
+# tail:        > 15 s clips, remainder < 10 s after the last full stride window.  "drop" | "end_aligned": add one
+#              full window ending at the end of the clip (it overlaps the previous one).
+# The cap spread (round(linspace) over the window starts) is a placeholder too; no fixture reaches the cap.
+
+
 def plan_windows(n: int) -> list[tuple[int, int]]:
-    """(start, length) in 48 kHz samples. <= 15 s: whole clip. Else full 10 s windows on a 10 s stride (tail < 10 s
-    dropped), capped at MAX_WINDOWS spread evenly (cap never reached by the fixtures)."""
+    """(start, length) in 48 kHz samples, per WINDOW_RULE."""
     if n <= SHORT_CLIP_MAX_SAMPLES:
         return [(0, n)]
     count = (n - WINDOW_SAMPLES) // STRIDE_SAMPLES + 1
     starts = [k * STRIDE_SAMPLES for k in range(count)]
-    if count > MAX_WINDOWS:
-        idx = np.round(np.linspace(0, count - 1, MAX_WINDOWS)).astype(int)
+    if WINDOW_RULE["tail"] == "end_aligned":
+        if starts[-1] + WINDOW_SAMPLES < n:
+            starts.append(n - WINDOW_SAMPLES)
+    elif WINDOW_RULE["tail"] != "drop":
+        raise ValueError(f"unknown tail rule {WINDOW_RULE['tail']!r}")
+    if len(starts) > MAX_WINDOWS:
+        idx = np.round(np.linspace(0, len(starts) - 1, MAX_WINDOWS)).astype(int)
         starts = [starts[i] for i in idx]
     return [(s, WINDOW_SAMPLES) for s in starts]
 
 
-def extractor_input(wave: np.ndarray) -> tuple[np.ndarray, str]:
-    """What we hand to the HF extractor for one PLAN window, and the extractor path it takes.
+def crop_offset(n: int) -> int:
+    """Offset of the 10 s crop inside a 10-15 s whole-clip window of n samples, per WINDOW_RULE."""
+    rule = WINDOW_RULE["crop_10_15s"]
+    if rule == "head":
+        return 0
+    if rule == "centre":
+        return (n - WINDOW_SAMPLES) // 2
+    raise ValueError(f"unknown crop rule {rule!r}")
 
-    rand_trunc would pick a random 10 s crop for 10-15 s clips; we make it deterministic by taking the head
-    (offset 0) before calling the extractor, which then sees exactly 480000 samples."""
+
+def extractor_input(wave: np.ndarray) -> tuple[np.ndarray, str, int]:
+    """What we hand to the HF extractor for one window: (samples, extractor path, their offset in the window).
+
+    Windows > 10 s (only 10-15 s whole clips) are cut by crop_offset before the extractor, which then sees exactly
+    480000 samples and never reaches its random rand_trunc. Shorter windows go through the extractor's repeatpad."""
     if len(wave) > WINDOW_SAMPLES:
-        return wave[:WINDOW_SAMPLES], "head_crop"
+        off = crop_offset(len(wave))
+        return wave[off: off + WINDOW_SAMPLES], "crop", off
     if len(wave) == WINDOW_SAMPLES:
-        return wave, "exact"
-    return wave, "repeatpad"
+        return wave, "exact", 0
+    return wave, "repeatpad", 0
+
+
+def samples_pieces(w: dict, stored: list[dict]) -> list[dict] | None:
+    """A window's samples as consecutive pieces of stored sample files of the same source, or None."""
+    pieces, pos, end = [], w["start"], w["start"] + w["length"]
+    while pos < end:
+        hit = next((x for x in stored if x["source"] == w["source"] and x["start"] <= pos < x["start"] + x["length"]),
+                   None)
+        if hit is None:
+            return None
+        take = min(end, hit["start"] + hit["length"]) - pos
+        pieces.append({"file": hit["samples_file"], "offset": pos - hit["start"], "length": take})
+        pos += take
+    return pieces
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -268,16 +314,14 @@ def onnx_session(path: Path) -> ort.InferenceSession:
 
 
 def main() -> None:
+    sys.stdout.reconfigure(encoding="utf-8")  # query text has emoji/curly quotes; cp1252 fails when redirected
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--check-only", action="store_true")
     args = ap.parse_args()
     torch.set_grad_enabled(False)
     fails = Failures()
     mdir = models_dir()
-    onnx_dirs = {
-        "clap-htsat-unfused": mdir / "xenova-clap-htsat-unfused",
-        "larger_clap_music": mdir / "larger_clap_music",
-    }
+    onnx_dirs = {mid: mdir / ONNX_DIRS[mid] for mid in MODELS}
     for d in onnx_dirs.values():
         if not (d / "onnx" / "audio_model.onnx").exists():
             sys.exit(f"missing {d}; run fetch_xenova.py and export_onnx.py first")
@@ -328,8 +372,8 @@ def main() -> None:
                     "note": "PLAN windows drop the < 10 s tail; this case exercises repeatpad on over-range audio"})
     windows.append({"id": "synthetic:ambient_pad_20s_head_12s", "source": "ambient_pad_20s_mono_48k_16bit",
                     "start": 0, "length": 12 * SAMPLE_RATE, "synthetic": True,
-                    "note": "a 10-15 s whole-clip window: rand_trunc made deterministic by head crop; its mel must equal "
-                            "ambient_pad_20s_mono_48k_16bit#0"})
+                    "note": "the first 12 s of the 20 s FLAC: a 10-15 s whole-clip window, cut to 10 s at fed_offset "
+                            "by WINDOW_RULE.crop_10_15s (provisional, VC-06)"})
     windows.append({"id": "synthetic:ambient_pad_20s_head_0.7s", "source": "ambient_pad_20s_mono_48k_16bit",
                     "start": 0, "length": int(0.7 * SAMPLE_RATE), "synthetic": True,
                     "note": "repeatpad: 14 repeats + 9600 zeros"})
@@ -341,8 +385,9 @@ def main() -> None:
     feats = []
     for w in windows:
         seg = waves[w["source"]][w["start"]: w["start"] + w["length"]]
-        fed, mode = extractor_input(seg)
+        fed, mode, off = extractor_input(seg)
         w["extractor_path"] = mode
+        w["fed_offset"] = off
         w["fed_length"] = int(len(fed))
         per_model = []
         for mid, proc in processors.items():
@@ -357,9 +402,15 @@ def main() -> None:
         fails.check(err < 1e-3, f"FEATURES.md mel == HF for {w['id']} ({mode}, max abs {err:.2e} dB)")
         feats.append(mel_hf)
     feats_arr = np.stack(feats)[:, None]  # [N, 1, 1001, 64]
+    # The crop rule, encoded: the 12 s window's mel equals that of any 10 s window starting where the crop starts
+    # (with crop_10_15s="head", ambient_pad_20s_mono_48k_16bit#0; another rule has no such window and gets its own mel).
     head12 = next(i for i, w in enumerate(windows) if w["id"] == "synthetic:ambient_pad_20s_head_12s")
-    first = next(i for i, w in enumerate(windows) if w["id"] == "ambient_pad_20s_mono_48k_16bit#0")
-    fails.check(np.array_equal(feats_arr[head12], feats_arr[first]), "head-crop 12 s mel == 20 s FLAC window 0 mel")
+    w12 = windows[head12]
+    for i, w in enumerate(windows):
+        if (i != head12 and w["source"] == w12["source"] and w["length"] == WINDOW_SAMPLES
+                and w["start"] == w12["start"] + w12["fed_offset"]):
+            fails.check(np.array_equal(feats_arr[head12], feats_arr[i]),
+                        f"crop_10_15s={WINDOW_RULE['crop_10_15s']}: 12 s window mel == {w['id']} mel")
 
     # ---- tokens ---------------------------------------------------------------------------------------------------
     texts = [{"kind": "raw", "query": q, "text": q} for q in QUERIES]
@@ -380,6 +431,7 @@ def main() -> None:
     for mid, (repo, rev) in MODELS.items():
         model = ClapModel.from_pretrained(repo, revision=rev).eval()
         fails.check(not model.config.audio_config.enable_fusion, f"{mid}: enable_fusion is False")
+        fails.check(model.config.projection_dim == 512, f"{mid}: projection_dim is 512")
         pt_audio = np.concatenate([
             model.get_audio_features(input_features=torch.from_numpy(feats_arr[i: i + 1])).pooler_output.numpy()
             for i in range(len(feats_arr))
@@ -442,15 +494,26 @@ def main() -> None:
         shutil.rmtree(GOLDEN_DIR)
     (GOLDEN_DIR / "samples").mkdir(parents=True)
     (GOLDEN_DIR / "mel").mkdir()
+    mels_written: list[tuple[np.ndarray, str]] = []
     for i, w in enumerate(windows):
         w["index"] = i
-        if w["id"] in STORE_MEL:
-            fname = w["id"].replace("synthetic:", "synthetic_").replace("#", "_w") + ".npy"
+        fname = w["id"].replace("synthetic:", "synthetic_").replace("#", "_w") + ".npy"
+        if w["id"] in STORE_SAMPLES:
             seg = waves[w["source"]][w["start"]: w["start"] + w["length"]]
             np.save(GOLDEN_DIR / "samples" / fname, seg.astype("<f4"))
-            np.save(GOLDEN_DIR / "mel" / fname, feats_arr[i, 0].astype("<f4"))
             w["samples_file"] = f"samples/{fname}"
-            w["mel_file"] = f"mel/{fname}"
+        if w["id"] in STORE_MEL:
+            mel = feats_arr[i, 0].astype("<f4")
+            mel_file = next((f for m, f in mels_written if np.array_equal(m, mel)), None)
+            if mel_file is None:
+                mel_file = f"mel/{fname}"
+                np.save(GOLDEN_DIR / mel_file, mel)
+                mels_written.append((mel, mel_file))
+            w["mel_file"] = mel_file
+    stored = [w for w in windows if "samples_file" in w]
+    for w in windows:
+        if w["id"] in STORE_MEL and "samples_file" not in w:
+            w["samples_pieces"] = samples_pieces(w, stored)
     for mid, files in emb_out.items():
         (GOLDEN_DIR / mid).mkdir()
         for name, arr in files.items():
@@ -466,6 +529,7 @@ def main() -> None:
             "ffmpeg": ffmpeg_version(),
         },
         "sample_rate": SAMPLE_RATE,
+        "window_rule": {**WINDOW_RULE, "status": "provisional, owned by VC-06 (tools/FEATURES.md section 2)"},
         "feature_shape": [1, 1001, 64],
         "template": TEMPLATE,
         "embeddings": "rows are L2-normalised float32 [n, 512]; audio rows follow windows[].index, text rows follow "
@@ -480,6 +544,8 @@ def main() -> None:
     write_json(GOLDEN_DIR / "index.json", index)
     total = sum(p.stat().st_size for p in GOLDEN_DIR.rglob("*") if p.is_file())
     print(f"wrote {GOLDEN_DIR} ({total / 1e6:.2f} MB)")
+    if total >= GOLDEN_MAX_BYTES:
+        sys.exit(f"fixtures/golden is {total} bytes, over the {GOLDEN_MAX_BYTES}-byte budget")
 
 
 if __name__ == "__main__":

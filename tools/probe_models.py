@@ -1,7 +1,9 @@
 """Sanity probe for CLAP checkpoints: do embeddings separate obviously different sounds and texts?
 
 Usage:  python -m uv run python probe_models.py [repo ...]
-Default repos: the two PLAN candidates. Uses PyTorch (HF ClapModel/ClapProcessor) at the current Hub revision.
+Default repos: the two PLAN section 3 candidates plus laion/larger_clap_music (kept as evidence of the collapse that
+removed it) and laion/larger_clap_music_and_speech. Uses PyTorch (HF ClapModel/ClapProcessor) at the revisions pinned
+in vc_common; any other repo given on the command line uses its current Hub revision.
 
 Four synthetic 10 s signals (440 Hz sine, white noise, 2 Hz clicks, 55 Hz bass) vs four matching captions.
 A healthy model gets most of the 4 diagonal matches and has clearly distinct audio and text embeddings.
@@ -18,11 +20,28 @@ import torch
 from huggingface_hub import HfApi
 from transformers import ClapModel, ClapProcessor
 
-DEFAULT = ["laion/clap-htsat-unfused", "laion/larger_clap_music"]
+from vc_common import (
+    LARGER_GENERAL_REPO,
+    LARGER_GENERAL_REVISION,
+    LARGER_MUSIC_REPO,
+    LARGER_MUSIC_REVISION,
+    LARGER_MUSIC_SPEECH_REPO,
+    LARGER_MUSIC_SPEECH_REVISION,
+    LAION_UNFUSED_REPO,
+    LAION_UNFUSED_REVISION,
+)
+
+PINNED = {
+    LAION_UNFUSED_REPO: LAION_UNFUSED_REVISION,
+    LARGER_GENERAL_REPO: LARGER_GENERAL_REVISION,
+    LARGER_MUSIC_REPO: LARGER_MUSIC_REVISION,
+    LARGER_MUSIC_SPEECH_REPO: LARGER_MUSIC_SPEECH_REVISION,
+}
 SR = 48_000
 
 
 def main() -> None:
+    sys.stdout.reconfigure(encoding="utf-8")  # repo names/queries may be non-ASCII; cp1252 fails when redirected
     torch.set_grad_enabled(False)
     t = np.arange(SR * 10) / SR
     rng = np.random.default_rng(0)
@@ -35,8 +54,8 @@ def main() -> None:
     captions = ["a pure sine tone", "white noise", "a metronome clicking", "a deep bass hum"]
     queries = ["Summery upbeat acoustic", "Rainy day in a graveyard", "Tense sci-fi synth pulse",
                "Epic orchestral boss battle"]
-    for repo in sys.argv[1:] or DEFAULT:
-        rev = HfApi().model_info(repo).sha
+    for repo in sys.argv[1:] or list(PINNED):
+        rev = PINNED.get(repo) or HfApi().model_info(repo).sha
         proc = ClapProcessor.from_pretrained(repo, revision=rev)
         model = ClapModel.from_pretrained(repo, revision=rev).eval()
         feats = proc(audio=[s.astype(np.float32) for s in sounds], sampling_rate=SR, return_tensors="pt")

@@ -10,6 +10,11 @@
     "ffmpeg": "ffmpeg version 9.1-full_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers"
   },
   "sample_rate": 48000,
+  "window_rule": {
+    "crop_10_15s": "head",
+    "tail": "drop",
+    "status": "provisional, owned by VC-06 (tools/FEATURES.md section 2)"
+  },
   "feature_shape": [
     1,
     1001,
@@ -53,26 +58,27 @@
         ]
       }
     },
-    "larger_clap_music": {
-      "pytorch_repo": "laion/larger_clap_music",
-      "pytorch_revision": "a0b4534a14f58e20944452dff00a22a06ce629d1",
-      "onnx_dir": "larger_clap_music",
+    "larger_clap_general": {
+      "pytorch_repo": "laion/larger_clap_general",
+      "pytorch_revision": "ada0c23a36c4e8582805bb38fec3905903f18b41",
+      "onnx_dir": "larger_clap_general",
       "onnx_manifest": {
-        "repo": "laion/larger_clap_music",
-        "revision": "a0b4534a14f58e20944452dff00a22a06ce629d1",
+        "repo": "laion/larger_clap_general",
+        "revision": "ada0c23a36c4e8582805bb38fec3905903f18b41",
+        "license": "apache-2.0",
         "exporter": "torch.onnx.export (TorchScript, dynamo=False), torch 2.14.1+cpu",
         "opset": 17,
         "outputs": "projection outputs, not L2-normalised",
         "files": [
           {
             "file": "onnx/audio_model.onnx",
-            "sha256": "b20fc570a0e21dac8219bf6854441bdc1af57104443d475abc5adcad7105f5d4",
-            "size": 275928071
+            "sha256": "0f376dafee193754f31e6a0a13b1d45fa7b1576e9c069d6e284250c801ba064f",
+            "size": 279977921
           },
           {
             "file": "onnx/text_model.onnx",
-            "sha256": "a11d64c36b9c32d7dc10207523bdf9b4ce4ddd4ee9576541f9de0dffe21f89f1",
-            "size": 500965999
+            "sha256": "4044d0ccd8e63e338396557d162d6d8978aa743d5064a94bd786df7d2e0638ef",
+            "size": 501431430
           },
           {
             "file": "tokenizer.json",
@@ -121,35 +127,35 @@
         "HEAVY METAL guitar riff, 120 BPM": "guitar_solo_8s_mono_44k1_16bit#0"
       }
     },
-    "larger_clap_music": {
-      "onnx": "larger_clap_music",
+    "larger_clap_general": {
+      "onnx": "larger_clap_general",
       "audio_cos": {
-        "min": 0.9999999999987099,
-        "mean": 0.9999999999992536,
-        "max": 0.9999999999997884
+        "min": 0.9999999998811872,
+        "mean": 0.9999999999759857,
+        "max": 0.9999999999919851
       },
       "text_cos": {
-        "min": 0.9999999999997604,
-        "mean": 0.9999999999997959,
-        "max": 0.9999999999998258
+        "min": 0.9999999999976179,
+        "mean": 0.9999999999990339,
+        "max": 0.9999999999997458
       },
       "onnx_batch1_vs_batchN_cos": 0.9999999999999998,
       "onnx_raw_norm_audio": {
-        "min": 0.38528716564178467,
-        "mean": 0.42023617029190063,
-        "max": 0.4681618809700012
+        "min": 6.4554762840271,
+        "mean": 8.836332321166992,
+        "max": 10.102025032043457
       },
       "templated_query_top_window": {
-        "Summery upbeat acoustic": "synth_hiphop_6s_mono_44k1_16bit#0",
-        "Rainy day in a graveyard": "synth_hiphop_6s_mono_44k1_16bit#0",
-        "Tense sci-fi synth pulse": "synth_hiphop_6s_mono_44k1_16bit#0",
-        "Cozy lo-fi coffee shop": "synth_hiphop_6s_mono_44k1_16bit#0",
-        "Epic orchestral boss battle": "synth_hiphop_6s_mono_44k1_16bit#0",
-        "calm piano at night": "synth_hiphop_6s_mono_44k1_16bit#0",
-        "dark ambient drone with distant thunder": "synth_hiphop_6s_mono_44k1_16bit#0",
-        "Café jazz à Paris — naïve “smart quotes”": "synth_hiphop_6s_mono_44k1_16bit#0",
-        "8-bit chiptune 🎮 victory fanfare!!!": "synth_hiphop_6s_mono_44k1_16bit#0",
-        "HEAVY METAL guitar riff, 120 BPM": "synth_hiphop_6s_mono_44k1_16bit#0"
+        "Summery upbeat acoustic": "ambient_pad_20s_mono_48k_16bit#1",
+        "Rainy day in a graveyard": "ambient_pad_20s_mono_48k_16bit#1",
+        "Tense sci-fi synth pulse": "synth_hiphop_20s_stereo_48k#0",
+        "Cozy lo-fi coffee shop": "synth_hiphop_20s_stereo_48k#0",
+        "Epic orchestral boss battle": "ambient_pad_20s_mono_48k_16bit#0",
+        "calm piano at night": "ambient_pad_20s_mono_48k_16bit#1",
+        "dark ambient drone with distant thunder": "dark_alley_20s_stereo_44k1#1",
+        "Café jazz à Paris — naïve “smart quotes”": "ambient_pad_20s_mono_48k_16bit#1",
+        "8-bit chiptune 🎮 victory fanfare!!!": "synth_hiphop_20s_stereo_48k#1",
+        "HEAVY METAL guitar riff, 120 BPM": "guitar_solo_8s_mono_44k1_16bit#0"
       }
     },
     "own_export_unfused_vs_xenova_audio_cos": {
@@ -273,6 +279,7 @@
       "synthetic": false,
       "start_s": 0.0,
       "extractor_path": "exact",
+      "fed_offset": 0,
       "fed_length": 480000,
       "mel_ref_vs_hf_max_abs_db": 0.0,
       "index": 0,
@@ -287,6 +294,7 @@
       "synthetic": false,
       "start_s": 10.0,
       "extractor_path": "exact",
+      "fed_offset": 0,
       "fed_length": 480000,
       "mel_ref_vs_hf_max_abs_db": 0.0,
       "index": 1,
@@ -301,6 +309,7 @@
       "synthetic": false,
       "start_s": 0.0,
       "extractor_path": "repeatpad",
+      "fed_offset": 0,
       "fed_length": 288000,
       "mel_ref_vs_hf_max_abs_db": 0.0,
       "index": 2,
@@ -315,6 +324,7 @@
       "synthetic": false,
       "start_s": 0.0,
       "extractor_path": "exact",
+      "fed_offset": 0,
       "fed_length": 480000,
       "mel_ref_vs_hf_max_abs_db": 0.0,
       "index": 3,
@@ -329,6 +339,7 @@
       "synthetic": false,
       "start_s": 10.0,
       "extractor_path": "exact",
+      "fed_offset": 0,
       "fed_length": 480000,
       "mel_ref_vs_hf_max_abs_db": 0.0,
       "index": 4
@@ -341,6 +352,7 @@
       "synthetic": false,
       "start_s": 0.0,
       "extractor_path": "repeatpad",
+      "fed_offset": 0,
       "fed_length": 384000,
       "mel_ref_vs_hf_max_abs_db": 0.0,
       "index": 5,
@@ -355,6 +367,7 @@
       "synthetic": false,
       "start_s": 0.0,
       "extractor_path": "exact",
+      "fed_offset": 0,
       "fed_length": 480000,
       "mel_ref_vs_hf_max_abs_db": 0.0,
       "index": 6,
@@ -369,6 +382,7 @@
       "synthetic": false,
       "start_s": 10.0,
       "extractor_path": "exact",
+      "fed_offset": 0,
       "fed_length": 480000,
       "mel_ref_vs_hf_max_abs_db": 0.0,
       "index": 7
@@ -381,6 +395,7 @@
       "synthetic": false,
       "start_s": 0.0,
       "extractor_path": "exact",
+      "fed_offset": 0,
       "fed_length": 480000,
       "mel_ref_vs_hf_max_abs_db": 0.0,
       "index": 8,
@@ -395,6 +410,7 @@
       "synthetic": false,
       "start_s": 10.0,
       "extractor_path": "exact",
+      "fed_offset": 0,
       "fed_length": 480000,
       "mel_ref_vs_hf_max_abs_db": 0.0,
       "index": 9
@@ -407,6 +423,7 @@
       "synthetic": false,
       "start_s": 20.0,
       "extractor_path": "exact",
+      "fed_offset": 0,
       "fed_length": 480000,
       "mel_ref_vs_hf_max_abs_db": 0.0,
       "index": 10
@@ -419,6 +436,7 @@
       "synthetic": false,
       "start_s": 30.0,
       "extractor_path": "exact",
+      "fed_offset": 0,
       "fed_length": 480000,
       "mel_ref_vs_hf_max_abs_db": 0.0,
       "index": 11
@@ -431,6 +449,7 @@
       "synthetic": false,
       "start_s": 40.0,
       "extractor_path": "exact",
+      "fed_offset": 0,
       "fed_length": 480000,
       "mel_ref_vs_hf_max_abs_db": 0.0,
       "index": 12
@@ -443,6 +462,7 @@
       "synthetic": false,
       "start_s": 50.0,
       "extractor_path": "exact",
+      "fed_offset": 0,
       "fed_length": 480000,
       "mel_ref_vs_hf_max_abs_db": 0.0,
       "index": 13
@@ -455,6 +475,7 @@
       "synthetic": false,
       "start_s": 60.0,
       "extractor_path": "exact",
+      "fed_offset": 0,
       "fed_length": 480000,
       "mel_ref_vs_hf_max_abs_db": 0.0,
       "index": 14
@@ -467,6 +488,7 @@
       "synthetic": false,
       "start_s": 0.0,
       "extractor_path": "exact",
+      "fed_offset": 0,
       "fed_length": 480000,
       "mel_ref_vs_hf_max_abs_db": 0.0,
       "index": 15,
@@ -481,6 +503,7 @@
       "synthetic": false,
       "start_s": 10.0,
       "extractor_path": "exact",
+      "fed_offset": 0,
       "fed_length": 480000,
       "mel_ref_vs_hf_max_abs_db": 0.0,
       "index": 16
@@ -493,9 +516,12 @@
       "synthetic": false,
       "start_s": 0.0,
       "extractor_path": "repeatpad",
+      "fed_offset": 0,
       "fed_length": 288000,
       "mel_ref_vs_hf_max_abs_db": 0.0,
-      "index": 17
+      "index": 17,
+      "samples_file": "samples/synth_hiphop_6s_mono_44k1_16bit_w0.npy",
+      "mel_file": "mel/synth_hiphop_6s_mono_44k1_16bit_w0.npy"
     },
     {
       "id": "synthetic:orchestra_75s_tail_5s",
@@ -506,6 +532,7 @@
       "note": "PLAN windows drop the < 10 s tail; this case exercises repeatpad on over-range audio",
       "start_s": 70.0,
       "extractor_path": "repeatpad",
+      "fed_offset": 0,
       "fed_length": 240000,
       "mel_ref_vs_hf_max_abs_db": 0.0,
       "index": 18,
@@ -518,12 +545,26 @@
       "start": 0,
       "length": 576000,
       "synthetic": true,
-      "note": "a 10-15 s whole-clip window: rand_trunc made deterministic by head crop; its mel must equal ambient_pad_20s_mono_48k_16bit#0",
+      "note": "the first 12 s of the 20 s FLAC: a 10-15 s whole-clip window, cut to 10 s at fed_offset by WINDOW_RULE.crop_10_15s (provisional, VC-06)",
       "start_s": 0.0,
-      "extractor_path": "head_crop",
+      "extractor_path": "crop",
+      "fed_offset": 0,
       "fed_length": 480000,
       "mel_ref_vs_hf_max_abs_db": 0.0,
-      "index": 19
+      "index": 19,
+      "mel_file": "mel/ambient_pad_20s_mono_48k_16bit_w0.npy",
+      "samples_pieces": [
+        {
+          "file": "samples/ambient_pad_20s_mono_48k_16bit_w0.npy",
+          "offset": 0,
+          "length": 480000
+        },
+        {
+          "file": "samples/ambient_pad_20s_mono_48k_16bit_w1.npy",
+          "offset": 0,
+          "length": 96000
+        }
+      ]
     },
     {
       "id": "synthetic:ambient_pad_20s_head_0.7s",
@@ -534,6 +575,7 @@
       "note": "repeatpad: 14 repeats + 9600 zeros",
       "start_s": 0.0,
       "extractor_path": "repeatpad",
+      "fed_offset": 0,
       "fed_length": 33600,
       "mel_ref_vs_hf_max_abs_db": 0.0,
       "index": 20,

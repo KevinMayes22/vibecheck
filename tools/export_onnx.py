@@ -1,8 +1,8 @@
 """Export a CLAP checkpoint's audio and text encoders (projected 512-dim outputs) to ONNX.
 
-Usage:  python -m uv run python export_onnx.py [--model larger_clap_music|clap-htsat-unfused] [--out DIR] [--opset N]
+Usage:  python -m uv run python export_onnx.py [--model larger_clap_general|clap-htsat-unfused] [--out DIR] [--opset N]
 
-Default: laion/larger_clap_music -> <models_dir>/larger_clap_music/ (outside git, see vc_common.models_dir).
+Default: laion/larger_clap_general -> <models_dir>/larger_clap_general/ (outside git, see vc_common.models_dir).
 `--model clap-htsat-unfused` re-exports laion/clap-htsat-unfused with the same code; it is only used to cross-check this
 exporter against the published Xenova files (the app ships the Xenova export for that model).
 
@@ -14,9 +14,9 @@ Outputs are the projection-layer outputs, NOT L2-normalised (the caller normalis
 The text graph has no attention_mask input: the model sees an all-ones mask, so feed unpadded sequences.
 
 The tokenizer.json and preprocessor_config.json of the checkpoint are copied next to the ONNX files, and
-MANIFEST.json records source repo + revision and SHA-256 + size of every file. After export, the script runs both
-graphs with onnxruntime (CPU) on a dummy batch and checks cosine >= 0.9999 against PyTorch; the real per-fixture check
-is in golden.py.
+MANIFEST.json records source repo + revision, the model card licence and SHA-256 + size of every file. After export,
+the script runs both graphs with onnxruntime (CPU) on a dummy batch and checks cosine >= 0.9999 against PyTorch; the
+real per-fixture check is in golden.py.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ import numpy as np
 import onnx
 import onnxruntime as ort
 import torch
-from huggingface_hub import hf_hub_download
+from huggingface_hub import ModelCard, hf_hub_download
 from transformers import ClapModel, ClapProcessor
 
 from vc_common import MODELS, models_dir, sha256_file, write_json
@@ -138,6 +138,11 @@ def export(model_id: str, out: Path, opset: int) -> None:
     for name in ("tokenizer.json", "preprocessor_config.json"):
         shutil.copyfile(hf_hub_download(repo, name, revision=revision), out / name)
 
+    # Licence from the model card front matter at the pinned revision (works offline from the HF cache).
+    license_id = ModelCard.load(Path(hf_hub_download(repo, "README.md", revision=revision))).data.license
+    if not license_id:
+        raise SystemExit(f"{repo}@{revision}: no licence in the model card metadata")
+
     files = []
     for rel in ("onnx/audio_model.onnx", "onnx/text_model.onnx", "tokenizer.json", "preprocessor_config.json"):
         p = out / rel
@@ -148,6 +153,7 @@ def export(model_id: str, out: Path, opset: int) -> None:
         {
             "repo": repo,
             "revision": revision,
+            "license": license_id,
             "exporter": f"torch.onnx.export (TorchScript, dynamo=False), torch {torch.__version__}",
             "opset": opset,
             "outputs": "projection outputs, not L2-normalised",
@@ -159,7 +165,7 @@ def export(model_id: str, out: Path, opset: int) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", choices=sorted(MODELS), default="larger_clap_music")
+    ap.add_argument("--model", choices=sorted(MODELS), default="larger_clap_general")
     ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--opset", type=int, default=DEFAULT_OPSET)
     args = ap.parse_args()

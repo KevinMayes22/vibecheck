@@ -18,13 +18,18 @@ XENOVA_REPO = "Xenova/clap-htsat-unfused"
 XENOVA_REVISION = "c28f2883575e590e04d3146ff0713c2448d691ba"
 LAION_UNFUSED_REPO = "laion/clap-htsat-unfused"
 LAION_UNFUSED_REVISION = "8fa0f1c6d0433df6e97c127f64b2a1d6c0dcda8a"
+LARGER_GENERAL_REPO = "laion/larger_clap_general"
+LARGER_GENERAL_REVISION = "ada0c23a36c4e8582805bb38fec3905903f18b41"
+# Not a candidate any more (collapsed embeddings, FEATURES.md section 8); only probe_models.py uses it, as evidence.
 LARGER_MUSIC_REPO = "laion/larger_clap_music"
 LARGER_MUSIC_REVISION = "a0b4534a14f58e20944452dff00a22a06ce629d1"
+LARGER_MUSIC_SPEECH_REPO = "laion/larger_clap_music_and_speech"
+LARGER_MUSIC_SPEECH_REVISION = "195c3a3e68faebb3e2088b9a79e79b43ddbda76b"
 
-# Model ids used for fixtures/golden/<model>/ and models/<model>/.
+# The PLAN section 3 candidates. Model ids are used for fixtures/golden/<model>/ and models/<model>/.
 MODELS = {
     "clap-htsat-unfused": (LAION_UNFUSED_REPO, LAION_UNFUSED_REVISION),
-    "larger_clap_music": (LARGER_MUSIC_REPO, LARGER_MUSIC_REVISION),
+    "larger_clap_general": (LARGER_GENERAL_REPO, LARGER_GENERAL_REVISION),
 }
 
 SAMPLE_RATE = 48_000

@@ -1,7 +1,7 @@
 ---
 id: VC-02
 title: CC0 fixture clips + tools/ Python environment
-status: todo
+status: review
 milestone: M0
 model: claude-sonnet-5-5
 effort: medium
@@ -27,3 +27,12 @@ Small, legally clean audio fixtures and a reproducible Python env for offline to
 
 ## Log
 - 2026-12-16 created.
+- 2026-12-16 built (Sonnet 5.5). 8 real clips cut/transcoded from 5 CC0 works on Wikimedia Commons (licence verified via the
+  Commons API + file page wikitext) + 1 corrupt (random bytes behind an ID3 header) + 1 zero-byte file; 4.70 MB total.
+  Sources/transcodes in `fixtures/audio/SOURCES.md`. Installed uv 0.13.16 (`python -m pip install --user uv`; invoked as
+  `python -m uv` because Scripts dir isn't on PATH). `tools/pyproject.toml` pins exact versions (torch 2.14.1 CPU index,
+  transformers 5.20.2, onnx/onnxruntime 1.23.2, optimum 2.3.1, librosa 0.11.0, soundfile 0.14.0, numpy 2.2.6) + `uv.lock`.
+  `uv sync` OK; `uv run python -c "import transformers, onnxruntime"` OK.
+- Deviations: no genuinely acoustic/upbeat CC0 clip was verifiable; guitar solo (rock-ish, F# minor) stands in. The "orchestral"
+  clip is a 1909 Edison cylinder recording (noisy, band-limited). Fixture tags are stripped (no ID3/Vorbis tags) - VC-06 needs
+  a tagged fixture it must add itself.

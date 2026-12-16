@@ -1,7 +1,7 @@
 ---
 id: VC-25
 title: Archives: zip + one-level nested zip reading, spool, junk filter, extract cache, grouping rules
-status: todo
+status: review
 milestone: M1
 model: claude-opus-5-5
 effort: high
@@ -45,3 +45,27 @@ provide the pure grouping rules (songs, takes, pack, kind) the scanner uses.
 ## Log
 - 2026-12-16 created after surveying the owner's library.
 - 2026-12-16 coordinator (VC-06 review): pass zip-root-relative entry paths to audio::should_index (absolute paths with a __MACOSX ancestor count as junk); .zip entries are not audio — use your own is_zip check but still apply is_junk_path (skip __MACOSX/x.zip, ._x.zip); spool inner zips to a file with io::copy, never via load_reader (1 GiB cap); cross-check central-directory CRC32 against LoadedSource.crc32.
+- 2026-12-16 builder: added `vc-core::archive` (zip crate 9.9, stored/deflate/deflate64/bzip2/zstd/lzma/xz, Zip64; fs4 for
+  free space). `ZipReader` lists from the central directory (path, size, CRC32, method, encrypted, mtime) with junk
+  counted not listed (`is_junk_path` on zip-root-relative paths, `.zip` entries via own `is_zip_path`, `__MACOSX/x.zip`
+  and `._x.zip` are junk); `load_entry`/`analyze_entry` stream through a size+CRC verifying reader and cross-check
+  `LoadedSource.crc32`. `Spool` copies inner zips with `io::copy` after a free-space check, deletes on drop
+  (`clear_stale` for crash leftovers); inner-of-inner zips -> `TooDeep`, encrypted -> `Encrypted` (`is_skipped()`).
+  `ExtractCache` (audio/<size>-<crc>/<name>, packs/<size>-<crc>.zip, tmp/), LRU by mtime, progress stages
+  PreparingPack/Extracting, per-file busy set, `extract_to` never overwrites. `archive::grouping`: songs, takes, pack,
+  kind as pure functions. No store change, no migration.
+- 2026-12-16 builder: fixtures are built at test time from the CC0 clips (`fixtures/archives/README.md`), not committed
+  as zip binaries. Deflate64/LZMA decode is enabled but untested (the zip crate cannot write them).
+- 2026-12-16 builder: gates: fmt ok, clippy -D warnings ok, cargo test --workspace ok (vc-core 138 passed incl. 42
+  archive, 1 ignored = smoke; audio integration 19), pnpm build ok, pnpm test 1 passed.
+- 2026-12-16 builder: read-only smoke vs E:\Ovani Music (`archive::smoke`, spool in %TEMP%): 130 zips listed in 0.40 s
+  (0 failures), 47 inner zips spooled (28,013 MiB in 215 s, spool empty after), 0 too deep, 0 encrypted, all Deflated;
+  15,375 entries; junk in zips 17,444, other non-audio 3,970; loose: 5,028 audio, 4,858 junk. Distinct zip audio by
+  (size, crc32): 9,397 (nested content fully duplicates the Extracted on-disk inner zips). Groups: on-disk zips 391
+  songs (+1,558 versions), 1,864 take groups (6,493 takes), 1,380 singles; nested 220 songs (+878), 1,056 take groups
+  (3,650), 758 singles; loose 171 songs (+680), 839 take groups (3,019), 1,158 singles.
+- 2026-12-16 builder: OPEN QUESTION for coordinator/owner (not changed, PLAN is settled): the literal pack rule ("file's
+  folder if not in a song") gives SFX packs the category subfolder (`Loops`, `Sword`, `Coins`, ...; 326 pack names),
+  so 0 files land in an SFX-named pack and the kind rule falls back to duration for all ~14k SFX files (long SFX loops
+  and ambiences >= 30 s become Music). Suggested fix: pack = top folder inside the (inner) zip, else zip name; and/or
+  test `pack_is_sfx` on every ancestor folder and zip name. One function each in `grouping.rs`.

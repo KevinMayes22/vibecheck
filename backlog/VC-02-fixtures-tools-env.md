@@ -1,7 +1,7 @@
 ---
 id: VC-02
 title: CC0 fixture clips + tools/ Python environment
-status: review
+status: done
 milestone: M0
 model: claude-sonnet-5-5
 effort: medium
@@ -39,3 +39,4 @@ Small, legally clean audio fixtures and a reproducible Python env for offline to
 - 2026-12-16 fix round 1 (Sonnet 5.5): coordinator accepted public domain (PDM 1.0) in place of CC0 for clip O (Spring Song);
   D/O licence review marked pending (FMA page is the evidence); Commons SHA-1s recorded (re-verified via API); 6 s 24-bit FLAC
   replaced by a 20 s mono 48 kHz 16-bit FLAC (A); over-range MP3 and end-moov M4A documented. Fixtures now 4.32 MB. Status: review.
+- 2026-12-16 coordinator: Opus review CHANGES REQUIRED (licence wording, source SHA-1s, FLAC) → fixed in 0271274; gates re-run; merged to main. Follow-up for VC-03: store decoded 48 kHz mono samples as .npy in fixtures/golden so mel parity is isolated from decoder differences.

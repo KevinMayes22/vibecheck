@@ -1,7 +1,7 @@
 ---
 id: VC-05
 title: Store: schema, migrations, audio/locations/songs, float16 vectors, model id
-status: review
+status: done
 milestone: M1
 model: claude-sonnet-5-5
 effort: high
@@ -50,3 +50,4 @@ songs and versions, window embeddings, stars and scan errors.
 - 2026-12-16 Gates after fix round 1: fmt ok; clippy -D warnings ok; `cargo test --workspace` 50 passed in vc-core (48 store, +16 new/changed); `pnpm build` ok; `pnpm test` 1 passed.
 - 2026-12-16 VC-05 fix round 2 (review CHANGES REQUIRED, blocker B4): B4 `upsert_group` writes nothing and returns the holder when none of a new group's members can be placed (takes naming only versions of a stored song), so the caller's atomic unit is no longer rolled back. F-A GC is scoped: prune/`remove_root`/`remove_container` collect only audio that lost a location in that operation; audio left location-less by re-pointing is marked `orphaned_root_id`/`orphaned_gen` (migration v2) and collected only by a completed prune (generation >= mark) or removal of that root; marks follow absorbed roots and clear when the audio gains a location; `gc_orphans()` stays as the explicit global call. F-B a member flipping embedded 1->0 loses its embeddings. F-C prune error string fixed. F-D absorb of an empty scan-error location no longer yields `prefix/`; `finish_root_scan` refuses a generation newer than `scan_generation`; the one-member takes group quirk is documented on `upsert_group`. F-E inner-panic test. relpath module doc corrected. Atomic guard tracks depth and runs `ROLLBACK` at the outermost level if the batch left a transaction open.
 - 2026-12-16 Gates after fix round 2: fmt ok; clippy -D warnings ok; `cargo test --workspace` 60 passed in vc-core (10 new); `pnpm build` ok; `pnpm test` 1 passed.
+- 2026-12-16 coordinator: 3 Opus review rounds (CHANGES REQUIRED ×2 → MERGE WITH FOLLOW-UPS). Gates re-run on merged main (60 tests). Merged. Remaining follow-ups logged on VC-09.

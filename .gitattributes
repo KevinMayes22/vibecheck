@@ -1,0 +1,17 @@
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.icns binary
+*.wav binary
+*.mp3 binary
+*.flac binary
+*.ogg binary
+*.aif binary
+*.aiff binary
+*.m4a binary
+*.zip binary
+*.npy binary
+*.onnx binary
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf

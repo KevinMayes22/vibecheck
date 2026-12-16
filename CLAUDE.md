@@ -25,5 +25,6 @@ pnpm test
 Run the app: `pnpm tauri dev`. Debug compile check: `pnpm tauri build --debug --no-bundle`.
 
 ## Conventions
-- Windows 11 primary; package manager is pnpm; Rust toolchain pinned to stable in `rust-toolchain.toml`.
-- No `unwrap()`/`expect()` on file, decode or user-input paths. No network except consented model downloads. No telemetry.
+- Windows 11 primary; package manager is pnpm; Rust toolchain pinned to 1.97.1 in `rust-toolchain.toml`.
+- `unsafe` is denied workspace-wide. It is only allowed inside a `#[allow(unsafe_code)] mod platform` (e.g. `vc-core/src/volumes/platform/windows.rs`), and every unsafe block needs a `// SAFETY:` comment (`undocumented_unsafe_blocks` is denied).
+- `unwrap`/`expect` are denied by clippy outside tests. No `unwrap()`/`expect()` on file, decode or user-input paths. No network except consented model downloads. No telemetry.

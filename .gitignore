@@ -2,9 +2,9 @@
 target/
 node_modules/
 *.onnx
-dist/
+/dist/
 src-tauri/gen/
 tools/.venv/
-models/
+/models/
 *.log
 .DS_Store

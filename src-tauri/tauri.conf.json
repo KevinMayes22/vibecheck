@@ -1,7 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "VibeCheck",
-  "version": "0.1.0",
   "identifier": "uk.co.kmayes.vibecheck",
   "build": {
     "beforeDevCommand": "pnpm dev",

@@ -1,6 +1,7 @@
 {
   "name": "vibecheck",
   "private": true,
+  "packageManager": "pnpm@11.1.1",
   "version": "0.1.0",
   "type": "module",
   "scripts": {

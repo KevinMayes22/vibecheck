@@ -31,3 +31,4 @@ ONNX audio/text encoders for both candidate models, plus golden reference output
 
 ## Log
 - 2026-12-16 created.
+- 2026-12-16 coordinator: from VC-02 review — also write the decoded 48 kHz mono samples per fixture (.npy) to fixtures/golden so VC-04 can test mel parity separately from decoding. Note fixtures: orchestra_75s mp3 is deliberately over-range (>1.0), M4A has end moov, ambient_pad_20s FLAC is the lossless >15 s clip.

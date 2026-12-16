@@ -1,0 +1,159 @@
+/*
+ * VibeCheck theme tokens (VC-14 design pass). Source of truth for colour, type, spacing, radii and motion.
+ * Direction and usage rules: docs/design/DESIGN.md. Import once, after `@import "tailwindcss";`.
+ *
+ * Fonts are bundled (Archivo, SIL OFL 1.1, see ./fonts/OFL.txt). No font or asset is fetched at runtime.
+ */
+
+@font-face {
+  font-family: "Archivo";
+  font-style: normal;
+  font-weight: 100 900;
+  font-stretch: 62% 125%;
+  font-display: block;
+  src: url("./fonts/archivo-latin-wdth-wght.woff2") format("woff2");
+  unicode-range:
+    U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F,
+    U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "Archivo";
+  font-style: normal;
+  font-weight: 100 900;
+  font-stretch: 62% 125%;
+  font-display: block;
+  src: url("./fonts/archivo-latin-ext-wdth-wght.woff2") format("woff2");
+  unicode-range:
+    U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F,
+    U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+@theme {
+  /* Only VibeCheck tokens exist: Tailwind's default palette and type scale are removed on purpose. */
+  --color-*: initial;
+  --text-*: initial;
+
+  --font-sans: "Archivo", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+
+  /* Grounds: ferric-oxide brown-black (tape on the reel) up to box-board umber. */
+  --color-oxide-950: oklch(0.165 0.012 52); /* #130d0a  app ground, results */
+  --color-oxide-900: oklch(0.195 0.014 55); /* #1a130f  shelf (sidebar), player, panels */
+  --color-oxide-850: oklch(0.225 0.015 58); /* #211a15  hover row, input fill, pill track */
+  --color-oxide-800: oklch(0.26 0.016 60); /*  #2a221c  selected row, pressed, open menu */
+
+  /* Rules: every separator is one device pixel of these. */
+  --color-rule: oklch(0.31 0.016 62); /*        #362f28  hairline between regions and rows */
+  --color-rule-strong: oklch(0.4 0.018 65); /*  #4f463e  table head rule, strip splices */
+
+  /* Ink: label-card bone. Contrast on oxide-950: 100 16.2, 300 10.3, 500 6.2, 700 3.5 (disabled/borders only). */
+  --color-bone-100: oklch(0.94 0.014 85); /* #efebe1  primary text, primary button fill */
+  --color-bone-300: oklch(0.8 0.018 80); /*  #c4bdb1  secondary text, icons */
+  --color-bone-500: oklch(0.66 0.02 75); /*  #9a9185  captions, meta, offline rows */
+  --color-bone-700: oklch(0.52 0.018 70); /* #70675e  disabled text, control borders */
+
+  /* The one reserved ink: grease-pencil yellow marks "the spot" (now playing, playhead, best window). Nothing else. */
+  --color-mark: oklch(0.86 0.16 92); /* #f7cd3a */
+  --color-mark-ink: oklch(0.2 0.03 80); /* text on mark */
+
+  /* Leader-tape state inks. Never decorative; always paired with an icon or a word. */
+  --color-leader-green: oklch(0.76 0.13 150); /* #6fc884  ready, online, verified */
+  --color-leader-red: oklch(0.68 0.17 28); /*    #ef675a  corrupt, error, scan errors */
+  --color-leader-amber: oklch(0.8 0.14 70); /*   #f7ac4d  in progress: downloading, verifying, scanning, preparing pack */
+
+  --color-transparent: transparent;
+  --color-current: currentColor;
+
+  /* Type: one family, short whole-pixel scale; hierarchy from width and weight, not size jumps. */
+  --text-caption: 11px; /* condensed caps field captions: use with font-stretch-condensed + uppercase + tracking-caption */
+  --text-caption--line-height: 16px;
+  --text-meta: 12px;
+  --text-meta--line-height: 16px;
+  --text-body: 13px;
+  --text-body--line-height: 20px;
+  --text-title: 15px;
+  --text-title--line-height: 20px;
+  --text-heading: 18px;
+  --text-heading--line-height: 24px;
+  --text-display: 24px;
+  --text-display--line-height: 30px;
+
+  --tracking-caption: 0.06em;
+  --tracking-mark: 0.12em; /* the VIBECHECK wordmark only */
+
+  /* Spacing: Tailwind's 4 px base (`p-1` = 4 px) is kept. Layout constants: */
+  --spacing-shelf: 248px; /* sidebar width >= 1024 px window */
+  --spacing-rail: 56px; /* collapsed sidebar < 1024 px window */
+  --spacing-player: 76px; /* bottom player height */
+  --spacing-row: 48px; /* result row */
+  --spacing-subrow: 36px; /* version / take row */
+
+  /* Radii: box-board corners. Full rounding only for switches and the Vibe Match pill. */
+  --radius-xs: 2px;
+  --radius-sm: 4px;
+  --radius-md: 6px; /* drawers, toasts, menus */
+
+  /* Motion: state changes only. Ease-out-expo from an already visible default. */
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --duration-quick: 120ms; /* hover, press, toggle */
+  --duration-state: 180ms; /* expand versions, chip select, row state */
+  --duration-panel: 240ms; /* scan errors drawer, toast */
+
+  /* Depth: only things that float (menus, drawer, toast) cast a shadow. */
+  --shadow-float: 0 12px 32px -8px oklch(0.08 0.01 50 / 0.7), 0 2px 6px oklch(0.08 0.01 50 / 0.5);
+}
+
+@layer base {
+  :root {
+    color-scheme: dark;
+    accent-color: var(--color-bone-100);
+  }
+
+  html,
+  body {
+    background: var(--color-oxide-950);
+    color: var(--color-bone-100);
+    font-family: var(--font-sans);
+    font-size: var(--text-body);
+    line-height: var(--text-body--line-height);
+    font-synthesis: none;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body {
+    margin: 0;
+    caret-color: var(--color-bone-100);
+    scrollbar-color: var(--color-rule-strong) transparent;
+  }
+
+  ::selection {
+    background: oklch(0.94 0.014 85 / 0.22);
+    color: var(--color-bone-100);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-bone-100);
+    outline-offset: 2px;
+  }
+
+  /* Durations, counts, sizes and percentages always use tabular figures. */
+  time,
+  data,
+  td,
+  th,
+  progress,
+  meter,
+  output {
+    font-variant-numeric: tabular-nums;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      transition-duration: 0ms !important;
+      animation-duration: 0ms !important;
+    }
+  }
+}

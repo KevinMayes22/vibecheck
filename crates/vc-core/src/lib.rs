@@ -2,6 +2,7 @@
 
 pub mod audio;
 pub mod store;
+pub mod volumes;
 
 /// Application display name.
 pub const APP_NAME: &str = "VibeCheck";

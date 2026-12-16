@@ -17,6 +17,9 @@ pub enum RootAvailability {
     VolumeOffline,
     /// The volume is online but the root folder is gone: ask the user before deleting anything.
     RootMissing,
+    /// A volume was found only by serial + label (its key changed, or it is a clone of the stored
+    /// disk) and the user has not confirmed it yet: its rows must be kept.
+    VolumeUnconfirmed,
 }
 
 impl fmt::Display for RootAvailability {
@@ -26,6 +29,9 @@ impl fmt::Display for RootAvailability {
             Self::VolumeOffline => f.write_str("volume is offline; its tracks are kept"),
             Self::RootMissing => {
                 f.write_str("root folder is missing on an online volume; ask the user first")
+            }
+            Self::VolumeUnconfirmed => {
+                f.write_str("volume recognised only by serial and label; confirm it first")
             }
         }
     }

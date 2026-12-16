@@ -5,7 +5,11 @@ use rusqlite::Connection;
 use super::{Result, StoreError};
 
 /// `MIGRATIONS[n]` upgrades the schema from version `n` to `n + 1`.
-const MIGRATIONS: &[&str] = &[include_str!("schema_v1.sql"), include_str!("schema_v2.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("schema_v1.sql"),
+    include_str!("schema_v2.sql"),
+    include_str!("schema_v3.sql"),
+];
 
 /// Newest schema version this build understands.
 pub(crate) fn latest_version() -> i64 {

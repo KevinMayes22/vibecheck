@@ -3,12 +3,21 @@
 //! Invariant: an audio belongs to at most one group (`group_members.audio_id` is UNIQUE). A group
 //! is therefore found by its members, and re-submitting the same song (e.g. through a zip and an
 //! extracted copy, whose audio dedupes to the same ids) yields the same group and keeps its star.
+//!
+//! Pack, name and kind are deterministic when identical audio lives in two packs: they come from
+//! the spec's [`GroupSpec::source`] location and are kept while that location exists and still
+//! holds a member; specs derived from another location do not overwrite them (no last-writer-wins).
+//!
+//! A song whose main audio is garbage-collected (`main_audio_id` becomes NULL) is demoted by the
+//! collection to a takes group (or single) with every member embedded, keeping its id and star, so
+//! its versions become searchable once embedded ([`Store::audio_missing_embeddings`]) instead of
+//! being hidden in a headless song.
 
 use std::collections::HashSet;
 
 use rusqlite::{OptionalExtension, params};
 
-use super::{AudioId, GroupId, GroupType, Result, Store, StoreError, TrackKind};
+use super::{AudioId, GroupId, GroupType, LocationId, Result, Store, StoreError, TrackKind};
 
 /// One member of a group to record.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +47,11 @@ pub struct GroupSpec {
     pub main_audio_id: Option<AudioId>,
     /// Members (for a song: Main plus versions; takes: all takes; single: exactly one).
     pub members: Vec<GroupMemberSpec>,
+    /// The location `pack`, `name` and `kind` were derived from (normally the main / first
+    /// member's location in this scan). Must hold one of the members. While the stored source is
+    /// alive, a spec from a different source does not change pack/name/kind. `None` = unknown:
+    /// overwrites only a group without a live source.
+    pub source: Option<LocationId>,
 }
 
 /// A stored member.
@@ -70,6 +84,8 @@ pub struct Group {
     pub kind: TrackKind,
     /// The `Main` audio of a song.
     pub main_audio_id: Option<AudioId>,
+    /// The location pack/name were derived from, while it exists.
+    pub name_source: Option<LocationId>,
     /// Members ordered by `sort`.
     pub members: Vec<GroupMember>,
 }
@@ -214,6 +230,9 @@ impl Store {
     /// * a **single** whose audio already sits in a multi-member group, or in a song with a main,
     ///   is a no-op that returns that group; a single in a single refreshes its metadata.
     ///
+    /// Pack, name and kind follow [`GroupSpec::source`]: they are written for a new group, for a
+    /// group without a live source, and when the spec's source is the stored one; otherwise kept.
+    ///
     /// Members are added/updated, never dropped. A spec takes members from other groups only if
     /// its rank is at least theirs, and never another song's main audio; groups emptied by the move
     /// are deleted with their star transferred. A member that stops being embedded (a take absorbed
@@ -233,6 +252,21 @@ impl Store {
             let conn = s.conn();
             let holders = s.holders_of(spec)?;
             let spec_audio: HashSet<AudioId> = spec.members.iter().map(|m| m.audio_id).collect();
+            if let Some(source) = spec.source {
+                let audio: Option<AudioId> = conn
+                    .query_row(
+                        "SELECT audio_id FROM locations WHERE id = ?1",
+                        params![source],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if !audio.is_some_and(|a| spec_audio.contains(&a)) {
+                    return Err(StoreError::Invalid(format!(
+                        "group '{}': source location does not hold a member",
+                        spec.name
+                    )));
+                }
+            }
 
             if spec.group_type == GroupType::Single
                 && let Some(held) = holders.first()
@@ -267,18 +301,27 @@ impl Store {
 
             let target = match target {
                 Some(id) => {
-                    conn.execute(
-                        "UPDATE groups SET type = ?2, pack = ?3, name = ?4, kind = ?5,
-                            main_audio_id = ?6 WHERE id = ?1",
-                        params![
-                            id,
-                            spec.group_type,
-                            spec.pack,
-                            spec.name,
-                            spec.kind,
-                            spec.main_audio_id
-                        ],
-                    )?;
+                    let live = s.live_name_source(id)?;
+                    if live.is_some() && live != spec.source {
+                        conn.execute(
+                            "UPDATE groups SET type = ?2, main_audio_id = ?3 WHERE id = ?1",
+                            params![id, spec.group_type, spec.main_audio_id],
+                        )?;
+                    } else {
+                        conn.execute(
+                            "UPDATE groups SET type = ?2, pack = ?3, name = ?4, kind = ?5,
+                                main_audio_id = ?6, name_location_id = ?7 WHERE id = ?1",
+                            params![
+                                id,
+                                spec.group_type,
+                                spec.pack,
+                                spec.name,
+                                spec.kind,
+                                spec.main_audio_id,
+                                spec.source
+                            ],
+                        )?;
+                    }
                     id
                 }
                 None => {
@@ -291,14 +334,15 @@ impl Store {
                         return Ok(held.id);
                     }
                     conn.execute(
-                        "INSERT INTO groups (type, pack, name, kind, main_audio_id)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        "INSERT INTO groups (type, pack, name, kind, main_audio_id, name_location_id)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                         params![
                             spec.group_type,
                             spec.pack,
                             spec.name,
                             spec.kind,
-                            spec.main_audio_id
+                            spec.main_audio_id,
+                            spec.source
                         ],
                     )?;
                     GroupId(conn.last_insert_rowid())
@@ -362,6 +406,21 @@ impl Store {
         })
     }
 
+    /// The group's name source if it still exists and still holds a member of the group.
+    fn live_name_source(&self, group: GroupId) -> Result<Option<LocationId>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT g.name_location_id FROM groups g
+                 JOIN locations l ON l.id = g.name_location_id
+                 JOIN group_members m ON m.audio_id = l.audio_id AND m.group_id = g.id
+                 WHERE g.id = ?1",
+                params![group],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// The group an audio belongs to, if any.
     pub fn group_of_audio(&self, audio_id: AudioId) -> Result<Option<GroupId>> {
         Ok(self
@@ -387,7 +446,7 @@ impl Store {
     fn load_groups(&self, only: Option<GroupId>) -> Result<Vec<Group>> {
         let mut stmt = self.conn().prepare(
             "SELECT g.id, g.type, g.pack, g.name, g.kind,
-                    COALESCE(o.kind, g.kind), g.main_audio_id
+                    COALESCE(o.kind, g.kind), g.main_audio_id, g.name_location_id
              FROM groups g LEFT JOIN pack_overrides o ON o.pack = g.pack
              WHERE (?1 IS NULL OR g.id = ?1) ORDER BY g.id",
         )?;
@@ -401,6 +460,7 @@ impl Store {
                     scanned_kind: row.get(4)?,
                     kind: row.get(5)?,
                     main_audio_id: row.get(6)?,
+                    name_source: row.get(7)?,
                     members: Vec::new(),
                 })
             })?
@@ -427,6 +487,34 @@ impl Store {
             }
         }
         Ok(groups)
+    }
+
+    /// Demote songs whose main audio is gone (headless) to takes groups, or singles when one
+    /// member is left, with every member embedded. Id and star are kept. Returns their ids.
+    pub(crate) fn demote_headless_songs(&self) -> Result<Vec<GroupId>> {
+        let conn = self.conn();
+        let ids: Vec<GroupId> = conn
+            .prepare_cached(
+                "SELECT id FROM groups WHERE type = 'song' AND main_audio_id IS NULL
+                   AND EXISTS (SELECT 1 FROM group_members m WHERE m.group_id = groups.id)
+                 ORDER BY id",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for id in &ids {
+            conn.execute(
+                "UPDATE group_members SET embedded = 1 WHERE group_id = ?1",
+                params![id],
+            )?;
+            conn.execute(
+                "UPDATE groups SET type = CASE
+                    WHEN (SELECT COUNT(*) FROM group_members WHERE group_id = ?1) = 1
+                    THEN 'single' ELSE 'takes' END
+                 WHERE id = ?1",
+                params![id],
+            )?;
+        }
+        Ok(ids)
     }
 
     /// Delete groups that have no members left; returns their ids.

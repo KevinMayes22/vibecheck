@@ -34,5 +34,8 @@ Small, legally clean audio fixtures and a reproducible Python env for offline to
   transformers 5.20.2, onnx/onnxruntime 1.23.2, optimum 2.3.1, librosa 0.11.0, soundfile 0.14.0, numpy 2.2.6) + `uv.lock`.
   `uv sync` OK; `uv run python -c "import transformers, onnxruntime"` OK.
 - Deviations: no genuinely acoustic/upbeat CC0 clip was verifiable; guitar solo (rock-ish, F# minor) stands in. The "orchestral"
-  clip is a 1909 Edison cylinder recording (noisy, band-limited). Fixture tags are stripped (no ID3/Vorbis tags) - VC-06 needs
+  clip is a 1909 Edison cylinder recording (noisy, band-limited). Fixtures carry no user tags (encoder tag only) - VC-06 needs
   a tagged fixture it must add itself.
+- 2026-12-16 fix round 1 (Sonnet 5.5): coordinator accepted public domain (PDM 1.0) in place of CC0 for clip O (Spring Song);
+  D/O licence review marked pending (FMA page is the evidence); Commons SHA-1s recorded (re-verified via API); 6 s 24-bit FLAC
+  replaced by a 20 s mono 48 kHz 16-bit FLAC (A); over-range MP3 and end-moov M4A documented. Fixtures now 4.32 MB. Status: review.

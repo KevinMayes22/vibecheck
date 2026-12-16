@@ -1,0 +1,356 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-16T19:03:46.674Z",
+  "title": "Design System: VibeCheck",
+  "extensions": {
+    "colorMeta": {
+      "oxide-950": {
+        "role": "neutral",
+        "displayName": "Oxide 950 (app ground)",
+        "canonical": "oklch(0.165 0.012 52)",
+        "tonalRamp": [
+          "#130d0a",
+          "#1a130f",
+          "#211a15",
+          "#2a221c",
+          "#362f28",
+          "#4f463e"
+        ]
+      },
+      "oxide-900": {
+        "role": "neutral",
+        "displayName": "Oxide 900 (shelf, player, panels)",
+        "canonical": "oklch(0.195 0.014 55)",
+        "tonalRamp": [
+          "#130d0a",
+          "#1a130f",
+          "#211a15",
+          "#2a221c",
+          "#362f28",
+          "#4f463e"
+        ]
+      },
+      "oxide-850": {
+        "role": "neutral",
+        "displayName": "Oxide 850 (hover, input fill)",
+        "canonical": "oklch(0.225 0.015 58)",
+        "tonalRamp": [
+          "#130d0a",
+          "#1a130f",
+          "#211a15",
+          "#2a221c",
+          "#362f28",
+          "#4f463e"
+        ]
+      },
+      "oxide-800": {
+        "role": "neutral",
+        "displayName": "Oxide 800 (selected, pressed, float fill)",
+        "canonical": "oklch(0.26 0.016 60)",
+        "tonalRamp": [
+          "#130d0a",
+          "#1a130f",
+          "#211a15",
+          "#2a221c",
+          "#362f28",
+          "#4f463e"
+        ]
+      },
+      "rule": {
+        "role": "neutral",
+        "displayName": "Hairline Rule",
+        "canonical": "oklch(0.31 0.016 62)"
+      },
+      "rule-strong": {
+        "role": "neutral",
+        "displayName": "Strong Rule",
+        "canonical": "oklch(0.4 0.018 65)"
+      },
+      "bone-100": {
+        "role": "primary",
+        "displayName": "Label-card Bone 100 (16.2:1)",
+        "canonical": "oklch(0.94 0.014 85)",
+        "tonalRamp": [
+          "#70675e",
+          "#9a9185",
+          "#c4bdb1",
+          "#efebe1"
+        ]
+      },
+      "bone-300": {
+        "role": "neutral",
+        "displayName": "Bone 300 (10.3:1)",
+        "canonical": "oklch(0.8 0.018 80)",
+        "tonalRamp": [
+          "#70675e",
+          "#9a9185",
+          "#c4bdb1",
+          "#efebe1"
+        ]
+      },
+      "bone-500": {
+        "role": "neutral",
+        "displayName": "Bone 500 (6.2:1)",
+        "canonical": "oklch(0.66 0.02 75)",
+        "tonalRamp": [
+          "#70675e",
+          "#9a9185",
+          "#c4bdb1",
+          "#efebe1"
+        ]
+      },
+      "bone-700": {
+        "role": "neutral",
+        "displayName": "Bone 700 (3.5:1, disabled/borders only)",
+        "canonical": "oklch(0.52 0.018 70)",
+        "tonalRamp": [
+          "#70675e",
+          "#9a9185",
+          "#c4bdb1",
+          "#efebe1"
+        ]
+      },
+      "mark": {
+        "role": "secondary",
+        "displayName": "Grease-pencil Mark (12.6:1)",
+        "canonical": "oklch(0.86 0.16 92)"
+      },
+      "mark-ink": {
+        "role": "secondary",
+        "displayName": "Ink on Mark",
+        "canonical": "oklch(0.2 0.03 80)"
+      },
+      "leader-green": {
+        "role": "tertiary",
+        "displayName": "Green Leader (9.5:1)",
+        "canonical": "oklch(0.76 0.13 150)"
+      },
+      "leader-red": {
+        "role": "tertiary",
+        "displayName": "Red Leader (6.2:1)",
+        "canonical": "oklch(0.68 0.17 28)"
+      },
+      "leader-amber": {
+        "role": "tertiary",
+        "displayName": "Amber Leader (10.1:1)",
+        "canonical": "oklch(0.8 0.14 70)"
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Display",
+        "purpose": "Setup screen h1 only."
+      },
+      "heading": {
+        "displayName": "Heading",
+        "purpose": "Page h1 (Settings)."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "Search query, drawer h2, empty-state lead."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Default text, row titles, buttons."
+      },
+      "meta": {
+        "displayName": "Meta",
+        "purpose": "Meta lines, chips, filters, help, time readouts."
+      },
+      "caption": {
+        "displayName": "Printed Caption",
+        "purpose": "Condensed caps field captions: table heads, form sections, Version/Loop of Main, Kind, Offline tag, pack half of the label badge. Never a kicker."
+      },
+      "wordmark": {
+        "displayName": "Wordmark",
+        "purpose": "VIBECHECK beside the reel mark only."
+      }
+    },
+    "shadows": [
+      {
+        "name": "shadow-float",
+        "value": "0 12px 32px -8px oklch(0.08 0.01 50 / 0.7), 0 2px 6px oklch(0.08 0.01 50 / 0.5)",
+        "purpose": "Menus, scan-errors drawer, toasts, tooltips. Nothing else casts a shadow."
+      }
+    ],
+    "motion": [
+      {
+        "name": "ease-out-expo",
+        "value": "cubic-bezier(0.16, 1, 0.3, 1)",
+        "purpose": "Default easing for state changes."
+      },
+      {
+        "name": "ease-standard",
+        "value": "cubic-bezier(0.2, 0, 0, 1)",
+        "purpose": "Symmetric changes."
+      },
+      {
+        "name": "duration-quick",
+        "value": "120ms",
+        "purpose": "Hover, press, toggle."
+      },
+      {
+        "name": "duration-state",
+        "value": "180ms",
+        "purpose": "Expand versions, chip select, row state."
+      },
+      {
+        "name": "duration-panel",
+        "value": "240ms",
+        "purpose": "Drawer, toast, and the playhead glide to the best-window tick on Jump to best."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "rail",
+        "value": "1023px",
+        "purpose": "max-width: shelf collapses to the 56 px rail; results drop Rank, Kind, Best."
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "One per view: the main action.",
+      "html": "<button class=\"ds-btn ds-btn-primary\">Download missing models</button>",
+      "css": ".ds-btn{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 10px;border:1px solid var(--color-bone-700);border-radius:var(--radius-sm);font:500 13px/20px var(--font-sans);color:var(--color-bone-100);background:transparent;cursor:pointer;transition:background-color var(--duration-quick) var(--ease-out-expo),border-color var(--duration-quick) var(--ease-out-expo)} .ds-btn-primary{background:var(--color-bone-100);border-color:var(--color-bone-100);color:var(--color-oxide-950)} .ds-btn:focus-visible{outline:2px solid var(--color-bone-100);outline-offset:2px}"
+    },
+    {
+      "name": "Default Button",
+      "kind": "button",
+      "refersTo": "button-default",
+      "description": "Secondary actions.",
+      "html": "<button class=\"ds-btn-default\">Rescan Ovani Music</button>",
+      "css": ".ds-btn-default{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 10px;border:1px solid var(--color-bone-700);border-radius:var(--radius-sm);font:500 13px/20px var(--font-sans);color:var(--color-bone-100);background:transparent;cursor:pointer;transition:background-color var(--duration-quick) var(--ease-out-expo),border-color var(--duration-quick) var(--ease-out-expo)} .ds-btn-default:hover{border-color:var(--color-bone-300);background:var(--color-oxide-850)} .ds-btn-default:focus-visible{outline:2px solid var(--color-bone-100);outline-offset:2px}"
+    },
+    {
+      "name": "Ghost Button",
+      "kind": "button",
+      "refersTo": "button-ghost",
+      "description": "Tertiary actions, Cancel, Jump to best.",
+      "html": "<button class=\"ds-btn-ghost\">Skip for now</button>",
+      "css": ".ds-btn-ghost{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 10px;border:1px solid var(--color-bone-700);border-radius:var(--radius-sm);font:500 13px/20px var(--font-sans);color:var(--color-bone-100);background:transparent;cursor:pointer;transition:background-color var(--duration-quick) var(--ease-out-expo),border-color var(--duration-quick) var(--ease-out-expo);border-color:transparent;color:var(--color-bone-300)} .ds-btn-ghost:hover{background:var(--color-oxide-850);color:var(--color-bone-100)} .ds-btn-ghost:focus-visible{outline:2px solid var(--color-bone-100);outline-offset:2px}"
+    },
+    {
+      "name": "Danger Button",
+      "kind": "button",
+      "refersTo": "button-danger",
+      "description": "Corrupt model: re-download.",
+      "html": "<button class=\"ds-btn-danger\">Corrupt — click to re-download</button>",
+      "css": ".ds-btn-danger{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 10px;border:1px solid var(--color-bone-700);border-radius:var(--radius-sm);font:500 13px/20px var(--font-sans);color:var(--color-bone-100);background:transparent;cursor:pointer;transition:background-color var(--duration-quick) var(--ease-out-expo),border-color var(--duration-quick) var(--ease-out-expo);border-color:oklch(0.68 0.17 28 / .6);color:var(--color-leader-red)} .ds-btn-danger:hover{background:var(--color-oxide-850)} .ds-btn-danger:focus-visible{outline:2px solid var(--color-bone-100);outline-offset:2px}"
+    },
+    {
+      "name": "Search Field",
+      "kind": "input",
+      "refersTo": "search-field",
+      "description": "40 px query field in the 52 px search band.",
+      "html": "<label class=\"ds-search\"><input value=\"Rainy day in a graveyard\" aria-label=\"Search\"><span class=\"ds-kbd\">CTRL K</span></label>",
+      "css": ".ds-search{display:flex;align-items:center;gap:10px;height:40px;padding:0 8px 0 12px;background:var(--color-oxide-850);border:1px solid var(--color-bone-700);border-radius:var(--radius-sm)} .ds-search:focus-within{border-color:var(--color-bone-300)} .ds-search input{flex:1;background:none;border:0;outline:0;font:500 15px/20px var(--font-sans);color:var(--color-bone-100);caret-color:var(--color-bone-100)} .ds-kbd{font:600 11px/16px var(--font-sans);font-stretch:75%;letter-spacing:.04em;padding:0 5px;border:1px solid var(--color-rule-strong);border-radius:var(--radius-xs);color:var(--color-bone-500)}"
+    },
+    {
+      "name": "Preset Chip",
+      "kind": "chip",
+      "refersTo": "preset-chip",
+      "description": "Query presets under the search field; selected inverts to bone.",
+      "html": "<button class=\"ds-chip ds-on\">Rainy day in a graveyard</button> <button class=\"ds-chip\">Cozy lo-fi coffee shop</button> <button class=\"ds-chip\" disabled>Tense sci-fi synth pulse</button>",
+      "css": ".ds-chip{display:inline-flex;align-items:center;height:26px;padding:0 10px;border:1px solid var(--color-rule-strong);border-radius:var(--radius-xs);background:transparent;font:400 12px/16px var(--font-sans);color:var(--color-bone-300);cursor:pointer;transition:background-color var(--duration-state) var(--ease-out-expo),color var(--duration-state) var(--ease-out-expo),border-color var(--duration-state) var(--ease-out-expo)} .ds-chip:hover{border-color:var(--color-bone-500);color:var(--color-bone-100)} .ds-chip.ds-on{background:var(--color-bone-100);border-color:var(--color-bone-100);color:var(--color-oxide-950);font-weight:500} .ds-chip[disabled]{color:var(--color-bone-700);border-color:var(--color-rule);cursor:not-allowed} .ds-chip:focus-visible{outline:2px solid var(--color-bone-100);outline-offset:2px}"
+    },
+    {
+      "name": "Pack › Song Label",
+      "kind": "custom",
+      "refersTo": "label-badge",
+      "description": "Printed pack field plus written song entry.",
+      "html": "<span class=\"ds-label\"><span class=\"ds-pack\">Gothic Horror Vol. 1</span><span class=\"ds-sep\">›</span><span>Graveyard Mist</span></span>",
+      "css": ".ds-label{display:inline-flex;align-items:center;gap:5px;height:20px;padding:0 6px;border:1px solid var(--color-rule-strong);border-radius:var(--radius-xs);font:400 12px/16px var(--font-sans);color:var(--color-bone-300)} .ds-pack{font-size:11px;font-stretch:75%;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--color-bone-500)} .ds-sep{color:var(--color-bone-700)}"
+    },
+    {
+      "name": "Vibe Match Pill",
+      "kind": "custom",
+      "refersTo": "vibe-match-pill",
+      "description": "Scaled match; raw cosine in the tooltip.",
+      "html": "<span class=\"ds-pill\" title=\"Raw cosine 0.394\"><b style=\"width:85%\"></b><span>85%</span></span>",
+      "css": ".ds-pill{position:relative;display:inline-grid;place-items:center;width:64px;height:20px;border-radius:999px;background:var(--color-oxide-850);border:1px solid var(--color-rule-strong);overflow:hidden;font:600 12px/16px var(--font-sans);font-variant-numeric:tabular-nums;color:var(--color-bone-100)} .ds-pill b{position:absolute;inset:0 auto 0 0;background:oklch(0.94 0.014 85 / .17)} .ds-pill span{position:relative}"
+    },
+    {
+      "name": "Result Row (playing)",
+      "kind": "custom",
+      "refersTo": "result-row-playing",
+      "description": "48 px row on the fixed grid; playing state puts mark on rank and play.",
+      "html": "<div class=\"ds-row\"><span class=\"ds-rank\">1</span><span class=\"ds-play\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"14\" y=\"4\" width=\"4\" height=\"16\" rx=\"1\"/><rect x=\"6\" y=\"4\" width=\"4\" height=\"16\" rx=\"1\"/></svg></span><span class=\"ds-t\">Graveyard Mist Main</span><span class=\"ds-dur\">3:24</span></div>",
+      "css": ".ds-row{display:grid;grid-template-columns:40px 36px minmax(0,1fr) 52px;align-items:center;column-gap:8px;height:48px;padding:0 20px 0 12px;background:var(--color-oxide-850);border-bottom:1px solid var(--color-rule);font:400 13px/20px var(--font-sans);color:var(--color-bone-100)} .ds-rank{text-align:right;font-variant-numeric:tabular-nums;color:var(--color-mark)} .ds-play{display:grid;place-items:center;width:28px;height:28px;border-radius:var(--radius-sm);color:var(--color-mark)} .ds-t{font-weight:500} .ds-dur{text-align:right;font-variant-numeric:tabular-nums;color:var(--color-bone-300)}"
+    },
+    {
+      "name": "Splice Strip",
+      "kind": "custom",
+      "refersTo": "player-bar",
+      "description": "Signature: 10 s windows spliced end to end; height and ink encode match; played segments ink up; mark tick + bar on best; 2 px mark playhead.",
+      "html": "<div class=\"ds-strip\"><i style=\"--s:.2\" class=\"p\"></i><i style=\"--s:.4\" class=\"p\"></i><i style=\"--s:.55\" class=\"p\"></i><i style=\"--s:.7\"></i><i style=\"--s:1\" class=\"best\"></i><i style=\"--s:.8\"></i><i style=\"--s:.5\"></i><i style=\"--s:.3\"></i><i style=\"--s:.25\"></i><i style=\"--s:.1\"></i><span class=\"ds-tick\" style=\"left:45%\"></span><span class=\"ds-head\" style=\"left:30%\"></span></div>",
+      "css": ".ds-strip{position:relative;display:flex;align-items:flex-end;gap:1px;width:320px;height:34px;padding:7px 0 5px;box-sizing:border-box} .ds-strip i{position:relative;flex:1;height:calc(5px + 17px * var(--s));border-radius:1px;background:oklch(0.94 0.014 85 / calc(.16 + .34 * var(--s)))} .ds-strip i.p{background:oklch(0.94 0.014 85 / calc(.34 + .5 * var(--s)))} .ds-strip i.best::after{content:\"\";position:absolute;left:0;right:0;bottom:-4px;height:2px;border-radius:1px;background:var(--color-mark)} .ds-tick{position:absolute;top:0;border-left:5px solid transparent;border-right:5px solid transparent;border-top:6px solid var(--color-mark);transform:translateX(-5px)} .ds-head{position:absolute;top:4px;bottom:0;width:2px;background:var(--color-mark);border-radius:1px;transform:translateX(-1px);transition:left var(--duration-panel) var(--ease-out-expo)}"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Tape-Box Shelf",
+    "overview": "VibeCheck is the archive shelf of a studio tape library, not a streaming app. Every result is filed like a labelled\ntape box: a printed caption grid, a written entry (Pack › Song), hand-marked edit points in grease pencil, and\nleader-tape colours for state. Mode is **Operate**: a dense, keyboard-first work surface that a sound editor keeps\nopen beside a DAW, where hierarchy comes from width, weight and rules rather than size jumps or containers.\n\nThe ground is ferric-oxide brown-black; panels are box-board umber; text is label-card bone. Regions are divided by\nhairline rules, never boxed into cards. There are no glows and no gradients. One reserved ink, grease-pencil yellow,\nmarks \"the spot\".",
+    "keyCharacteristics": [
+      "Oxide grounds, bone ink, one reserved grease-pencil ink, three leader-tape state inks.",
+      "One variable family (Archivo) in two widths: condensed caps for printed captions, normal width for data.",
+      "1 CSS px hairline rules between every region and row; shadow only on things that float.",
+      "Fixed column grids: state restyles a row, never moves it.",
+      "Signature: the splice strip in the player."
+    ],
+    "rules": [
+      {
+        "name": "The One Spot Rule",
+        "body": "`mark` means \"the spot\": now playing, playhead, best window. Nothing else: not the caret, not text selection, not focus, not hover, not a brand accent.",
+        "section": "colors"
+      },
+      {
+        "name": "The Leader Tape Rule",
+        "body": "Green = ready/online, red = corrupt/error, amber = in progress, and only those. State inks are never decorative.",
+        "section": "colors"
+      },
+      {
+        "name": "The Never-By-Colour-Alone Rule",
+        "body": "Every state ink travels with an icon or a word (offline rows carry the Unplug icon and an \"Offline\" tag as well as dimming; model states carry an icon and a label).",
+        "section": "colors"
+      },
+      {
+        "name": "The Tabular Rule",
+        "body": "Every number (durations, counts, sizes, percentages, ranks, Vibe Match) uses tabular figures (`tabular-nums`; the base layer applies it to `time`, `data`, `td`, `th`, `progress`, `meter`, `output`).",
+        "section": "typography"
+      },
+      {
+        "name": "The Printed Field Rule",
+        "body": "Condensed caps label a field; normal width carries the entry. Captions never become headings or decoration above headings.",
+        "section": "typography"
+      },
+      {
+        "name": "The Rules-Not-Cards Rule",
+        "body": "Regions are divided by hairline rules, never boxed as cards. If it does not float, it has no shadow.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "**Do** use only the tokens in `theme.css` by their Tailwind names (`bg-oxide-950`, `text-bone-500`, `text-caption`, `font-stretch-condensed`, `rounded-xs`, `h-row`; motion via `var(--duration-state)` / `var(--ease-out-expo)`).",
+      "**Do** divide regions with 1 CSS px `rule` hairlines and step oxide tones for hover and selection.",
+      "**Do** pair every state ink with an icon or a word.",
+      "**Do** keep columns fixed; a state change restyles a row without moving it.",
+      "**Do** use tabular figures for every number.",
+      "**Do** keep browser surfaces as set in the base layer: caret bone-100, selection bone at 22 %, focus ring 2 px bone-100 offset 2, scrollbar thumb rule-strong on transparent.",
+      "**Do** ship fonts and icons bundled; nothing is fetched at runtime.",
+      "**Do** keep React to rendering state and sending intents (Backend-only rule): ranking, Vibe Match scaling, best-window choice, path handling and state derivation come from Rust."
+    ],
+    "donts": [
+      "**Don't** use `mark` for the caret, selection, focus, hover, links or branding.",
+      "**Don't** use amber for anything that is not in progress, or green/red outside ready/online and corrupt/error.",
+      "**Don't** use `bone-700` for readable text; it is disabled text and borders only.",
+      "**Don't** box regions as cards, add glows or gradients, or put a shadow on anything that does not float.",
+      "**Don't** round beyond 6 px, except the switch and the Vibe Match pill.",
+      "**Don't** draw a waveform on result rows; the splice strip lives in the player.",
+      "**Don't** use condensed caps as kickers or eyebrows above headings.",
+      "**Don't** add page-load animation."
+    ]
+  }
+}

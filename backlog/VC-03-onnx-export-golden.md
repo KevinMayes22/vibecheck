@@ -47,4 +47,4 @@ ONNX audio/text encoders for both candidate models, plus golden reference output
   (probe 1/4 correct, audio-audio cos 0.96, text-text 0.999; also with transformers 4.46.3; weights load exactly). Known upstream
   (mteb #5069, HF discussion #2). Export/parity are fine; the candidate choice (PLAN section 3) is not changed here.
   larger_clap_music_and_speech and larger_clap_general probe healthy (4/4).
-
+- 2026-12-16 coordinator: owner chose `laion/larger_clap_general` to replace the broken `larger_clap_music` (PLAN §3 updated). Fix round: export + goldens for larger_clap_general, confirm its licence and no-fusion/512-dim config.

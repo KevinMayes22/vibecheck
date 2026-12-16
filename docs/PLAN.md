@@ -60,11 +60,13 @@ tools/ (Python, offline only, never shipped: ONNX export, golden parity fixtures
 
 ## 3. Model
 
-- Candidates: `clap-htsat-unfused` and `laion/larger_clap_music` (both Apache-2.0, 512-dim projection, no fusion).
+- Candidates: `clap-htsat-unfused` and `laion/larger_clap_general` (512-dim projection, no fusion; licence to be confirmed Apache-2.0 in VC-03).
+  `laion/larger_clap_music` was the original pick but is broken upstream (collapsed embeddings, VC-03 2026-12-16); the owner
+  chose `larger_clap_general` instead (it also covers SFX/VO).
 - **The M1 eval (VC-11) decides.**
   - Default: ship **`Xenova/clap-htsat-unfused`** ONNX as published (public HF, `audio_model.onnx` + `text_model.onnx`,
     `tokenizer.json`, `preprocessor_config.json`), downloaded directly from HF.
-  - If `larger_clap_music` clearly wins: we export it ourselves (VC-03) and host the ONNX on **GitHub Releases of a separate
+  - If `larger_clap_general` clearly wins: we export it ourselves (VC-03) and host the ONNX on **GitHub Releases of a separate
     public repo `KevinMayes22/vibecheck-models`** (model files only, Apache-2.0, LAION credited). **Nothing is published to HF.**
 - The app reads a **pinned manifest** (per file: URL, SHA-256, size, revision). Source is config, not code.
 - Every embedding row records its **model id**. Vectors from different models are never mixed.
@@ -192,3 +194,4 @@ Tickets live in `backlog/`. Each ticket names the **agent model and effort** tha
 - 2026-12-16: plan approved, backlog created.
 - 2026-12-16: owner's library surveyed (read-only): zips, nested zips, duplicates, versions. Added archives, dedupe,
   songs/versions (Main only embedded), pack and kind; new ticket VC-25.
+- 2026-12-16: VC-03 found `laion/larger_clap_music` broken upstream; owner chose `laion/larger_clap_general` as the second candidate.

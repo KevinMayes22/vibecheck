@@ -18,13 +18,13 @@ Choose the shipped model, query template and windowing with evidence.
   e.g. "spooky horror tension" -> a Horror Vol 4 song, "sword hit" -> Combos Crits and Fails takes); **the owner corrects
   them** before the eval runs. Save as `eval/queries.toml`.
 - Index the whole library with both models (separate `--db` per model); run evals across 3-4 templates (incl. raw) and
-  stride/cap variants. Report **Music and SFX separately** (unfused may win SFX, larger_clap_music may win music; if they
+  stride/cap variants. Report **Music and SFX separately** (unfused may win SFX, larger_clap_general may win music; if they
   split, report it and let the owner decide — do not invent a two-model design).
 - Record index throughput (items/min from the USB HDD, windows/s, time spent spooling nested zips), dedupe savings
   (locations vs unique audio), DB size, RAM.
-- `docs/EVAL.md`: results tables, recommendation. Decision rule: ship `larger_clap_music` only if it clearly beats unfused
+- `docs/EVAL.md`: results tables, recommendation. Decision rule: ship `larger_clap_general` only if it clearly beats unfused
   (owner confirms); otherwise ship Xenova unfused.
-- If `larger_clap_music` wins: note the follow-up to create the public `KevinMayes22/vibecheck-models` repo (owner approval
+- If `larger_clap_general` wins: note the follow-up to create the public `KevinMayes22/vibecheck-models` repo (owner approval
   required before creating it) and attach the ONNX files to a release.
 
 ## Acceptance

@@ -125,6 +125,9 @@ pub struct GcReport {
     pub audio_ids: Vec<AudioId>,
     /// Ids of the deleted groups.
     pub group_ids: Vec<GroupId>,
+    /// Songs whose main audio was deleted, demoted to takes/single with every member now flagged
+    /// embedded (their vectors still have to be computed; see [`Store::audio_missing_embeddings`]).
+    pub demoted_group_ids: Vec<GroupId>,
 }
 
 /// CTE `tree(id)`: container `?1` and every inner container below it.
@@ -775,6 +778,7 @@ impl Store {
         if report.audio_deleted > 0 {
             report.group_ids = self.delete_empty_groups()?;
             report.groups_deleted = report.group_ids.len();
+            report.demoted_group_ids = self.demote_headless_songs()?;
         }
         Ok(report)
     }
@@ -793,11 +797,13 @@ impl Store {
                 .query_map([], |row| row.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             let group_ids = s.delete_empty_groups()?;
+            let demoted_group_ids = s.demote_headless_songs()?;
             Ok(GcReport {
                 audio_deleted: audio_ids.len(),
                 groups_deleted: group_ids.len(),
                 audio_ids,
                 group_ids,
+                demoted_group_ids,
             })
         })
     }

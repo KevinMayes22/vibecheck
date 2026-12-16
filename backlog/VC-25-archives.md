@@ -69,3 +69,6 @@ provide the pure grouping rules (songs, takes, pack, kind) the scanner uses.
   so 0 files land in an SFX-named pack and the kind rule falls back to duration for all ~14k SFX files (long SFX loops
   and ambiences >= 30 s become Music). Suggested fix: pack = top folder inside the (inner) zip, else zip name; and/or
   test `pack_is_sfx` on every ancestor folder and zip name. One function each in `grouping.rs`.
+- 2026-12-16 builder: merged main (VC-07; only Cargo.lock conflicted, resolved by taking main's and letting cargo re-add
+  zip/fs4). Gates on the merged tree: fmt ok, clippy ok, cargo test --workspace ok (vc-core 182 passed, 2 ignored =
+  archive smoke + VC-07 real-path probe; audio integration 19), pnpm build ok, pnpm test 1 passed.

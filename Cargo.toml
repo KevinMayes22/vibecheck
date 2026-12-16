@@ -20,6 +20,13 @@ expect_used = "deny"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+# vc-core::audio wraps symphonia/lofty calls in `catch_unwind` so a decoder panic on hostile input becomes a recorded
+# scan error. That only works with unwinding panics: do NOT set `panic = "abort"` here or in the dev profile.
+panic = "unwind"
 
 [profile.dev.package."*"]
 opt-level = 3
+
+# Engine tests decode and resample whole clips; at opt-level 0 they take tens of seconds.
+[profile.dev.package.vc-core]
+opt-level = 2

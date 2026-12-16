@@ -1,5 +1,6 @@
 //! VibeCheck engine library. No Tauri dependency; shared by the app and `vc-cli`.
 
+pub mod audio;
 pub mod store;
 pub mod volumes;
 

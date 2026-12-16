@@ -44,3 +44,4 @@ provide the pure grouping rules (songs, takes, pack, kind) the scanner uses.
 
 ## Log
 - 2026-12-16 created after surveying the owner's library.
+- 2026-12-16 coordinator (VC-06 review): pass zip-root-relative entry paths to audio::should_index (absolute paths with a __MACOSX ancestor count as junk); .zip entries are not audio — use your own is_zip check but still apply is_junk_path (skip __MACOSX/x.zip, ._x.zip); spool inner zips to a file with io::copy, never via load_reader (1 GiB cap); cross-check central-directory CRC32 against LoadedSource.crc32.

@@ -6,3 +6,12 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+crc32fast = "1.5.6"
+lofty = "0.26.0"
+symphonia = { version = "0.6.1", features = ["all"] }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+hound = "3.5.1"

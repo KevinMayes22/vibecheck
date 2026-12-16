@@ -1,7 +1,7 @@
 ---
 id: VC-06
 title: Audio: symphonia decode (from any byte source), resample, windowing, tags, CRC32
-status: todo
+status: review
 milestone: M1
 model: claude-sonnet-5-5
 effort: high
@@ -31,3 +31,9 @@ Turn any supported audio, whether a loose file or a stream out of a zip entry, i
 ## Log
 - 2026-12-16 created.
 - 2026-12-16 coordinator: fingerprint replaced by size + CRC32 (PLAN section 4); decode from streams added for zips.
+- 2026-12-16 builder (Sonnet 5.5): implemented `vc-core::audio` (error, junk, source, decode, resample, window, tags, mod). symphonia 0.6.1 (`all` features; note the 0.6 API differs from 0.5) + lofty 0.26 tags + crc32fast + thiserror; `hound` dev-dep. Inputs are buffered (`load_file`/`load_reader` hash CRC32 in the same pass; default cap 1 GiB / 1 h decoded) so non-seekable zip streams work; `analyze_file` / `analyze_reader` / `analyze_loaded` are the entry points (`load_*` first when the caller wants size+CRC32 before decoding). Decoder panics are caught and become `AudioError::Corrupt`.
+- Resampler (for VC-04): own polyphase windowed-sinc (Kaiser beta 10, 32 zero-crossings/side, 0.97 roll-off, rational L/M phases, unity DC gain, zero-delay). NOT bit-exact with soxr/librosa. Single swap point is `audio/resample.rs` (`resample()` and `Resampler::process_range`, which renders only the needed windows). Document of the algorithm is in that file's header.
+- Windowing decisions beyond the ticket: a trailing partial window is kept if >= 5 s (`min_tail_secs`), else dropped; when the 24-cap applies, windows are 24 full-length windows with starts evenly spread from 0 to (duration - 10 s), so the last window ends at the track end. Starts are exact sample offsets at 48 kHz.
+- Junk filter: `audio::should_index(&str)` (+ `should_index_path`, `is_junk_path`, `has_supported_extension`, `SUPPORTED_EXTENSIONS` = wav mp3 flac ogg aif aiff m4a). Splits on `/` and `\`, case-insensitive `__MACOSX`, `._*`, `.DS_Store`; mp4/aac/opus are not indexed. For VC-25.
+- Fixtures: VC-02 not landed. Wrote 7 tiny ffmpeg-generated vectors (1 s, 440/660 Hz stereo, tagged; wav, flac, mp3, ogg, aac m4a, alac m4a, aiff 22.05 kHz) to `crates/vc-core/tests/data/` (origin documented in its README.md) plus synthetic hound WAVs at test time. `fixtures_dir_if_present` iterates `fixtures/audio/` when it exists (path and 1-byte-drip stream must agree) and is skipped otherwise; it has not run against real clips.
+- Tests: 30 unit + 16 integration in vc-core (all pass). Gates on the branch: fmt, clippy -D warnings, cargo test --workspace, pnpm build, pnpm test all green. Integration tests are slow-ish (~14 s) because vc-core compiles at opt-level 0 in dev (only dependencies get opt-level 3); consider `[profile.dev.package.vc-core] opt-level = 2` (shared Cargo.toml, not touched here).

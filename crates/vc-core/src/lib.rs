@@ -1,6 +1,7 @@
 //! VibeCheck engine library. No Tauri dependency; shared by the app and `vc-cli`.
 
 pub mod store;
+pub mod volumes;
 
 /// Application display name.
 pub const APP_NAME: &str = "VibeCheck";

@@ -74,6 +74,7 @@ fn single(audio: AudioId, name: &str) -> GroupSpec {
         name: name.into(),
         kind: TrackKind::Sfx,
         main_audio_id: None,
+        source: None,
         members: vec![GroupMemberSpec {
             audio_id: audio,
             label: name.into(),
@@ -104,6 +105,7 @@ fn song(main: AudioId, versions: &[AudioId]) -> GroupSpec {
         name: "Song".into(),
         kind: TrackKind::Music,
         main_audio_id: Some(main),
+        source: None,
         members,
     }
 }
@@ -115,6 +117,7 @@ fn takes(audios: &[AudioId]) -> GroupSpec {
         name: "Sword Combo".into(),
         kind: TrackKind::Sfx,
         main_audio_id: None,
+        source: None,
         members: audios
             .iter()
             .enumerate()
@@ -1772,4 +1775,268 @@ fn atomic_depth_returns_to_zero_after_errors() {
     assert!(result.is_err());
     assert_eq!(s.depth.get(), 0);
     assert!(s.conn().is_autocommit());
+}
+
+// ---- VC-07: headless songs, deterministic pack/name, volume rebind -----------------------------
+
+fn track(
+    s: &Store,
+    root: RootId,
+    rel: &str,
+    crc32: u32,
+    gen_: Generation,
+) -> (AudioId, LocationId) {
+    s.record_track(
+        &AudioSpec {
+            size: 1000 + i64::from(crc32),
+            crc32,
+            ..AudioSpec::default()
+        },
+        root,
+        &loose(rel),
+        1,
+        1,
+        gen_,
+    )
+    .unwrap()
+}
+
+#[test]
+fn song_losing_its_main_is_demoted_to_takes_and_keeps_its_star() {
+    let s = store();
+    let v = volume(&s, "g");
+    let r = root(&s, v, "Music");
+    let g1 = s.begin_generation().unwrap();
+    let (main, _) = track(&s, r, "Pack/Song/Song Main.wav", 1, g1);
+    let (v1, _) = track(&s, r, "Pack/Song/Song Intensity 1.wav", 2, g1);
+    let (v2, _) = track(&s, r, "Pack/Song/Song Cut 30.wav", 3, g1);
+    let group = s.upsert_group(&song(main, &[v1, v2])).unwrap();
+    embed(&s, main, 0.0);
+    s.star_group(group, 7).unwrap();
+    s.finish_root_scan(r, g1).unwrap();
+
+    // Next scan: the Main file is gone, the versions are still there.
+    let g2 = s.begin_generation().unwrap();
+    track(&s, r, "Pack/Song/Song Intensity 1.wav", 2, g2);
+    track(&s, r, "Pack/Song/Song Cut 30.wav", 3, g2);
+    s.finish_root_scan(r, g2).unwrap();
+    let report = s.prune_unseen(r, g2, RootAvailability::Available).unwrap();
+    assert_eq!(report.gc.audio_ids, vec![main]);
+    assert_eq!(report.gc.demoted_group_ids, vec![group]);
+    assert!(report.gc.group_ids.is_empty());
+
+    let g = s.get_group(group).unwrap().unwrap();
+    assert_eq!(g.group_type, GroupType::Takes);
+    assert_eq!(g.main_audio_id, None);
+    assert!(g.members.iter().all(|m| m.embedded));
+    assert!(s.is_starred(group).unwrap());
+    // The versions are now searchable once embedded.
+    assert_eq!(s.audio_missing_embeddings(MODEL).unwrap(), vec![v1, v2]);
+
+    // A Main reappearing (new content) turns the same group back into a song, star kept, and the
+    // versions stop being embedded.
+    embed(&s, v1, 1.0);
+    let g3 = s.begin_generation().unwrap();
+    let (main2, _) = track(&s, r, "Pack/Song/Song Main.wav", 9, g3);
+    assert_eq!(s.upsert_group(&song(main2, &[v1, v2])).unwrap(), group);
+    let g = s.get_group(group).unwrap().unwrap();
+    assert_eq!(g.group_type, GroupType::Song);
+    assert_eq!(g.main_audio_id, Some(main2));
+    assert!(!s.has_embeddings(v1, MODEL).unwrap());
+    assert!(s.is_starred(group).unwrap());
+}
+
+#[test]
+fn song_left_with_one_version_becomes_a_single() {
+    let s = store();
+    let v = volume(&s, "g");
+    let r = root(&s, v, "Music");
+    let g1 = s.begin_generation().unwrap();
+    let (main, main_loc) = track(&s, r, "Song Main.wav", 1, g1);
+    let (v1, _) = track(&s, r, "Song Cut 60.wav", 2, g1);
+    let group = s.upsert_group(&song(main, &[v1])).unwrap();
+    let report = s.remove_location(main_loc).unwrap();
+    assert_eq!(report.demoted_group_ids, vec![group]);
+    let g = s.get_group(group).unwrap().unwrap();
+    assert_eq!(g.group_type, GroupType::Single);
+    assert_eq!(g.members.len(), 1);
+    assert!(g.members[0].embedded);
+}
+
+#[test]
+fn gc_orphans_demotes_headless_songs_too() {
+    let s = store();
+    let v = volume(&s, "g");
+    let r = root(&s, v, "Music");
+    let g1 = s.begin_generation().unwrap();
+    let main = audio(&s, 1, 1);
+    let (v1, _) = track(&s, r, "a.wav", 2, g1);
+    let (v2, _) = track(&s, r, "b.wav", 3, g1);
+    let group = s.upsert_group(&song(main, &[v1, v2])).unwrap();
+    let report = s.gc_orphans().unwrap();
+    assert_eq!(report.audio_ids, vec![main]);
+    assert_eq!(report.demoted_group_ids, vec![group]);
+    assert_eq!(
+        s.get_group(group).unwrap().unwrap().group_type,
+        GroupType::Takes
+    );
+}
+
+#[test]
+fn migration_v3_demotes_existing_headless_songs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(include_str!("schema_v1.sql")).unwrap();
+        conn.execute_batch(include_str!("schema_v2.sql")).unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+        conn.execute_batch(
+            "INSERT INTO audio (id, size, crc32) VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3);
+             INSERT INTO groups (id, type, pack, name, kind, main_audio_id)
+                 VALUES (10, 'song', 'P', 'Two left', 'music', NULL),
+                        (11, 'song', 'P', 'One left', 'music', NULL);
+             INSERT INTO group_members (group_id, audio_id, label, sort, embedded)
+                 VALUES (10, 1, 'Intensity 1', 1, 0), (10, 2, 'Cut 30', 2, 0),
+                        (11, 3, 'Cut 60', 1, 0);",
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.schema_version().unwrap(), 3);
+    let two = s.get_group(GroupId(10)).unwrap().unwrap();
+    assert_eq!(two.group_type, GroupType::Takes);
+    assert!(two.members.iter().all(|m| m.embedded));
+    assert_eq!(two.name_source, None);
+    let one = s.get_group(GroupId(11)).unwrap().unwrap();
+    assert_eq!(one.group_type, GroupType::Single);
+    assert!(one.members[0].embedded);
+}
+
+#[test]
+fn group_pack_and_name_are_kept_while_their_source_location_exists() {
+    let s = store();
+    let v = volume(&s, "g");
+    let r = root(&s, v, "Music");
+    let g1 = s.begin_generation().unwrap();
+    // Identical audio in two packs.
+    let (main, loc_a) = track(&s, r, "Pack A/Song/Song Main.wav", 1, g1);
+    let (same, loc_b) = track(&s, r, "Pack B/Song/Song Main.wav", 1, g1);
+    assert_eq!(main, same);
+    let spec_from = |pack: &str, name: &str, kind: TrackKind, source: LocationId| GroupSpec {
+        pack: pack.into(),
+        name: name.into(),
+        kind,
+        source: Some(source),
+        ..song(main, &[])
+    };
+
+    let group = s
+        .upsert_group(&spec_from("Pack A", "Song", TrackKind::Music, loc_a))
+        .unwrap();
+    // Whatever order the scanner visits the copies in, Pack A's naming stays.
+    for _ in 0..2 {
+        assert_eq!(
+            s.upsert_group(&spec_from("Pack B SFX", "Song", TrackKind::Sfx, loc_b))
+                .unwrap(),
+            group
+        );
+        let g = s.get_group(group).unwrap().unwrap();
+        assert_eq!((g.pack.as_str(), g.kind), ("Pack A", TrackKind::Music));
+        assert_eq!(g.name_source, Some(loc_a));
+        s.upsert_group(&spec_from("Pack A", "Song", TrackKind::Music, loc_a))
+            .unwrap();
+    }
+    // The source itself may refresh the name (e.g. renamed file).
+    s.upsert_group(&spec_from(
+        "Pack A",
+        "Song (Remastered)",
+        TrackKind::Music,
+        loc_a,
+    ))
+    .unwrap();
+    assert_eq!(
+        s.get_group(group).unwrap().unwrap().name,
+        "Song (Remastered)"
+    );
+    // A spec without a source does not override a live source.
+    s.upsert_group(&song(main, &[])).unwrap();
+    assert_eq!(s.get_group(group).unwrap().unwrap().pack, "Pack A");
+
+    // Once Pack A's copy is gone, Pack B takes over.
+    s.remove_location(loc_a).unwrap();
+    assert_eq!(s.get_group(group).unwrap().unwrap().name_source, None);
+    s.upsert_group(&spec_from("Pack B SFX", "Song", TrackKind::Sfx, loc_b))
+        .unwrap();
+    let g = s.get_group(group).unwrap().unwrap();
+    assert_eq!((g.pack.as_str(), g.kind), ("Pack B SFX", TrackKind::Sfx));
+    assert_eq!(g.name_source, Some(loc_b));
+}
+
+#[test]
+fn group_name_source_that_was_repointed_to_other_audio_is_not_live() {
+    let s = store();
+    let v = volume(&s, "g");
+    let r = root(&s, v, "Music");
+    let g1 = s.begin_generation().unwrap();
+    let (a, loc_a) = track(&s, r, "Pack A/x.wav", 1, g1);
+    let (_, loc_b) = track(&s, r, "Pack B/x.wav", 1, g1);
+    let with = |pack: &str, source| GroupSpec {
+        pack: pack.into(),
+        source: Some(source),
+        ..single(a, "x")
+    };
+    let group = s.upsert_group(&with("Pack A", loc_a)).unwrap();
+    // Pack A's file now holds different content: the same location row points at other audio.
+    track(&s, r, "Pack A/x.wav", 2, g1);
+    s.upsert_group(&with("Pack B", loc_b)).unwrap();
+    assert_eq!(s.get_group(group).unwrap().unwrap().pack, "Pack B");
+}
+
+#[test]
+fn group_source_must_hold_a_member() {
+    let s = store();
+    let v = volume(&s, "g");
+    let r = root(&s, v, "Music");
+    let g1 = s.begin_generation().unwrap();
+    let (a, _) = track(&s, r, "a.wav", 1, g1);
+    let (_, other) = track(&s, r, "b.wav", 2, g1);
+    let spec = GroupSpec {
+        source: Some(other),
+        ..single(a, "a")
+    };
+    assert!(matches!(s.upsert_group(&spec), Err(StoreError::Invalid(_))));
+    assert!(s.list_groups().unwrap().is_empty());
+    let missing = GroupSpec {
+        source: Some(LocationId(999)),
+        ..single(a, "a")
+    };
+    assert!(matches!(
+        s.upsert_group(&missing),
+        Err(StoreError::Invalid(_))
+    ));
+}
+
+#[test]
+fn rebind_volume_keeps_the_row_and_refuses_a_taken_guid() {
+    let s = store();
+    let a = volume(&s, "guid-a");
+    volume(&s, "guid-b");
+    let r = root(&s, a, "Music");
+    s.rebind_volume(a, "guid-a2", Some("FFFF-0000"), "New", 9)
+        .unwrap();
+    let vols = s.list_volumes().unwrap();
+    let va = vols.iter().find(|x| x.id == a).unwrap();
+    assert_eq!(va.volume_guid, "guid-a2");
+    assert_eq!(va.serial.as_deref(), Some("FFFF-0000"));
+    assert_eq!((va.label.as_str(), va.last_seen_at), ("New", 9));
+    assert_eq!(s.get_root(r).unwrap().unwrap().volume_id, a);
+    assert!(matches!(
+        s.rebind_volume(a, "guid-b", None, "", 1),
+        Err(StoreError::Invalid(_))
+    ));
+    assert!(matches!(
+        s.rebind_volume(VolumeId(99), "guid-z", None, "", 1),
+        Err(StoreError::NotFound(_))
+    ));
 }

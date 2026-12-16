@@ -81,6 +81,44 @@ impl Store {
         )?)
     }
 
+    /// Re-identify a known volume whose GUID changed (e.g. the mount manager re-assigned it) but
+    /// that was recognised by serial and label: it keeps its id and so all its roots and tracks.
+    /// Fails with [`StoreError::Invalid`] if another volume row already has `volume_guid`.
+    pub fn rebind_volume(
+        &self,
+        id: VolumeId,
+        volume_guid: &str,
+        serial: Option<&str>,
+        label: &str,
+        now: i64,
+    ) -> Result<()> {
+        self.atomic(|s| {
+            let taken: Option<VolumeId> = s
+                .conn()
+                .query_row(
+                    "SELECT id FROM volumes WHERE volume_guid = ?1 AND id <> ?2",
+                    params![volume_guid, id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(other) = taken {
+                return Err(StoreError::Invalid(format!(
+                    "volume id {} already uses {volume_guid}",
+                    other.0
+                )));
+            }
+            let n = s.conn().execute(
+                "UPDATE volumes SET volume_guid = ?2, serial = ?3, label = ?4, last_seen_at = ?5
+                 WHERE id = ?1",
+                params![id, volume_guid, serial, label, now],
+            )?;
+            if n == 0 {
+                return Err(StoreError::NotFound("volume"));
+            }
+            Ok(())
+        })
+    }
+
     /// All known volumes.
     pub fn list_volumes(&self) -> Result<Vec<Volume>> {
         let mut stmt = self.conn().prepare(

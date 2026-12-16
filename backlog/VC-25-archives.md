@@ -72,3 +72,4 @@ provide the pure grouping rules (songs, takes, pack, kind) the scanner uses.
 - 2026-12-16 builder: merged main (VC-07; only Cargo.lock conflicted, resolved by taking main's and letting cargo re-add
   zip/fs4). Gates on the merged tree: fmt ok, clippy ok, cargo test --workspace ok (vc-core 182 passed, 2 ignored =
   archive smoke + VC-07 real-path probe; audio integration 19), pnpm build ok, pnpm test 1 passed.
+- 2026-12-16 coordinator: owner chose **vendor pack** (PLAN §4 updated): pack = the (inner) zip the file came from, or for loose files the nearest ancestor folder named like a pack ('… Pack', '… Pack Vol. N'), else old rule; never a category sub-folder; kind SFX if any ancestor folder/zip name contains SFX / Sound FX / VO. Goes into the fix round.

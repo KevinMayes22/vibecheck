@@ -29,7 +29,7 @@ pub struct Root {
     pub volume_id: VolumeId,
     /// Path relative to the volume root (normalised). The only volume-relative path in the store.
     pub rel_path: String,
-    /// Path as the user added it, for display.
+    /// Absolute path of the root when it was added (resolved through its volume), for display.
     pub display_path: String,
     /// When it was added (unix seconds).
     pub added_at: i64,

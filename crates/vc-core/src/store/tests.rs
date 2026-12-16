@@ -899,6 +899,7 @@ fn prune_refuses_when_volume_offline_or_root_missing_and_touches_nothing() {
     for state in [
         RootAvailability::VolumeOffline,
         RootAvailability::RootMissing,
+        RootAvailability::VolumeUnconfirmed,
     ] {
         match f.s.prune_unseen(f.root, g, state) {
             Err(StoreError::PruneRefused(s)) => assert_eq!(s, state),
@@ -1895,7 +1896,8 @@ fn migration_v3_demotes_existing_headless_songs() {
             "INSERT INTO audio (id, size, crc32) VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3);
              INSERT INTO groups (id, type, pack, name, kind, main_audio_id)
                  VALUES (10, 'song', 'P', 'Two left', 'music', NULL),
-                        (11, 'song', 'P', 'One left', 'music', NULL);
+                        (11, 'song', 'P', 'One left', 'music', NULL),
+                        (12, 'song', 'P', 'None left', 'music', NULL);
              INSERT INTO group_members (group_id, audio_id, label, sort, embedded)
                  VALUES (10, 1, 'Intensity 1', 1, 0), (10, 2, 'Cut 30', 2, 0),
                         (11, 3, 'Cut 60', 1, 0);",
@@ -1911,6 +1913,12 @@ fn migration_v3_demotes_existing_headless_songs() {
     let one = s.get_group(GroupId(11)).unwrap().unwrap();
     assert_eq!(one.group_type, GroupType::Single);
     assert!(one.members[0].embedded);
+    // No members left: not turned into an empty takes group (GC deletes it).
+    let none = s.get_group(GroupId(12)).unwrap().unwrap();
+    assert_eq!(none.group_type, GroupType::Song);
+    assert!(none.members.is_empty());
+    s.gc_orphans().unwrap();
+    assert!(s.get_group(GroupId(12)).unwrap().is_none());
 }
 
 #[test]

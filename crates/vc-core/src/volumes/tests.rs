@@ -1,11 +1,14 @@
 //! Volume and root tests with the fake provider.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use super::*;
-use crate::store::{AudioSpec, LocationSource, PruneReport, RootAvailability, RootId, Store};
+use crate::store::{
+    AudioSpec, Generation, LocationSource, PruneReport, RootAvailability, RootId, Store, StoreError,
+};
 
 fn store() -> Store {
     Store::open_in_memory().unwrap()
@@ -316,7 +319,8 @@ fn subst_drive_is_the_folder_it_points_to() {
     let root = added_id(add(&s, &fake, r"S:\Ovani").unwrap());
     let stored = s.get_root(root).unwrap().unwrap();
     assert_eq!(stored.rel_path, "Music/Ovani");
-    assert_eq!(stored.display_path, r"S:\Ovani");
+    // Displayed through the real volume's letter, not the subst letter.
+    assert_eq!(stored.display_path, r"E:\Music\Ovani");
     // Resolved through the real volume, not the subst letter.
     assert_eq!(state(&s, &fake, root), online(r"E:\Music\Ovani"));
     assert!(matches!(
@@ -394,6 +398,30 @@ fn long_paths_round_trip() {
 }
 
 #[test]
+fn empty_label_falls_back_to_the_real_drive_not_a_subst_letter() {
+    let s = store();
+    let fake = FakeVolumes::new();
+    let key = fake.add_local("{CCCC}", "4790-F920", "");
+    fake.mkdir(&key, "Ovani Music");
+    fake.plug(&key, &["E:\\"]);
+    fake.subst("S:", r"E:\Ovani Music");
+    let root = added_id(add(&s, &fake, r"S:\").unwrap());
+    fake.unplug(&key);
+    let status = root_status(&s, &fake, root).unwrap().unwrap();
+    assert_eq!(status.volume_label, "E:");
+
+    // A mapped network drive falls back to its share.
+    let share = fake.add_share("NAS", "Media");
+    fake.mkdir(&share, "Music");
+    fake.subst("Z:", r"\\nas\media");
+    let net = added_id(add(&s, &fake, r"Z:\Music").unwrap());
+    assert_eq!(
+        s.get_root(net).unwrap().unwrap().display_path,
+        r"\\nas\media\Music"
+    );
+}
+
+#[test]
 fn empty_label_falls_back_to_the_drive() {
     let s = store();
     let fake = FakeVolumes::new();
@@ -406,34 +434,204 @@ fn empty_label_falls_back_to_the_drive() {
     assert_eq!(status.volume_label, "E:");
 }
 
+/// A scanned root with one track: `(root, generation of the completed scan)`.
+fn scanned_root(s: &Store, fake: &FakeVolumes, path: &str) -> (RootId, Generation) {
+    let root = added_id(add(s, fake, path).unwrap());
+    let gen_ = s.begin_generation().unwrap();
+    s.record_track(
+        &AudioSpec {
+            size: 10,
+            crc32: 1,
+            ..AudioSpec::default()
+        },
+        root,
+        &LocationSource::Loose {
+            rel_path: "Ovani/a.wav".into(),
+        },
+        10,
+        1,
+        gen_,
+    )
+    .unwrap();
+    s.finish_root_scan(root, gen_).unwrap();
+    (root, gen_)
+}
+
 #[test]
-fn changed_guid_is_recognised_by_serial_and_label_and_rebound() {
+fn changed_guid_is_only_proposed_until_confirmed() {
     let s = store();
     let (fake, key) = usb();
-    let root = added_id(add(&s, &fake, r"E:\Music").unwrap());
+    let (root, gen_) = scanned_root(&s, &fake, r"E:\Music");
+    let volume_id = s.list_volumes().unwrap()[0].id;
     fake.unplug(&key);
     let new_key = fake.rekey(&key, "{AAAA-9999}");
     fake.plug(&new_key, &["F:\\"]);
 
-    assert_eq!(state(&s, &fake, root), online(r"F:\Music"));
-    let online_ids = refresh_volumes(&s, &fake, 200).unwrap();
+    // Readable, but not trusted: pruning is refused.
+    let st = state(&s, &fake, root);
+    let RootState::Unconfirmed { path, rebind } = &st else {
+        panic!("expected Unconfirmed, got {st:?}");
+    };
+    assert_eq!(path, &PathBuf::from(r"F:\Music"));
+    assert_eq!(rebind.volume_id, volume_id);
+    assert_eq!(rebind.key, new_key);
+    assert_eq!(rebind.base_path, PathBuf::from("F:\\"));
+    assert_eq!(st.availability(), RootAvailability::VolumeUnconfirmed);
+    assert!(matches!(
+        s.prune_unseen(root, gen_, st.availability()),
+        Err(StoreError::PruneRefused(
+            RootAvailability::VolumeUnconfirmed
+        ))
+    ));
+
+    // refresh_volumes proposes, never rebinds.
+    let refresh = refresh_volumes(&s, &fake, 200).unwrap();
+    assert!(refresh.online.is_empty());
+    assert_eq!(refresh.proposed, vec![rebind.clone()]);
+    assert_eq!(s.list_volumes().unwrap()[0].volume_guid, key);
+
+    // The user confirms: same row, new key, prunable.
+    confirm_rebind(&s, &fake, volume_id, &rebind.key, 300).unwrap();
     let volumes = s.list_volumes().unwrap();
     assert_eq!(volumes.len(), 1);
-    assert_eq!(online_ids, vec![volumes[0].id]);
+    assert_eq!(volumes[0].id, volume_id);
     assert_eq!(volumes[0].volume_guid, new_key);
-    assert_eq!(volumes[0].last_seen_at, 200);
-    assert_eq!(state(&s, &fake, root), online(r"F:\Music"));
+    assert_eq!(volumes[0].last_seen_at, 300);
+    let st = state(&s, &fake, root);
+    assert_eq!(st, online(r"F:\Music"));
+    assert_eq!(
+        s.prune_unseen(root, gen_, st.availability()).unwrap(),
+        PruneReport::default()
+    );
+    assert_eq!(s.count_locations(root).unwrap(), 1);
+    assert_eq!(
+        refresh_volumes(&s, &fake, 400).unwrap(),
+        VolumeRefresh {
+            online: vec![volume_id],
+            proposed: Vec::new(),
+        }
+    );
 }
 
 #[test]
-fn add_root_rebinds_a_rekeyed_volume_instead_of_duplicating_it() {
+fn clone_while_the_original_is_away_never_prunes_before_confirmation() {
+    let s = store();
+    let (fake, key) = usb();
+    let (root, gen_) = scanned_root(&s, &fake, r"E:\Music");
+    let volume_id = s.list_volumes().unwrap()[0].id;
+    fake.unplug(&key);
+    // A clone: same serial and label, its own GUID, lacking the scanned file's folder.
+    let clone = fake.add_local("{C10E}", "4790-F920", "Ovani");
+    fake.mkdir(&clone, "Music/SFX");
+    fake.plug(&clone, &["E:\\"]);
+
+    let status = root_status(&s, &fake, root).unwrap().unwrap();
+    assert!(
+        matches!(&status.state, RootState::Unconfirmed { rebind, .. } if rebind.key == clone),
+        "{status:?}"
+    );
+    // The auto-rescan's prune is refused and every row and the stored key survive.
+    assert!(
+        s.prune_unseen(root, gen_, status.state.availability())
+            .is_err()
+    );
+    assert_eq!(s.count_locations(root).unwrap(), 1);
+    assert_eq!(refresh_volumes(&s, &fake, 5).unwrap().proposed.len(), 1);
+    assert_eq!(s.list_volumes().unwrap()[0].volume_guid, key);
+
+    // Adding a folder on the clone proposes instead of rebinding.
+    let proposed = add(&s, &fake, r"E:\Music\SFX").unwrap();
+    assert!(
+        matches!(
+            &proposed,
+            RootAdded::RebindProposed { rebind, path }
+                if rebind.volume_id == volume_id && rebind.key == clone
+                    && path == &PathBuf::from(r"E:\Music\SFX")
+        ),
+        "{proposed:?}"
+    );
+    assert_eq!(s.list_roots().unwrap().len(), 1);
+    assert_eq!(s.list_volumes().unwrap().len(), 1);
+
+    // The user says it is another disk: it becomes its own volume and is never proposed again.
+    let other = added_id(
+        add_root_with(
+            &s,
+            &fake,
+            Path::new(r"E:\Music\SFX"),
+            6,
+            SerialMatch::NewVolume,
+        )
+        .unwrap(),
+    );
+    let volumes = s.list_volumes().unwrap();
+    assert_eq!(volumes.len(), 2);
+    assert_eq!(volumes[0].volume_guid, key);
+    assert_eq!(volumes[1].volume_guid, clone);
+    assert_eq!(state(&s, &fake, root), RootState::Offline);
+    assert_eq!(state(&s, &fake, other), online(r"E:\Music\SFX"));
+    assert!(refresh_volumes(&s, &fake, 7).unwrap().proposed.is_empty());
+
+    // The original comes back elsewhere: everything is still there.
+    fake.plug(&key, &["F:\\"]);
+    assert_eq!(state(&s, &fake, root), online(r"F:\Music"));
+    assert_eq!(s.count_locations(root).unwrap(), 1);
+}
+
+#[test]
+fn a_look_alike_volume_without_the_folder_is_offline_not_missing() {
+    let s = store();
+    let (fake, key) = usb();
+    let root = added_id(add(&s, &fake, r"E:\Music\Ovani").unwrap());
+    fake.unplug(&key);
+    let clone = fake.add_local("{C10E}", "4790-F920", "Ovani");
+    fake.plug(&clone, &["E:\\"]);
+    assert_eq!(state(&s, &fake, root), RootState::Offline);
+}
+
+#[test]
+fn confirm_rebind_refusals() {
+    let s = store();
+    let (fake, key) = usb();
+    add(&s, &fake, r"E:\Music").unwrap();
+    let volume_id = s.list_volumes().unwrap()[0].id;
+    let other = fake.add_local("{BBBB}", "4790-F920", "Ovani");
+    fake.plug(&other, &["F:\\"]);
+    // The stored volume is connected under its own key.
+    assert!(matches!(
+        confirm_rebind(&s, &fake, volume_id, &other, 1),
+        Err(VolumeError::RebindRefused(_))
+    ));
+    fake.unplug(&key);
+    // Not connected.
+    assert!(matches!(
+        confirm_rebind(&s, &fake, volume_id, r"\\?\Volume{nope}\", 1),
+        Err(VolumeError::RebindRefused(_))
+    ));
+    // Already another stored volume's key.
+    fake.mkdir(&other, "X");
+    add_root_with(&s, &fake, Path::new(r"F:\X"), 1, SerialMatch::NewVolume).unwrap();
+    assert!(matches!(
+        confirm_rebind(&s, &fake, volume_id, &other, 1),
+        Err(VolumeError::Store(StoreError::Invalid(_)))
+    ));
+    assert_eq!(s.list_volumes().unwrap()[0].volume_guid, key);
+}
+
+#[test]
+fn add_root_proposes_a_rebind_and_absorbs_after_confirmation() {
     let s = store();
     let (fake, key) = usb();
     let music = added_id(add(&s, &fake, r"E:\Music\Ovani").unwrap());
     fake.unplug(&key);
     let new_key = fake.rekey(&key, "{AAAA-9999}");
     fake.plug(&new_key, &["E:\\"]);
-    // A parent added after the GUID changed still absorbs the existing root.
+    let RootAdded::RebindProposed { rebind, .. } = add(&s, &fake, r"E:\Music").unwrap() else {
+        panic!("expected a proposal");
+    };
+    assert_eq!(s.list_volumes().unwrap()[0].volume_guid, key);
+    confirm_rebind(&s, &fake, rebind.volume_id, &rebind.key, 2).unwrap();
+    // A parent added after the confirmed rebind still absorbs the existing root.
     assert!(matches!(
         add(&s, &fake, r"E:\Music").unwrap(),
         RootAdded::Added { absorbed, .. } if absorbed == vec![music]
@@ -441,6 +639,111 @@ fn add_root_rebinds_a_rekeyed_volume_instead_of_duplicating_it() {
     let volumes = s.list_volumes().unwrap();
     assert_eq!(volumes.len(), 1);
     assert_eq!(volumes[0].volume_guid, new_key);
+}
+
+/// [`FakeVolumes`] that counts `share` calls and can block them until released.
+#[derive(Default)]
+struct SlowShares {
+    inner: FakeVolumes,
+    share_calls: AtomicUsize,
+    blocked: Mutex<bool>,
+    released: Condvar,
+}
+
+impl SlowShares {
+    fn block(&self, on: bool) {
+        *self.blocked.lock().unwrap() = on;
+        self.released.notify_all();
+    }
+}
+
+impl VolumeProvider for SlowShares {
+    fn locate(&self, path: &Path) -> Result<LocatedPath> {
+        self.inner.locate(path)
+    }
+    fn mounted(&self) -> Result<Vec<VolumeInfo>> {
+        self.inner.mounted()
+    }
+    fn share(&self, key: &str) -> Option<VolumeInfo> {
+        self.share_calls.fetch_add(1, Ordering::SeqCst);
+        let guard = self.blocked.lock().unwrap();
+        let _unblocked = self
+            .released
+            .wait_timeout_while(guard, Duration::from_secs(30), |blocked| *blocked)
+            .unwrap();
+        self.inner.share(key)
+    }
+    fn dir_state(&self, path: &Path) -> DirState {
+        self.inner.dir_state(path)
+    }
+}
+
+#[test]
+fn local_roots_never_wait_for_network_shares() {
+    let s = store();
+    let slow = SlowShares::default();
+    let usb_key = slow.inner.add_local("{AAAA-1111}", "4790-F920", "Ovani");
+    slow.inner.mkdir(&usb_key, "Music");
+    slow.inner.plug(&usb_key, &["E:\\"]);
+    let share = slow.inner.add_share("NAS", "Media");
+    slow.inner.mkdir(&share, "Music");
+    let net = added_id(add_root(&s, &slow, Path::new(r"\\nas\media\Music"), 1).unwrap());
+    let local = added_id(add_root(&s, &slow, Path::new(r"E:\Music"), 1).unwrap());
+    assert_eq!(slow.share_calls.load(Ordering::SeqCst), 0);
+
+    // A local root's status does not touch the share; the share root's does, once.
+    assert_eq!(
+        root_status(&s, &slow, local).unwrap().unwrap().state,
+        online(r"E:\Music")
+    );
+    assert_eq!(slow.share_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        root_status(&s, &slow, net).unwrap().unwrap().state,
+        online(r"\\nas\media\Music")
+    );
+    assert_eq!(slow.share_calls.load(Ordering::SeqCst), 1);
+
+    // Adding a local root on a rekeyed look-alike volume does not ask shares either.
+    slow.inner.unplug(&usb_key);
+    let new_key = slow.inner.rekey(&usb_key, "{AAAA-9999}");
+    slow.inner.mkdir(&new_key, "Other");
+    slow.inner.plug(&new_key, &["E:\\"]);
+    assert!(matches!(
+        add_root(&s, &slow, Path::new(r"E:\Other"), 2).unwrap(),
+        RootAdded::RebindProposed { .. }
+    ));
+    assert_eq!(slow.share_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn watcher_stop_does_not_hang_on_a_blocked_share() {
+    let s = store();
+    let slow = Arc::new(SlowShares::default());
+    let share = slow.inner.add_share("NAS", "Media");
+    slow.inner.mkdir(&share, "Music");
+    add_root(&s, slow.as_ref(), Path::new(r"\\nas\media\Music"), 1).unwrap();
+    let snapshot = RootsSnapshot::load(&s).unwrap();
+    slow.block(true);
+    let provider: Arc<dyn VolumeProvider> = slow.clone();
+    let (watcher, events) =
+        RootWatcher::spawn(provider, move || Ok(snapshot.clone()), MIN_POLL_INTERVAL).unwrap();
+    let start = Instant::now();
+    while slow.share_calls.load(Ordering::SeqCst) == 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "poll never started"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let start = Instant::now();
+    assert!(!watcher.stop(), "the blocked thread is detached");
+    assert!(start.elapsed() < STOP_TIMEOUT + Duration::from_secs(1));
+    // Once the share answers, the detached thread exits without reporting anything.
+    slow.block(false);
+    assert!(matches!(
+        events.recv_timeout(Duration::from_secs(5)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    ));
 }
 
 #[test]
@@ -458,7 +761,10 @@ fn ambiguous_serial_is_never_guessed() {
     fake.plug(&a, &["F:\\"]);
     fake.plug(&b, &["G:\\"]);
     assert_eq!(state(&s, &fake, root), RootState::Offline);
-    assert!(refresh_volumes(&s, &fake, 5).unwrap().is_empty());
+    assert_eq!(
+        refresh_volumes(&s, &fake, 5).unwrap(),
+        VolumeRefresh::default()
+    );
 
     // Same serial but another label: not the same volume either.
     fake.unplug(&a);
@@ -511,6 +817,8 @@ fn tracker_emits_online_offline_and_missing() {
     assert!(tracker.update(&snapshot_statuses(&s, &fake)).is_empty());
 
     fake.unplug(&key);
+    // Offline is reported on the second consecutive offline poll.
+    assert!(tracker.update(&snapshot_statuses(&s, &fake)).is_empty());
     assert_eq!(
         tracker.update(&snapshot_statuses(&s, &fake)),
         vec![RootEvent::RootOffline {
@@ -549,6 +857,7 @@ fn tracker_emits_online_offline_and_missing() {
     );
     assert!(tracker.update(&snapshot_statuses(&s, &fake)).is_empty());
     fake.unplug(&key);
+    assert!(tracker.update(&snapshot_statuses(&s, &fake)).is_empty());
     assert!(matches!(
         tracker.update(&snapshot_statuses(&s, &fake))[..],
         [RootEvent::RootOffline { .. }]
@@ -563,6 +872,66 @@ fn tracker_emits_online_offline_and_missing() {
         tracker.update(&snapshot_statuses(&s, &fake))[..],
         [RootEvent::RootOnline { .. }]
     ));
+}
+
+#[test]
+fn tracker_ignores_a_single_offline_poll() {
+    let s = store();
+    let (fake, key) = usb();
+    let root = added_id(add(&s, &fake, r"E:\Music").unwrap());
+    let mut tracker = RootTracker::new();
+    assert!(tracker.update(&snapshot_statuses(&s, &fake)).is_empty());
+    // A USB disk spinning up answers "not ready" for one poll: no flap.
+    fake.set_unreadable(&key, true);
+    assert!(tracker.update(&snapshot_statuses(&s, &fake)).is_empty());
+    fake.set_unreadable(&key, false);
+    assert!(tracker.update(&snapshot_statuses(&s, &fake)).is_empty());
+    // One offline poll, then back under a new letter: only the new path is reported.
+    fake.unplug(&key);
+    assert!(tracker.update(&snapshot_statuses(&s, &fake)).is_empty());
+    fake.plug(&key, &["F:\\"]);
+    assert_eq!(
+        tracker.update(&snapshot_statuses(&s, &fake)),
+        vec![RootEvent::RootOnline {
+            root_id: root,
+            path: PathBuf::from(r"F:\Music")
+        }]
+    );
+    // The offline count starts again after coming back.
+    fake.unplug(&key);
+    assert!(tracker.update(&snapshot_statuses(&s, &fake)).is_empty());
+    assert_eq!(tracker.update(&snapshot_statuses(&s, &fake)).len(), 1);
+}
+
+#[test]
+fn tracker_reports_an_unconfirmed_look_alike_once() {
+    let s = store();
+    let (fake, key) = usb();
+    let root = added_id(add(&s, &fake, r"E:\Music").unwrap());
+    let mut tracker = RootTracker::new();
+    assert!(tracker.update(&snapshot_statuses(&s, &fake)).is_empty());
+    fake.unplug(&key);
+    let new_key = fake.rekey(&key, "{AAAA-9999}");
+    fake.plug(&new_key, &["F:\\"]);
+    let events = tracker.update(&snapshot_statuses(&s, &fake));
+    assert!(
+        matches!(
+            &events[..],
+            [RootEvent::RootUnconfirmed { root_id, path, rebind }]
+                if *root_id == root && path == &PathBuf::from(r"F:\Music") && rebind.key == new_key
+        ),
+        "{events:?}"
+    );
+    assert!(tracker.update(&snapshot_statuses(&s, &fake)).is_empty());
+    let volume_id = s.list_volumes().unwrap()[0].id;
+    confirm_rebind(&s, &fake, volume_id, &new_key, 3).unwrap();
+    assert_eq!(
+        tracker.update(&snapshot_statuses(&s, &fake)),
+        vec![RootEvent::RootOnline {
+            root_id: root,
+            path: PathBuf::from(r"F:\Music")
+        }]
+    );
 }
 
 #[test]
@@ -590,15 +959,23 @@ fn watcher_thread_reports_unplug_and_replug() {
         added_id(add_root(&s, fake.as_ref(), Path::new(r"E:\Music"), 1).unwrap())
     };
 
+    // The second load starts the second poll, so the baseline poll is complete by then.
+    let (polled_tx, polled_rx) = std::sync::mpsc::channel();
     let loader = {
         let store = Arc::clone(&store);
-        move || Ok(RootsSnapshot::load(&store.lock().unwrap())?)
+        let mut loads = 0;
+        move || {
+            loads += 1;
+            if loads == 2 {
+                let _ = polled_tx.send(());
+            }
+            Ok(RootsSnapshot::load(&store.lock().unwrap())?)
+        }
     };
     let provider: Arc<dyn VolumeProvider> = fake.clone();
-    let (watcher, events) =
-        RootWatcher::spawn(provider, loader, Duration::from_millis(10)).unwrap();
-    // Let the baseline poll run before changing anything.
-    std::thread::sleep(Duration::from_millis(50));
+    // Below the minimum: raised to MIN_POLL_INTERVAL.
+    let (watcher, events) = RootWatcher::spawn(provider, loader, Duration::from_millis(1)).unwrap();
+    polled_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     fake.unplug(&key);
     let wait = Duration::from_secs(5);
     assert_eq!(
@@ -616,7 +993,7 @@ fn watcher_thread_reports_unplug_and_replug() {
             path: PathBuf::from(r"F:\Music")
         }
     );
-    watcher.stop();
+    assert!(watcher.stop());
     // The sender is gone once the thread has stopped.
     assert!(events.recv_timeout(Duration::from_millis(50)).is_err());
 }

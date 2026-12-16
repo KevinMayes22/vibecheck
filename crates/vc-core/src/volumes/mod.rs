@@ -7,10 +7,14 @@
 //! * **local volumes**: the volume GUID path, `\\?\Volume{xxxxxxxx-...}\` (GUID lowercased). It
 //!   does not change when the drive letter does. The volume serial and label are kept as well;
 //!   when a known volume's GUID is no longer mounted but exactly one unknown mounted volume has the
-//!   same serial and label (and no other known volume claims it), it is taken to be that volume
-//!   (see [`refresh_volumes`]).
+//!   same serial and label (and no other known volume claims it), its roots are
+//!   [`RootState::Unconfirmed`]: readable, never pruned, and the rebind is only *proposed*
+//!   ([`refresh_volumes`], [`RootAdded::RebindProposed`]) until the user confirms it with
+//!   [`confirm_rebind`]. A cloned disk has the same serial and label, so this is never automatic.
 //! * **network shares**: `\\server\share` (lowercased), identified by the UNC prefix. Mapped
-//!   network drives resolve to their UNC share, so they survive letter changes too.
+//!   network drives resolve to their UNC share, so they survive letter changes too. Two names for
+//!   one server (`\\nas` and `\\192.168.1.5`, or a DFS path) are different keys: the same
+//!   folder added through both is two roots (not detected; add each share one way).
 //!
 //! [`VolumeProvider::locate`] resolves a path through subst drives, junctions, symlinks and folder
 //! mount points to the volume that really holds it, so the same folder reached two ways is one
@@ -20,17 +24,26 @@
 //! [`RootState`] is what a root looks like right now: online (with its current absolute path),
 //! offline (volume or share not present), missing (volume online, folder gone: **ask the user**;
 //! nothing is deleted automatically) or unreadable (an I/O error other than "not found", treated
-//! like offline). [`RootState::availability`] gives the [`RootAvailability`] the store's prune
-//! interlock needs, so only an online, present root can ever be pruned.
+//! like offline), plus unconfirmed (see above). [`RootState::availability`] gives the
+//! [`RootAvailability`] the store's prune interlock needs, so only an online, present root on a
+//! volume identified by its key can ever be pruned.
 //!
 //! # Change detection
 //! [`RootWatcher`] polls every few seconds ([`DEFAULT_POLL_INTERVAL`]) and sends [`RootEvent`]s
-//! (`RootOnline` / `RootOffline` / `RootMissing`) on a channel. [`RootTracker`] is the same diffing
-//! logic without a thread, for callers with their own loop.
+//! (`RootOnline` / `RootOffline` / `RootMissing` / `RootUnconfirmed`) on a channel.
+//! [`RootTracker`] is the same diffing logic without a thread, for callers with their own loop.
+//!
+//! # Blocking
+//! Local volume calls are cheap (a USB disk spinning up may take a moment). Anything touching a
+//! network share can block for the SMB timeout when the server is gone; each public function says
+//! whether it can. Call those off the UI thread. Threads that call [`SystemVolumes`] should call
+//! [`suppress_error_dialogs`] once so an empty drive never shows a "no disk" dialog (the watcher
+//! thread does).
 //!
 //! The OS lives behind [`VolumeProvider`]: [`SystemVolumes`] for the real machine and
-//! [`FakeVolumes`] for tests.
+//! `FakeVolumes` for tests (compiled for this crate's tests, or with the `test-util` feature).
 
+#[cfg(any(test, feature = "test-util"))]
 mod fake;
 #[allow(unsafe_code)]
 mod platform;
@@ -43,13 +56,18 @@ use std::path::{Path, PathBuf};
 
 use crate::store::{RootAvailability, StoreError, relpath};
 
+#[cfg(any(test, feature = "test-util"))]
 pub use fake::FakeVolumes;
-pub use platform::SystemVolumes;
+pub use platform::{SystemVolumes, suppress_error_dialogs};
 pub use roots::{
-    RootAdded, RootState, RootStatus, RootsSnapshot, VolumeMatch, add_root, match_volumes,
-    refresh_volumes, root_status, root_statuses,
+    PendingRebind, RootAdded, RootState, RootStatus, RootsSnapshot, SerialMatch, VolumeMatch,
+    VolumeRefresh, add_root, add_root_with, confirm_rebind, match_volumes, refresh_volumes,
+    root_status, root_statuses,
 };
-pub use watch::{DEFAULT_POLL_INTERVAL, RootEvent, RootTracker, RootWatcher};
+pub use watch::{
+    DEFAULT_POLL_INTERVAL, MIN_POLL_INTERVAL, OFFLINE_AFTER_POLLS, RootEvent, RootTracker,
+    RootWatcher, STOP_TIMEOUT,
+};
 
 /// Result alias for volume operations.
 pub type Result<T, E = VolumeError> = std::result::Result<T, E>;
@@ -90,6 +108,9 @@ pub enum VolumeError {
         /// Current display path of the covering root.
         existing: String,
     },
+    /// [`confirm_rebind`] was refused.
+    #[error("cannot rebind the volume: {0}")]
+    RebindRefused(String),
     /// Volume enumeration failed.
     #[error("cannot list volumes: {0}")]
     Enumerate(std::io::Error),
@@ -161,13 +182,15 @@ pub enum DirState {
 /// seconds (except network shares, which may block for the SMB timeout when a server is gone).
 pub trait VolumeProvider: Send + Sync {
     /// Identify the volume of an existing path and the path relative to it, after resolving
-    /// subst drives, mapped drives, junctions, symlinks and mount points.
+    /// subst drives, mapped drives, junctions, symlinks and mount points. Blocks on network I/O
+    /// for a path on a share.
     fn locate(&self, path: &Path) -> Result<LocatedPath>;
-    /// Local volumes that are mounted with readable media now.
+    /// Local volumes that are mounted with readable media now. No network I/O.
     fn mounted(&self) -> Result<Vec<VolumeInfo>>;
-    /// The network share with this key, if it is reachable now.
+    /// The network share with this key, if it is reachable now. **Blocks** for the SMB timeout
+    /// when the server is gone.
     fn share(&self, key: &str) -> Option<VolumeInfo>;
-    /// Whether a folder exists at an absolute path.
+    /// Whether a folder exists at an absolute path. Blocks on network I/O for a path on a share.
     fn dir_state(&self, path: &Path) -> DirState;
 }
 
@@ -258,12 +281,19 @@ pub fn join_rel(base: &Path, rel: &str) -> PathBuf {
 
 impl RootState {
     /// What the store's prune interlock needs to know. Unreadable counts as offline: rows are kept
-    /// and nobody is asked.
+    /// and nobody is asked. Unconfirmed (look-alike volume) refuses pruning until
+    /// [`confirm_rebind`].
     pub fn availability(&self) -> RootAvailability {
         match self {
             Self::Online { .. } => RootAvailability::Available,
+            Self::Unconfirmed { .. } => RootAvailability::VolumeUnconfirmed,
             Self::Offline | Self::Unreadable { .. } => RootAvailability::VolumeOffline,
             Self::Missing { .. } => RootAvailability::RootMissing,
         }
+    }
+
+    /// Offline or unreadable: nothing can be read from the root now.
+    pub fn is_offline(&self) -> bool {
+        matches!(self, Self::Offline | Self::Unreadable { .. })
     }
 }

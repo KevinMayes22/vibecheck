@@ -24,6 +24,7 @@ use ::windows::Win32::Storage::FileSystem::{
     GETFINALPATHNAMEBYHANDLE_FLAGS, GetFinalPathNameByHandleW, GetVolumeInformationW,
     GetVolumePathNamesForVolumeNameW, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
 };
+use ::windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode};
 use ::windows::core::PCWSTR;
 
 use crate::volumes::{
@@ -52,7 +53,8 @@ fn from_wide(buf: &[u16]) -> String {
 fn final_path(file: &File, flags: GETFINALPATHNAMEBYHANDLE_FLAGS) -> io::Result<String> {
     let handle = HANDLE(file.as_raw_handle());
     let mut buf = vec![0u16; 512];
-    loop {
+    // The required size is reported once; a few rounds cover a path renamed in between.
+    for _ in 0..4 {
         // SAFETY: `handle` is an open handle owned by `file`, which outlives this call; `buf` is a
         // valid, writable slice and the function writes at most `buf.len()` units into it.
         let n = unsafe { GetFinalPathNameByHandleW(handle, &mut buf, flags) } as usize;
@@ -71,6 +73,18 @@ fn final_path(file: &File, flags: GETFINALPATHNAMEBYHANDLE_FLAGS) -> io::Result<
         }
         buf.resize(n, 0);
     }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "path length kept changing",
+    ))
+}
+
+/// Make the calling thread fail critical errors (no disk in the drive, drive not ready) instead
+/// of showing a system dialog. Lasts for the thread's lifetime.
+pub fn suppress_error_dialogs() {
+    // SAFETY: takes plain flags; passing no old-mode pointer is allowed. Only the calling
+    // thread's error mode changes.
+    let _ = unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, None) };
 }
 
 /// Label and serial of the volume whose top directory is `root` (with trailing backslash).

@@ -417,20 +417,60 @@ fn fixtures_dir_if_present() {
         if !p.is_file() || !should_index_path(&p) {
             continue;
         }
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
         let raw = std::fs::read(&p).unwrap();
         let ext = p.extension().and_then(|e| e.to_str());
-        let a = analyze_file(&p, &AudioOptions::default())
-            .unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+        // Deliberately broken fixtures (see fixtures/audio/SOURCES.md): must be typed errors, never panics.
+        if name.starts_with("corrupt_") || name.starts_with("empty_") {
+            let r = analyze_file(&p, &AudioOptions::default());
+            assert!(r.is_err(), "{name} must be an error");
+            if name.starts_with("empty_") {
+                assert!(matches!(r, Err(AudioError::Empty)), "{name}");
+            }
+            let r = analyze_reader(DripReader(Cursor::new(raw)), ext, &AudioOptions::default());
+            assert!(r.is_err(), "{name} (stream) must be an error");
+            continue;
+        }
+        let a =
+            analyze_file(&p, &AudioOptions::default()).unwrap_or_else(|e| panic!("{name}: {e}"));
         let b = analyze_reader(
             DripReader(Cursor::new(raw.clone())),
             ext,
             &AudioOptions::default(),
         )
         .unwrap();
-        assert_eq!(a.info, b.info, "{}", p.display());
-        assert_eq!(a.windows, b.windows, "{}", p.display());
-        assert_eq!(a.info.crc32, crc32_of(&raw));
-        assert!(!a.windows.is_empty());
+        assert_eq!(a.info, b.info, "{name}");
+        assert_eq!(a.windows, b.windows, "{name}");
+        assert_eq!(a.info.crc32, crc32_of(&raw), "{name}");
+        // File names carry the nominal length (`_20s_`); the decoded duration must agree.
+        if let Some(secs) = name
+            .split('_')
+            .find_map(|t| t.strip_suffix('s').and_then(|d| d.parse::<f64>().ok()))
+        {
+            assert!(
+                (a.info.duration_secs - secs).abs() < 0.3,
+                "{name}: {}",
+                a.info.duration_secs
+            );
+            let full = (secs / 10.0).floor() as usize;
+            // A kept tail (>= 5 s) may add one more window.
+            let ok = if secs <= 15.0 {
+                a.windows.len() == 1
+            } else {
+                (full..=full + 1).contains(&a.windows.len())
+            };
+            assert!(ok, "{name}: {} windows", a.windows.len());
+        }
+        assert!(
+            a.windows
+                .iter()
+                .all(|w| w.samples.iter().all(|v| v.is_finite())),
+            "{name}"
+        );
         n += 1;
     }
     eprintln!("decoded {n} fixture clips");

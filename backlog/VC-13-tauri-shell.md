@@ -23,6 +23,9 @@ Wire the engine into the app with typed commands/events; frontend gets a generat
 - `settings.json` in `%APPDATA%\VibeCheck`; DB/models/logs in `%LOCALAPPDATA%\VibeCheck`; `tracing` + rolling file appender (5 x 10 MB).
 - Asset protocol enabled with an **empty static scope**; roots and the `extracted\` cache dir are allowed dynamically at
   runtime (roots on add/absorb, removed on root removal).
+- **CSP** in `tauri.conf.json` (currently null): `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';
+  img-src 'self' asset: http://asset.localhost data:; media-src 'self' asset: http://asset.localhost;
+  connect-src ipc: http://ipc.localhost` — no network from the webview. Add the bindings-staleness check to `.github/workflows/ci.yml`.
 - Plugins: dialog, opener; drag-out plugin (`tauri-plugin-drag` or equivalent) wired for VC-18. Capabilities minimal.
 
 ## Acceptance

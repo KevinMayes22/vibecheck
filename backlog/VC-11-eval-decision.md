@@ -13,9 +13,15 @@ branch: agent/vc-11-eval-decision
 Choose the shipped model, query template and windowing with evidence.
 
 ## Scope
-- **Coordinator first asks the owner** for their library path and ~15 curated query -> expected-track pairs (`eval/queries.toml`).
-- Index a representative subset (or all) with both models; run evals across 3-4 templates (incl. raw) and stride/cap variants.
-- Record index throughput (files/min from the external drive, windows/s), DB size, RAM.
+- Library: **`E:\Ovani Music`** (USB HDD, read-only; see PLAN section 7). Never write to `E:`.
+- **Coordinator drafts** 15–20 query -> expected-song/take-group pairs from pack and track names (mix of Music and SFX,
+  e.g. "spooky horror tension" -> a Horror Vol 4 song, "sword hit" -> Combos Crits and Fails takes); **the owner corrects
+  them** before the eval runs. Save as `eval/queries.toml`.
+- Index the whole library with both models (separate `--db` per model); run evals across 3-4 templates (incl. raw) and
+  stride/cap variants. Report **Music and SFX separately** (unfused may win SFX, larger_clap_music may win music; if they
+  split, report it and let the owner decide — do not invent a two-model design).
+- Record index throughput (items/min from the USB HDD, windows/s, time spent spooling nested zips), dedupe savings
+  (locations vs unique audio), DB size, RAM.
 - `docs/EVAL.md`: results tables, recommendation. Decision rule: ship `larger_clap_music` only if it clearly beats unfused
   (owner confirms); otherwise ship Xenova unfused.
 - If `larger_clap_music` wins: note the follow-up to create the public `KevinMayes22/vibecheck-models` repo (owner approval

@@ -16,11 +16,13 @@ Wire the engine into the app with typed commands/events; frontend gets a generat
 - App state owning store, search, scan queue, volume watcher, model manager.
 - Commands: model status/download/cancel/import/token set-clear, device get/set, roots list/add/remove/rescan, scan cancel,
   confirm-root-missing, search, like, star/unstar, shortlist list, scan errors list, settings get/set, open logs folder,
-  reveal in explorer, check file online.
-- Events: model download progress, scan progress/state, root online/offline, library changed.
+  pack kind override, **prepare audio for play** (returns a real file path: the loose file, or an extract-cache path via
+  VC-25), reveal in explorer, extract to..., extract cache size/clear, check location online.
+- Events: model download progress, scan progress/state, root online/offline, library changed, **prepare-pack progress**.
 - `tauri-specta` generates `src/bindings.ts`; a CI check fails if bindings are stale.
 - `settings.json` in `%APPDATA%\VibeCheck`; DB/models/logs in `%LOCALAPPDATA%\VibeCheck`; `tracing` + rolling file appender (5 x 10 MB).
-- Asset protocol enabled with an **empty static scope**; roots are allowed dynamically at runtime (and on add/absorb), removed on root removal.
+- Asset protocol enabled with an **empty static scope**; roots and the `extracted\` cache dir are allowed dynamically at
+  runtime (roots on add/absorb, removed on root removal).
 - Plugins: dialog, opener; drag-out plugin (`tauri-plugin-drag` or equivalent) wired for VC-18. Capabilities minimal.
 
 ## Acceptance

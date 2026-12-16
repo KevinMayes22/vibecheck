@@ -14,9 +14,13 @@ The main search experience.
 
 ## Scope
 - Large prompt input with placeholder from PLAN, preset chips (PLAN section 5), Enter to search, debounce off (explicit search).
-- Filters: duration range, folder; Online-only toggle (off by default).
-- Results table: rank, play/pause, name (+ artist/title tags), subfolder badge, duration mm:ss, match pill (relative %,
-  raw cosine tooltip); offline rows greyed with drive-offline icon; "More like this" per row; star toggle.
+- Filters: duration range, folder, pack; **All / Music / SFX** toggle (default All); Online-only toggle (off by default).
+- Results table, one row per song / take group / single: rank, play/pause, name (+ artist/title tags), **Pack › Song**
+  badge, kind, duration mm:ss, match pill (relative %, raw cosine tooltip); offline rows greyed with drive-offline icon;
+  "More like this" per row; star toggle.
+- Expander: songs show "+N versions" (Intensity 1/2, Cut 30/60 ...), take groups show "N takes" with the best take marked;
+  each version/take is playable and draggable.
+- Per-pack kind override (Music/SFX) from the pack badge's menu.
 - Clicking a row plays it (via player store from VC-18 - stub the call if VC-18 has not landed).
 
 ## Acceptance

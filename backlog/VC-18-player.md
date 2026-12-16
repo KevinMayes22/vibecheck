@@ -14,7 +14,11 @@ Instant auditioning and getting the winner into a DAW.
 
 ## Scope
 - Persistent bottom player using `<audio>` with `convertFileSrc` (asset protocol, Range seeking).
-- On play: backend checks the file is online; if offline show toast "Connect {volume label} to play".
+- On play: backend "prepare audio" picks the best location (loose > zip > nested, online first). If none is online,
+  toast "Connect {volume label} to play". Zip entries are extracted to the cache first (< 1 s); nested-zip entries show
+  a **"Preparing pack..." progress state** on the first play from that pack (~10 s), instant afterwards.
+- Drag-out and Reveal use the prepared real file; **Extract to...** saves a permanent copy (folder picker).
+- Plays the row's representative (Main for songs, best take for take groups) unless a specific version/take was chosen.
 - Starts at the best matching window (`start_sec`), with a "from start" control.
 - Play/pause, prev/next result, seek scrubber, current/total time, volume (persisted), star, Reveal in Explorer,
   native drag-out of the file (drag handle) to DAW/NLE.
@@ -22,7 +26,7 @@ Instant auditioning and getting the winner into a DAW.
 
 ## Acceptance
 - Manual checks recorded in the Log: WAV/MP3/FLAC/OGG/M4A seek works; drag into a DAW or Explorer copies the file;
-  offline toast. Component tests for state logic display.
+  offline toast; a track from a flat zip and one from a nested zip on `E:\Ovani Music` play, drag and reveal. Component tests for state logic display.
 
 ## Log
 - 2026-12-16 created.

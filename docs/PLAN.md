@@ -53,6 +53,8 @@ tools/ (Python, offline only, never shipped: ONNX export, golden parity fixtures
 | `%LOCALAPPDATA%\VibeCheck\models\` | ONNX models, tokenizer, preprocessor config |
 | `%LOCALAPPDATA%\VibeCheck\library.db` | SQLite, WAL |
 | `%LOCALAPPDATA%\VibeCheck\logs\` | `tracing` rolling logs, 5 × 10 MB |
+| `%LOCALAPPDATA%\VibeCheck\extracted\` | LRU cache of audio extracted from zips for play/drag/reveal (default 10 GB, configurable) |
+| `%LOCALAPPDATA%\VibeCheck\spool\` | Temporary copies of inner (nested) zips during scans; deleted after use |
 | `%APPDATA%\VibeCheck\settings.json` | Small user settings only |
 | Windows Credential Manager | Optional Hugging Face token (`keyring`) — never in settings, logs or DB |
 
@@ -87,13 +89,36 @@ tools/ (Python, offline only, never shipped: ONNX export, golden parity fixtures
 - Query wrapped in a caption template by default (tuned in VC-11, e.g. `This is a piece of music that sounds like: {query}`);
   "exact query" toggle in settings.
 - Displayed **Vibe Match %** = min-max scaled across the current result set; raw cosine in a tooltip.
-- **File identity:** each root stores `volume_id` (GUID/serial) + label + path relative to the volume; tracks store
-  `rel_path` within the root. A drive changing letter is found automatically. **Fingerprint** = hash(size + first 64 KB +
-  last 64 KB) lets a moved/renamed file keep its embeddings. Unchanged check: `(size, mtime)`.
+- **Roots and volumes:** each root stores `volume_id` (GUID/serial) + label + path relative to the volume. A drive
+  changing letter is found automatically. Unchanged check for on-disk files (loose audio or zips): `(size, mtime)`.
+- **Audio content vs locations (dedupe):** identical audio is identified by **size + CRC32** (free from the zip central
+  directory for zip entries; computed during scan for loose files). It is embedded **once** and shown **once**; every
+  location is remembered. Playback prefers **loose file > entry in an on-disk zip > entry in a nested zip**. Removing a
+  location keeps the audio while any other location remains. Moves/renames are just a location change.
+- **Archives (`.zip` only):** the scanner reads audio **inside zips in place, including one level of nesting** (zip inside
+  zip). Nothing is ever written to the library drive. An inner zip is spooled to `spool\` on the internal drive while it
+  is scanned (≈ up to 2 GB), then deleted. Deeper nesting and encrypted entries are skipped and listed as scan errors.
+  Zip64 supported. Unchanged outer zip `(size, mtime)` → all its entries skipped without opening it; changed zip → entries
+  matched by size + CRC32 so unchanged entries keep their embeddings. `.7z` later; `.rar` not planned (non-free decoder).
+- **Junk is ignored everywhere** (on disk and inside zips), silently, not as errors: `__MACOSX/`, `._*`, `.DS_Store`,
+  and anything that is not a supported audio extension (PDF, PNG, MP4, uasset, exe, ...).
+- **Songs and versions (music):** files in the same folder whose names share a stem and differ only by a version suffix
+  (`Main`, `Intensity N`, `Cut N`, `Version N`, case-insensitive) form one **song** — **only when the group contains a
+  `Main` file** (Ovani music always does; SFX never do, so `... Loop.wav` SFX are never hidden). **Only Main is decoded,
+  embedded and searched**; Intensity N (less intense builds of Main) and Cut 30/60 (loops of Main) are attached as
+  **versions** (playable, draggable, revealable, not embedded). Results show one row per song with a "+N versions" expander.
+- **Takes (SFX and anything not in a song):** files in the same folder that differ only by a trailing take letter or
+  number (`Sword Combo A`–`E`, `Whoosh 01`–`08`, `Construction Big Loop A/B/C`) form one **take group** shown as one row
+  "Sword Combo (5 takes)". **Every take is embedded**; the row ranks by its best take and plays that take first; the
+  expander lists all takes. Everything else is its own row.
+- **Pack:** the parent of the song folder (or the file's folder if it is not in a song folder), falling back to the
+  outer zip name; vendor timestamp suffixes like `-1705714678028` are stripped. Shown as **Pack › Song**, filterable.
+- **Kind:** Music / SFX. Music if duration ≥ 30 s, SFX if the pack name contains `SFX`, `Sound FX` or `VO`
+  (pack-name rule wins); per-pack override in the UI. Results toggle **All / Music / SFX**, default All.
 - **Roots:** adding a child of an existing root is rejected ("already covered by E:\Music"); adding a parent absorbs the
   existing root(s) and keeps their embeddings.
-- **Pruning:** only when the volume is online and the root exists. If the root has vanished on an online volume, stop and
-  ask before deleting. Before pruning a missing file, look it up by fingerprint (move detection).
+- **Pruning:** locations are pruned only when the volume is online and the root exists. If the root has vanished on an
+  online volume, stop and ask before deleting. Audio content with no remaining locations is deleted with its vectors.
 - **Scan job queue** owned by the backend: one scan at a time, others queue; survives UI reload; progress events
   throttled (≤10/s); cancel stops after the current file; each track committed as it finishes; closing mid-scan is safe;
   next scan resumes cheaply via skip-unchanged; **search works during a scan** (matrix updated incrementally).
@@ -111,15 +136,21 @@ tools/ (Python, offline only, never shipped: ONNX export, golden parity fixtures
 - Tag metadata (artist, title, album, BPM if tagged) shown and text-searchable.
 - Filters: duration range, folder. "Online only" toggle (off by default); offline tracks are shown greyed with a drive-offline
   icon; playing one shows a toast "Connect *{volume label}* to play".
-- Results table: rank, play/pause, name, subfolder badge, duration, match pill.
+- Results table (one row per song): rank, play/pause, name, **Pack › Song** badge, kind, duration, match pill,
+  "+N versions" expander (Intensity / Cut / ... each playable and draggable).
+- Filters also include pack and **All / Music / SFX**.
 - Persistent bottom player: play/pause, prev/next result, seek, time, volume, seek-to-best-window, **star**,
-  **Reveal in Explorer**, **drag-out** to DAW/NLE (native file drag).
+  **Reveal in Explorer**, **drag-out** to DAW/NLE (native file drag), **Extract to...** (permanent copy).
+- **Audio from zips:** on play/drag/reveal, the entry is extracted to the `extracted\` LRU cache (< 1 s for a normal zip).
+  For a nested zip the first play from that pack prepares the inner zip (≈ 1 GB, ~10 s on a USB HDD) with a
+  "Preparing pack..." progress state; later plays from that pack are instant.
 - **Shortlist:** one flat starred list, persisted.
 - Sidebar: add folder (native dialog), roots with track counts, offline indicator, re-scan/remove, live scan progress,
   scan errors.
 - Settings: device override, models panel, HF token, query template toggle, auto-rescan toggle, open logs folder.
 
-**Later (not v1):** negative prompts, waveform display, named collections, fp16 ONNX, live file watching, macOS/Linux, signing, auto-update.
+**Later (not v1):** opt-in "Extract archives in this folder..." (unpack zips incl. nested next to originals, never
+deleting them), `.7z` support, negative prompts, waveform display, named collections, fp16 ONNX, live file watching, macOS/Linux, signing, auto-update.
 
 ## 6. UI direction
 
@@ -131,8 +162,12 @@ any UI ticket starts. Tailwind + Lucide.
 - `fixtures/audio/`: ~10 short **CC0** clips (< 5 MB total), each with source + licence recorded in `fixtures/audio/SOURCES.md`.
 - **Parity:** `tools/` writes golden mel spectrograms and embeddings for the fixtures (`fixtures/golden/`); Rust tests must match
   within documented tolerances.
-- **Eval:** `eval/queries.toml` (~15 query → expected-track pairs curated by the owner on their real library);
-  `vc-cli eval` reports recall@10 and MRR per model / template / windowing. Results in `docs/EVAL.md`.
+- **Eval library:** `E:\Ovani Music` (4 TB USB HDD; 98 GB; 83 Ovani packs as ~1 GB zips, 47 of them with the audio
+  only in a nested zip; an `Extracted\` copy of every pack; 4,316 AppleDouble `._*.wav` junk files; music in 5 versions
+  per song; ~45 SFX/VO packs; engine plugins with 3 copies of `Mixtape Vol. 1.zip`). A realistic worst case.
+- **Eval:** `eval/queries.toml` (15–20 query → expected-song pairs; the coordinator drafts them from pack/track names and
+  the owner corrects them); `vc-cli eval` reports recall@10 and MRR per model / template / windowing, **separately for
+  Music and SFX**. Results in `docs/EVAL.md`.
 - Gates on every ticket: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo test --workspace`, `pnpm build` and `pnpm test` (once the frontend exists).
 
@@ -154,4 +189,6 @@ Tickets live in `backlog/`. Each ticket names the **agent model and effort** tha
 
 ## 10. Status
 
-- 2026-12-16: plan approved, backlog created. Owner's real library path: **to be asked before VC-11**.
+- 2026-12-16: plan approved, backlog created.
+- 2026-12-16: owner's library surveyed (read-only): zips, nested zips, duplicates, versions. Added archives, dedupe,
+  songs/versions (Main only embedded), pack and kind; new ticket VC-25.

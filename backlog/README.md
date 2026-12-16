@@ -10,7 +10,7 @@ Builders are delegated as Claude sub-agents (only the Claude provider is enabled
 
 | Model | Used for |
 |---|---|
-| **Opus 5.5** | Highest-risk work where a subtle mistake silently ruins results: numerical parity with Python, concurrency, file-identity/pruning logic (data loss risk), ranking maths, atomic model swap, design direction, and **every pre-merge review**. |
+| **Opus 5.5** | Highest-risk work where a subtle mistake silently ruins results: numerical parity with Python, concurrency, file-identity/pruning/archive/dedupe logic (data loss risk), ranking maths, atomic model swap, design direction, and **every pre-merge review**. |
 | **Sonnet 5.5** | Standard well-specified implementation: schema, decoding, Tauri plumbing, downloader, UI screens, installer. |
 | **Haiku 5.5** | Small, mechanical, low-risk tickets with tight acceptance criteria. |
 
@@ -27,11 +27,12 @@ Effort follows risk: `xhigh` only for the go/no-go parity ticket; `high` for tri
 | VC-02 | CC0 fixture clips + `tools/` Python env | M0 | Sonnet 5.5 | medium | VC-01 |
 | VC-03 | ONNX export (both models) + golden parity fixtures | M0 | Opus 5.5 | high | VC-02 |
 | VC-04 | Rust CLAP feature extractor + `ort` inference parity (**go/no-go**) | M0 | Opus 5.5 | xhigh | VC-03 |
-| VC-05 | Store: schema, migrations, float16 vectors, model id | M1 | Sonnet 5.5 | high | VC-01 |
-| VC-06 | Audio: symphonia decode, resample, windowing, tags, fingerprint | M1 | Sonnet 5.5 | high | VC-01 |
+| VC-05 | Store: schema, audio/locations/groups (dedupe), float16 vectors, model id | M1 | Sonnet 5.5 | high | VC-01 |
+| VC-06 | Audio: symphonia decode from files or streams, resample, windowing, tags, CRC32 | M1 | Sonnet 5.5 | high | VC-01 |
 | VC-07 | Volumes & roots: volume id, relative paths, nesting, offline/reconnect | M1 | Opus 5.5 | high | VC-05 |
-| VC-08 | Search engine: matrix, max-sim, more-like-this, filters, template, relative % | M1 | Opus 5.5 | medium | VC-04, VC-05 |
-| VC-09 | Scan job queue + pipeline, cancel/resume, prune + move detection | M1 | Opus 5.5 | high | VC-04, VC-06, VC-07, VC-08 |
+| VC-08 | Search engine: max-sim, song/take-group rows, more-like-this, pack/kind filters, relative % | M1 | Opus 5.5 | medium | VC-04, VC-05 |
+| VC-25 | Archives: zip + nested zip reading, spool, junk filter, extract cache, grouping rules | M1 | Opus 5.5 | high | VC-05, VC-06 |
+| VC-09 | Scan job queue + pipeline: archives, dedupe, songs/takes, cancel/resume, prune | M1 | Opus 5.5 | high | VC-04, VC-06, VC-07, VC-08, VC-25 |
 | VC-10 | `vc-cli`: add-folder, scan, search, eval (recall@10, MRR) | M1 | Sonnet 5.5 | medium | VC-09 |
 | VC-11 | Eval on owner's library, model + template decision, `docs/EVAL.md` | M1 | Opus 5.5 | medium | VC-10 |
 | VC-12 | Model manifest + resumable verified downloader, import, HF token | M2 | Sonnet 5.5 | high | VC-04 |

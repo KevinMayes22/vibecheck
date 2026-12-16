@@ -117,10 +117,12 @@ tools/ (Python, offline only, never shipped: ONNX export, golden parity fixtures
   number (`Sword Combo A`–`E`, `Whoosh 01`–`08`, `Construction Big Loop A/B/C`) form one **take group** shown as one row
   "Sword Combo (5 takes)". **Every take is embedded**; the row ranks by its best take and plays that take first; the
   expander lists all takes. Everything else is its own row.
-- **Pack:** the parent of the song folder (or the file's folder if it is not in a song folder), falling back to the
-  outer zip name; vendor timestamp suffixes like `-1705714678028` are stripped. Shown as **Pack › Song**, filterable.
-- **Kind:** Music / SFX. Music if duration ≥ 30 s, SFX if the pack name contains `SFX`, `Sound FX` or `VO`
-  (pack-name rule wins); per-pack override in the UI. Results toggle **All / Music / SFX**, default All.
+- **Pack (vendor pack, owner decision 2026-12-16 after VC-25):** the zip the file came from (the inner zip for nested
+  entries), or for loose files the nearest ancestor folder named like a pack (`… Pack`, `… Pack Vol. N`); otherwise the
+  parent of the song folder (or the file's folder). Category sub-folders (`Loops`, `Non Loops`, `Birds General`) are
+  never the pack. Vendor timestamp suffixes like `-1705714678028` are stripped. Shown as **Pack › Song**, filterable.
+- **Kind:** Music / SFX. Music if duration ≥ 30 s, SFX if **any folder or zip above the file** contains `SFX`,
+  `Sound FX` or `VO` (name rule wins); per-pack override in the UI. Results toggle **All / Music / SFX**, default All.
 - **Roots:** adding a child of an existing root is rejected ("already covered by E:\Music"); adding a parent absorbs the
   existing root(s) and keeps their embeddings.
 - **Pruning:** locations are pruned only when the volume is online and the root exists. If the root has vanished on an
@@ -200,3 +202,4 @@ Tickets live in `backlog/`. Each ticket names the **agent model and effort** tha
   songs/versions (Main only embedded), pack and kind; new ticket VC-25.
 - 2026-12-16: VC-03 found `laion/larger_clap_music` broken upstream; owner chose `laion/larger_clap_general` as the second candidate.
 - 2026-12-16: windowing tail rule settled (end-aligned final window if remainder ≥ 5 s); see §4.
+- 2026-12-16: pack = vendor pack (zip or nearest '… Pack' folder), kind SFX from any ancestor name (owner, after VC-25).

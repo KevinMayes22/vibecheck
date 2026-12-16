@@ -74,84 +74,178 @@ pub struct Group {
     pub members: Vec<GroupMember>,
 }
 
-fn validate(spec: &GroupSpec) -> Result<()> {
-    let bad = |msg: &str| Err(StoreError::Invalid(format!("group '{}': {msg}", spec.name)));
-    if spec.members.is_empty() {
-        return bad("no members");
+/// Shape rules shared by spec validation and the post-write check. `members` is `(audio, embedded)`.
+fn check_shape(
+    group_type: GroupType,
+    main: Option<AudioId>,
+    members: &[(AudioId, bool)],
+) -> std::result::Result<(), &'static str> {
+    if members.is_empty() {
+        return Err("no members");
     }
     let mut seen = HashSet::new();
-    if !spec.members.iter().all(|m| seen.insert(m.audio_id)) {
-        return bad("duplicate member");
+    if !members.iter().all(|(audio, _)| seen.insert(*audio)) {
+        return Err("duplicate member");
     }
-    match spec.group_type {
+    match group_type {
         GroupType::Song => {
-            let Some(main) = spec.main_audio_id else {
-                return bad("a song needs a main audio");
+            let Some(main) = main else {
+                return Err("a song needs a main audio");
             };
-            if !spec.members.iter().any(|m| m.audio_id == main) {
-                return bad("main audio is not a member");
+            if !members.iter().any(|(audio, _)| *audio == main) {
+                return Err("main audio is not a member");
             }
-            if spec
-                .members
+            if members
                 .iter()
-                .any(|m| m.embedded != (m.audio_id == main))
+                .any(|(audio, embedded)| *embedded != (*audio == main))
             {
-                return bad("only the main audio of a song is embedded");
+                return Err("only the main audio of a song is embedded");
             }
         }
         GroupType::Takes => {
-            if spec.main_audio_id.is_some() {
-                return bad("take groups have no main audio");
+            if main.is_some() {
+                return Err("take groups have no main audio");
             }
-            if spec.members.iter().any(|m| !m.embedded) {
-                return bad("every take is embedded");
+            if members.iter().any(|(_, embedded)| !embedded) {
+                return Err("every take is embedded");
             }
         }
         GroupType::Single => {
-            if spec.main_audio_id.is_some() || spec.members.len() != 1 || !spec.members[0].embedded
-            {
-                return bad("a single is exactly one embedded member and no main audio");
+            if main.is_some() || members.len() != 1 || !members[0].1 {
+                return Err("a single is exactly one embedded member and no main audio");
             }
         }
     }
     Ok(())
 }
 
+fn validate(spec: &GroupSpec) -> Result<()> {
+    let members: Vec<_> = spec
+        .members
+        .iter()
+        .map(|m| (m.audio_id, m.embedded))
+        .collect();
+    check_shape(spec.group_type, spec.main_audio_id, &members)
+        .map_err(|msg| StoreError::Invalid(format!("group '{}': {msg}", spec.name)))
+}
+
+/// A stored group that holds at least one member of the spec being written.
+struct Holder {
+    id: GroupId,
+    group_type: GroupType,
+    main: Option<AudioId>,
+    members: HashSet<AudioId>,
+}
+
+impl Holder {
+    /// Precedence: a song with a main audio outranks takes (and headless songs), which outrank
+    /// singles. A group can only lose members to a spec of equal or higher rank.
+    fn rank(&self) -> u8 {
+        match self.group_type {
+            GroupType::Song if self.main.is_some() => 2,
+            GroupType::Song | GroupType::Takes => 1,
+            GroupType::Single => 0,
+        }
+    }
+
+    fn is_song_with_main(&self) -> bool {
+        self.group_type == GroupType::Song && self.main.is_some()
+    }
+}
+
+fn spec_rank(group_type: GroupType) -> u8 {
+    match group_type {
+        GroupType::Song => 2,
+        GroupType::Takes => 1,
+        GroupType::Single => 0,
+    }
+}
+
 impl Store {
-    /// Create the group for `spec`, or update the existing one that already holds any of its
-    /// members (lowest id wins if several do). Members are added/updated, never dropped; members
-    /// held by other groups move to this one, and groups left empty are deleted with their star
-    /// transferred. Returns the group id.
+    /// The groups (ascending id) that hold any member of `spec`, with their full member sets.
+    fn holders_of(&self, spec: &GroupSpec) -> Result<Vec<Holder>> {
+        let conn = self.conn();
+        let mut ids: Vec<GroupId> = Vec::new();
+        {
+            let mut stmt =
+                conn.prepare_cached("SELECT group_id FROM group_members WHERE audio_id = ?1")?;
+            for member in &spec.members {
+                let held: Option<GroupId> = stmt
+                    .query_row(params![member.audio_id], |row| row.get(0))
+                    .optional()?;
+                if let Some(group) = held
+                    && !ids.contains(&group)
+                {
+                    ids.push(group);
+                }
+            }
+        }
+        ids.sort();
+        let mut holders = Vec::with_capacity(ids.len());
+        for id in ids {
+            let (group_type, main) = conn.query_row(
+                "SELECT type, main_audio_id FROM groups WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let members = conn
+                .prepare_cached("SELECT audio_id FROM group_members WHERE group_id = ?1")?
+                .query_map(params![id], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            holders.push(Holder {
+                id,
+                group_type,
+                main,
+                members,
+            });
+        }
+        Ok(holders)
+    }
+
+    /// Create the group for `spec`, or update the existing one it belongs to. Matching is
+    /// type-aware with precedence song > takes > single, so a small spec never hijacks a larger
+    /// group:
+    ///
+    /// * a **song** is the group whose `main_audio_id` it names; failing that, the lowest group
+    ///   that is not itself a song with a main and whose members are all in the spec;
+    /// * **takes** join the lowest takes group sharing a member (a partial overlap grows it);
+    ///   failing that, the lowest group whose members are all in the spec (a headless song or a
+    ///   single);
+    /// * a **single** whose audio already sits in a multi-member group, or in a song with a main,
+    ///   is a no-op that returns that group; a single in a single refreshes its metadata.
+    ///
+    /// Members are added/updated, never dropped. A spec takes members from other groups only if
+    /// its rank is at least theirs, and never another song's main audio; groups emptied by the move
+    /// are deleted with their star transferred. The target's final shape is re-validated
+    /// ([`StoreError::Invalid`], nothing written). Returns the group id.
     pub fn upsert_group(&self, spec: &GroupSpec) -> Result<GroupId> {
         validate(spec)?;
         self.atomic(|s| {
             let conn = s.conn();
-            let mut holders: Vec<GroupId> = Vec::new();
-            {
-                let mut stmt =
-                    conn.prepare_cached("SELECT group_id FROM group_members WHERE audio_id = ?1")?;
-                for member in &spec.members {
-                    let held: Option<GroupId> = stmt
-                        .query_row(params![member.audio_id], |row| row.get(0))
-                        .optional()?;
-                    if let Some(group) = held
-                        && !holders.contains(&group)
-                    {
-                        holders.push(group);
-                    }
-                }
-            }
-            holders.sort();
-            let target = holders.first().copied();
+            let holders = s.holders_of(spec)?;
+            let spec_audio: HashSet<AudioId> = spec.members.iter().map(|m| m.audio_id).collect();
 
-            // A main audio is unique across groups: release it from any other group first.
-            for member in &spec.members {
-                conn.execute(
-                    "UPDATE groups SET main_audio_id = NULL
-                     WHERE main_audio_id = ?1 AND (?2 IS NULL OR id <> ?2)",
-                    params![member.audio_id, target],
-                )?;
+            if spec.group_type == GroupType::Single
+                && let Some(held) = holders.first()
+                && (held.members.len() > 1 || held.is_song_with_main())
+            {
+                return Ok(held.id);
             }
+
+            let absorbable =
+                |h: &&Holder| !h.is_song_with_main() && h.members.is_subset(&spec_audio);
+            let target = match spec.group_type {
+                GroupType::Song => holders
+                    .iter()
+                    .find(|h| spec.main_audio_id.is_some() && h.main == spec.main_audio_id)
+                    .or_else(|| holders.iter().find(absorbable)),
+                GroupType::Takes => holders
+                    .iter()
+                    .find(|h| h.group_type == GroupType::Takes)
+                    .or_else(|| holders.iter().find(absorbable)),
+                GroupType::Single => holders.first(),
+            }
+            .map(|h| h.id);
 
             let target = match target {
                 Some(id) => {
@@ -194,12 +288,33 @@ impl Store {
                         sort = excluded.sort, embedded = excluded.embedded",
                 )?;
                 for m in &spec.members {
-                    stmt.execute(params![target, m.audio_id, m.label, m.sort, m.embedded])?;
+                    let blocked = holders.iter().any(|h| {
+                        h.id != target
+                            && h.members.contains(&m.audio_id)
+                            && (spec_rank(spec.group_type) < h.rank() || h.main == Some(m.audio_id))
+                    });
+                    if !blocked {
+                        stmt.execute(params![target, m.audio_id, m.label, m.sort, m.embedded])?;
+                    }
                 }
             }
 
+            // The group as stored now must still have a legal shape.
+            let (stored_type, stored_main): (GroupType, Option<AudioId>) = conn.query_row(
+                "SELECT type, main_audio_id FROM groups WHERE id = ?1",
+                params![target],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let stored: Vec<(AudioId, bool)> = conn
+                .prepare_cached("SELECT audio_id, embedded FROM group_members WHERE group_id = ?1")?
+                .query_map(params![target], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            check_shape(stored_type, stored_main, &stored).map_err(|msg| {
+                StoreError::Invalid(format!("group '{}' would become invalid: {msg}", spec.name))
+            })?;
+
             // Other holders that were emptied by the move: keep their star on the target.
-            for other in holders.into_iter().filter(|g| *g != target) {
+            for other in holders.iter().map(|h| h.id).filter(|g| *g != target) {
                 let remaining: i64 = conn.query_row(
                     "SELECT COUNT(*) FROM group_members WHERE group_id = ?1",
                     params![other],
@@ -285,12 +400,16 @@ impl Store {
         Ok(groups)
     }
 
-    /// Delete groups that have no members left; returns how many.
-    pub(crate) fn delete_empty_groups(&self) -> Result<usize> {
-        Ok(self.conn().execute(
+    /// Delete groups that have no members left; returns their ids.
+    pub(crate) fn delete_empty_groups(&self) -> Result<Vec<GroupId>> {
+        let mut stmt = self.conn().prepare_cached(
             "DELETE FROM groups WHERE NOT EXISTS
-                (SELECT 1 FROM group_members WHERE group_members.group_id = groups.id)",
-            [],
-        )?)
+                (SELECT 1 FROM group_members WHERE group_members.group_id = groups.id)
+             RETURNING id",
+        )?;
+        let ids = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
     }
 }

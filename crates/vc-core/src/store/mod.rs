@@ -10,10 +10,13 @@
 //! * **Groups** are content-level (not per root): a song is identified by its `Main` audio, a take
 //!   group by its members. Every audio is in at most one group, so a song seen through a zip and an
 //!   extracted copy is one group (and keeps one star).
-//! * **Paths**: root, container and loose-file paths are stored relative to the volume root,
-//!   `/`-separated, without leading/trailing slashes (`""` is the volume top). Input is normalised
-//!   by the store; comparisons for nesting use case-insensitive components (NTFS). Zip entry paths
-//!   are stored verbatim.
+//! * **Paths**: only [`Root::rel_path`] is relative to the volume root. Container (on-disk zip) and
+//!   loose-file paths, and scan-error locations, are relative to the **owning root**. All are
+//!   `/`-separated without leading/trailing slashes (`""` is the root/volume top). Never pass
+//!   volume-relative paths for locations or containers: when a parent root is added the store
+//!   prefixes the child's paths with the child's offset below the new root. Input is normalised by
+//!   the store; comparisons for nesting use case-insensitive components (NTFS). Zip entry paths are
+//!   stored verbatim.
 //!
 //! # Data safety
 //! * Nothing here deletes implicitly. Rows disappear only through explicit calls
@@ -22,8 +25,20 @@
 //!   (volume online and root present). See [`RootAvailability`].
 //! * A container's `size`/`mtime` are only written by [`Store::complete_container`] after its
 //!   entries were fully scanned, so an interrupted zip scan is retried instead of skipped.
-//! * `upsert_group` never drops members; audio leaves a group only by being stolen by another
-//!   group spec or by garbage collection.
+//! * `upsert_group` never drops members; audio leaves a group only by being taken by a
+//!   higher-precedence group spec (song > takes > single) or by garbage collection.
+//!
+//! # Scan contract
+//! A scan of a root runs under one [`Generation`] from [`Store::begin_generation`]. Every
+//! file, zip and entry the scan reaches must be marked seen: upserts mark themselves,
+//! [`Store::mark_locations_seen`] / [`Store::mark_container_seen`] cover skipped-unchanged items,
+//! and **every error path** (unreadable directory, zip that fails to open, ...) must call
+//! [`Store::mark_subtree_seen`] or [`Store::mark_container_seen`] for what it could not read,
+//! otherwise [`Store::prune_unseen`] would delete rows of files that merely failed to scan.
+//! Only after the whole root was walked call [`Store::finish_root_scan`]; `prune_unseen` refuses
+//! any generation that was not finished (so pruning after a cancel is impossible). Orphaned audio
+//! (no location left) is only collected by prune / `gc_orphans` / explicit removals, never as a
+//! side effect of re-pointing a location, so content that moved keeps its vectors, group and star.
 //!
 //! # Embedding blob layout
 //! `embeddings.vector` is [`EMBEDDING_DIM`] IEEE-754 binary16 (`f16`) values, each stored as two
@@ -207,6 +222,21 @@ pub struct Store {
     conn: Connection,
 }
 
+/// Rolls the innermost `vc_sp` savepoint back when dropped while armed.
+struct SavepointGuard<'a> {
+    conn: &'a Connection,
+    armed: bool,
+}
+
+impl Drop for SavepointGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            // Best effort: the original error (or panic) is the interesting one.
+            let _ = self.conn.execute_batch("ROLLBACK TO vc_sp; RELEASE vc_sp");
+        }
+    }
+}
+
 impl Store {
     /// Open (creating if needed) the database at `path`, enable WAL + foreign keys and migrate.
     pub fn open(path: &Path) -> Result<Self> {
@@ -238,19 +268,18 @@ impl Store {
 
     /// Run `f` as one atomic unit: all-or-nothing, nestable (savepoints). The writer should wrap
     /// "audio + location + embeddings + group" for one track in a single call.
+    ///
+    /// The savepoint is rolled back on `Err`, on panic and when the final `RELEASE` fails.
     pub fn atomic<T>(&self, f: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
         self.conn.execute_batch("SAVEPOINT vc_sp")?;
-        match f(self) {
-            Ok(value) => {
-                self.conn.execute_batch("RELEASE vc_sp")?;
-                Ok(value)
-            }
-            Err(err) => {
-                // Best effort: the original error is the interesting one.
-                let _ = self.conn.execute_batch("ROLLBACK TO vc_sp; RELEASE vc_sp");
-                Err(err)
-            }
-        }
+        let mut guard = SavepointGuard {
+            conn: &self.conn,
+            armed: true,
+        };
+        let value = f(self)?;
+        self.conn.execute_batch("RELEASE vc_sp")?;
+        guard.armed = false;
+        Ok(value)
     }
 
     pub(crate) fn conn(&self) -> &Connection {

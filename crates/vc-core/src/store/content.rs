@@ -3,8 +3,8 @@
 use rusqlite::{OptionalExtension, Row, params};
 
 use super::{
-    AudioId, ContainerId, Generation, LocationId, LocationKind, Result, RootId, Store, StoreError,
-    relpath,
+    AudioId, ContainerId, Generation, GroupId, LocationId, LocationKind, Result, RootId, Store,
+    StoreError, relpath,
 };
 
 /// What to record about one piece of audio content.
@@ -40,9 +40,9 @@ pub struct Audio {
 /// Where a zip container lives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContainerSource {
-    /// A zip file on disk, path relative to the volume root.
+    /// A zip file on disk, path relative to the owning root.
     OnDisk {
-        /// Volume-relative path (normalised by the store).
+        /// Root-relative path (normalised by the store); never volume-relative.
         rel_path: String,
     },
     /// An inner zip: an entry of an on-disk container (one level of nesting only).
@@ -77,9 +77,9 @@ impl Container {
 /// Where a location lives, as passed in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocationSource {
-    /// A plain file; path relative to the volume root.
+    /// A plain file; path relative to the owning root.
     Loose {
-        /// Volume-relative path (normalised by the store).
+        /// Root-relative path (normalised by the store); never volume-relative.
         rel_path: String,
     },
     /// An entry of a container (on-disk zip -> kind `Zip`, inner zip -> kind `Nested`).
@@ -102,7 +102,7 @@ pub struct Location {
     pub root_id: RootId,
     /// Loose / zip / nested.
     pub kind: LocationKind,
-    /// Volume-relative path (loose only).
+    /// Root-relative path (loose only).
     pub rel_path: Option<String>,
     /// Container (zip/nested only).
     pub container_id: Option<ContainerId>,
@@ -115,12 +115,16 @@ pub struct Location {
 }
 
 /// What a garbage collection removed.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GcReport {
     /// Audio rows (with vectors) deleted because no location remained.
     pub audio_deleted: usize,
     /// Groups deleted because no member remained.
     pub groups_deleted: usize,
+    /// Ids of the deleted audio, so the in-memory vector matrix can drop their rows.
+    pub audio_ids: Vec<AudioId>,
+    /// Ids of the deleted groups.
+    pub group_ids: Vec<GroupId>,
 }
 
 const LOCATION_COLS: &str =
@@ -192,7 +196,8 @@ impl Store {
     /// are kept unless the new spec supplies a value.
     ///
     /// An audio row without a location is garbage: any `gc_orphans`/prune/remove call deletes it.
-    /// Create the audio and its first location inside one [`Store::atomic`].
+    /// Scanners should use [`Store::record_track`], which creates the audio and its first location
+    /// in one [`Store::atomic`].
     pub fn upsert_audio(&self, spec: &AudioSpec) -> Result<AudioId> {
         let id = self.conn().query_row(
             "INSERT INTO audio (size, crc32, duration_sec, sample_rate, title, artist, album, bpm)
@@ -218,6 +223,25 @@ impl Store {
             |row| row.get(0),
         )?;
         Ok(id)
+    }
+
+    /// Record one track in a single atomic step: the audio content plus its (first or updated)
+    /// location, marked seen. Returns `(audio, location)`. Prefer this over calling
+    /// [`Store::upsert_audio`] and [`Store::upsert_location`] separately.
+    pub fn record_track(
+        &self,
+        audio: &AudioSpec,
+        root_id: RootId,
+        source: &LocationSource,
+        size: i64,
+        mtime: i64,
+        seen: Generation,
+    ) -> Result<(AudioId, LocationId)> {
+        self.atomic(|s| {
+            let audio_id = s.upsert_audio(audio)?;
+            let location = s.upsert_location(audio_id, root_id, source, size, mtime, seen)?;
+            Ok((audio_id, location))
+        })
     }
 
     /// Look up content by `(size, crc32)`.
@@ -389,6 +413,52 @@ impl Store {
         })
     }
 
+    /// Mark everything of `root_id` at or below the root-relative `rel_prefix` as seen: loose
+    /// files, on-disk zips (with their inner zips) and every entry inside them. Scanner error paths
+    /// call this for a directory that could not be listed or a zip that failed to open, so the
+    /// rows already stored there are kept rather than pruned. `""` marks the whole root.
+    pub fn mark_subtree_seen(
+        &self,
+        root_id: RootId,
+        rel_prefix: &str,
+        seen: Generation,
+    ) -> Result<()> {
+        let prefix = relpath::normalize(rel_prefix)?;
+        self.atomic(|s| {
+            let ids_within = |sql: &str| -> Result<Vec<i64>> {
+                let mut stmt = s.conn().prepare(sql)?;
+                let rows = stmt.query_map(params![root_id], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?;
+                let mut ids = Vec::new();
+                for row in rows {
+                    let (id, rel) = row?;
+                    if relpath::is_within(&prefix, &rel) {
+                        ids.push(id);
+                    }
+                }
+                Ok(ids)
+            };
+            let locations = ids_within(
+                "SELECT id, rel_path FROM locations WHERE root_id = ?1 AND kind = 'loose'",
+            )?;
+            let containers = ids_within(
+                "SELECT id, rel_path FROM containers
+                 WHERE root_id = ?1 AND rel_path IS NOT NULL",
+            )?;
+            for id in locations {
+                s.conn().execute(
+                    "UPDATE locations SET seen_gen = ?2 WHERE id = ?1",
+                    params![id, seen],
+                )?;
+            }
+            for id in containers {
+                s.mark_container_seen(ContainerId(id), seen)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Explicitly remove a container with everything inside it, then garbage-collect.
     /// Not for scan pruning (use [`Store::prune_unseen`], which checks availability).
     pub fn remove_container(&self, id: ContainerId) -> Result<GcReport> {
@@ -402,8 +472,10 @@ impl Store {
     // ---- locations --------------------------------------------------------------------------
 
     /// Insert or update a location and mark it seen. An existing location at the same place is
-    /// re-pointed at `audio_id` (content changed in place); the previously referenced audio is
-    /// garbage-collected if that was its last location.
+    /// re-pointed at `audio_id` (content changed in place). The previously referenced audio is
+    /// **not** collected here, even if this was its last location: the same content may merely have
+    /// moved to a path scanned later in the same pass, and collecting it now would lose its
+    /// vectors, group and star. Orphans are left to [`Store::prune_unseen`] / `gc_orphans`.
     pub fn upsert_location(
         &self,
         audio_id: AudioId,
@@ -442,37 +514,34 @@ impl Store {
                 }
             };
 
-            let existing: Option<(LocationId, AudioId)> = match (&rel_path, container_id) {
+            let existing: Option<LocationId> = match (&rel_path, container_id) {
                 (Some(rel), _) => s
                     .conn()
                     .query_row(
-                        "SELECT id, audio_id FROM locations
+                        "SELECT id FROM locations
                          WHERE kind = 'loose' AND root_id = ?1 AND rel_path = ?2",
                         params![root_id, rel],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
+                        |row| row.get(0),
                     )
                     .optional()?,
                 (None, Some(container)) => s
                     .conn()
                     .query_row(
-                        "SELECT id, audio_id FROM locations
+                        "SELECT id FROM locations
                          WHERE container_id = ?1 AND entry_path = ?2",
                         params![container, entry_path],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
+                        |row| row.get(0),
                     )
                     .optional()?,
                 (None, None) => None,
             };
 
-            if let Some((id, old_audio)) = existing {
+            if let Some(id) = existing {
                 s.conn().execute(
                     "UPDATE locations SET audio_id = ?2, size = ?3, mtime = ?4, seen_gen = ?5
                      WHERE id = ?1",
                     params![id, audio_id, size, mtime, seen],
                 )?;
-                if old_audio != audio_id {
-                    s.gc_audio_if_orphaned(old_audio)?;
-                }
                 return Ok(id);
             }
             s.conn().execute(
@@ -618,17 +687,19 @@ impl Store {
     /// Delete `audio_id` (vectors and group membership cascade) iff it has no location left, then
     /// drop groups left without members.
     pub(crate) fn gc_audio_if_orphaned(&self, audio_id: AudioId) -> Result<GcReport> {
-        let deleted = self.conn().execute(
+        let mut report = GcReport::default();
+        let mut stmt = self.conn().prepare_cached(
             "DELETE FROM audio WHERE id = ?1
-               AND NOT EXISTS (SELECT 1 FROM locations WHERE audio_id = ?1)",
-            params![audio_id],
+               AND NOT EXISTS (SELECT 1 FROM locations WHERE audio_id = ?1)
+             RETURNING id",
         )?;
-        let mut report = GcReport {
-            audio_deleted: deleted,
-            groups_deleted: 0,
-        };
-        if deleted > 0 {
-            report.groups_deleted = self.delete_empty_groups()?;
+        report.audio_ids = stmt
+            .query_map(params![audio_id], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        report.audio_deleted = report.audio_ids.len();
+        if report.audio_deleted > 0 {
+            report.group_ids = self.delete_empty_groups()?;
+            report.groups_deleted = report.group_ids.len();
         }
         Ok(report)
     }
@@ -636,15 +707,20 @@ impl Store {
     /// Delete every audio without a location, and every group without members.
     pub fn gc_orphans(&self) -> Result<GcReport> {
         self.atomic(|s| {
-            let audio_deleted = s.conn().execute(
+            let mut stmt = s.conn().prepare_cached(
                 "DELETE FROM audio WHERE NOT EXISTS
-                    (SELECT 1 FROM locations WHERE locations.audio_id = audio.id)",
-                [],
+                    (SELECT 1 FROM locations WHERE locations.audio_id = audio.id)
+                 RETURNING id",
             )?;
-            let groups_deleted = s.delete_empty_groups()?;
+            let audio_ids: Vec<AudioId> = stmt
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let group_ids = s.delete_empty_groups()?;
             Ok(GcReport {
-                audio_deleted,
-                groups_deleted,
+                audio_deleted: audio_ids.len(),
+                groups_deleted: group_ids.len(),
+                audio_ids,
+                group_ids,
             })
         })
     }

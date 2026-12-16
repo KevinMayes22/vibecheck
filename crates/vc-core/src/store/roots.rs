@@ -27,7 +27,7 @@ pub struct Root {
     pub id: RootId,
     /// Volume the root is on.
     pub volume_id: VolumeId,
-    /// Path relative to the volume root (normalised).
+    /// Path relative to the volume root (normalised). The only volume-relative path in the store.
     pub rel_path: String,
     /// Path as the user added it, for display.
     pub display_path: String,
@@ -102,8 +102,10 @@ impl Store {
 
     /// Add a root. Rejects it ([`StoreError::RootCovered`]) if an existing root on the same volume
     /// is equal to or an ancestor of it. Existing roots below it are absorbed: their containers,
-    /// locations and scan errors move to the new root with rewritten relative paths, so embeddings
-    /// (keyed by audio) and stars (keyed by group) are untouched.
+    /// locations and scan errors move to the new root with their root-relative paths prefixed by
+    /// the child's offset below the new root, so embeddings (keyed by audio) and stars (keyed by
+    /// group) are untouched. The new root has no completed scan yet, so it cannot be pruned until
+    /// it has been scanned.
     pub fn add_root(
         &self,
         volume_id: VolumeId,
@@ -162,8 +164,9 @@ impl Store {
             params![child, parent, prefix],
         )?;
         conn.execute(
-            "UPDATE scan_errors SET root_id = ?2 WHERE root_id = ?1",
-            params![child, parent],
+            "UPDATE scan_errors SET root_id = ?2, location = ?3 || '/' || location
+             WHERE root_id = ?1",
+            params![child, parent, prefix],
         )?;
         conn.execute("DELETE FROM roots WHERE id = ?1", params![child])?;
         Ok(())

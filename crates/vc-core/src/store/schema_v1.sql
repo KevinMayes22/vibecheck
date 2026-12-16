@@ -16,10 +16,13 @@ CREATE TABLE roots (
     display_path    TEXT NOT NULL,
     added_at        INTEGER NOT NULL,
     last_scanned_at INTEGER,
+    -- Last scan generation that ran to completion; prune_unseen accepts only this one.
+    completed_gen   INTEGER,
     UNIQUE (volume_id, rel_path)
 );
 
--- On-disk zips (rel_path set) and inner zips (parent_container_id + entry_path set).
+-- On-disk zips (rel_path set, relative to the owning root) and inner zips (parent_container_id +
+-- entry_path set).
 -- size/mtime NULL means "scan not completed": the zip is re-read next time.
 CREATE TABLE containers (
     id                  INTEGER PRIMARY KEY,
@@ -38,6 +41,7 @@ CREATE TABLE containers (
 CREATE UNIQUE INDEX containers_on_disk ON containers (root_id, rel_path) WHERE rel_path IS NOT NULL;
 CREATE UNIQUE INDEX containers_inner ON containers (parent_container_id, entry_path)
     WHERE parent_container_id IS NOT NULL;
+CREATE INDEX containers_root ON containers (root_id);
 
 -- Audio content, identified by (size, crc32). Embedded once however many locations it has.
 CREATE TABLE audio (
@@ -58,7 +62,7 @@ CREATE TABLE locations (
     audio_id     INTEGER NOT NULL REFERENCES audio(id) ON DELETE CASCADE,
     root_id      INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
     kind         TEXT NOT NULL CHECK (kind IN ('loose', 'zip', 'nested')),
-    rel_path     TEXT,
+    rel_path     TEXT,                      -- loose files: relative to the owning root
     container_id INTEGER REFERENCES containers(id) ON DELETE CASCADE,
     entry_path   TEXT,
     size         INTEGER NOT NULL,
@@ -121,7 +125,7 @@ CREATE TABLE stars (
 CREATE TABLE scan_errors (
     id       INTEGER PRIMARY KEY,
     root_id  INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
-    location TEXT NOT NULL,
+    location TEXT NOT NULL,                 -- relative to the owning root; 'zip > entry' for entries
     error    TEXT NOT NULL,
     at       INTEGER NOT NULL
 );

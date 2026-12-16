@@ -1,7 +1,7 @@
 ---
 id: VC-05
 title: Store: schema, migrations, audio/locations/songs, float16 vectors, model id
-status: todo
+status: review
 milestone: M1
 model: claude-sonnet-5-5
 effort: high
@@ -43,3 +43,6 @@ songs and versions, window embeddings, stars and scan errors.
 ## Log
 - 2026-12-16 created.
 - 2026-12-16 coordinator: reworked for dedupe / archives / songs after surveying the owner's library.
+- 2026-12-16 VC-05 builder (Sonnet 5.5): implemented `vc-core::store` (rusqlite 0.44 bundled, half, thiserror; WAL, FK on, numbered migrations via `user_version`, newer-schema refusal). Schema v1 per ticket plus `seen_gen` columns for safe pruning.
+- 2026-12-16 Deviations: (1) `groups` and `pack_overrides` are content-level, not per root (no `root_id`), so a song seen via a zip and an Extracted copy, or via two roots, is one group with one star; every audio is in at most one group (`group_members.audio_id` UNIQUE). (2) Sizes are `i64` in the API (rusqlite has no u64 ToSql/FromSql). (3) `containers.size/mtime` are NULL until `complete_container`, so an interrupted zip scan is retried rather than skipped. (4) Added `prune_unseen(root, generation, RootAvailability)` which refuses unless `Available` (volume offline / root missing are refused and touch nothing), `begin_generation`, `mark_container_seen`, `mark_locations_seen`. (5) Store holds no online state: `preferred_location` takes an `is_online(VolumeId)` closure. (6) `upsert_group` never drops members; it moves members from other groups and deletes groups it empties (star transferred). (7) Rel paths are normalised to `/` and root nesting is case-insensitive; this is the only path logic and is in `store::relpath`.
+- 2026-12-16 Gates on branch: `cargo fmt --all --check` ok; `cargo clippy --workspace --all-targets -- -D warnings` ok; `cargo test --workspace` 34 passed (32 new store tests, 2 existing); `pnpm build` ok; `pnpm test` 1 passed. All ticket acceptance tests covered (migration, vector round-trip, dedupe, location removal/GC, preferred ordering, absorb-root keeps embeddings+stars, cascade delete, song/take dedupe) plus prune safety, root nesting, atomic rollback.

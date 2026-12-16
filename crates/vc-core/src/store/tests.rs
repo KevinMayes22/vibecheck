@@ -1,0 +1,1021 @@
+use half::f16;
+use rusqlite::params;
+
+use super::*;
+
+const MODEL: &str = "test-model";
+
+fn store() -> Store {
+    Store::open_in_memory().unwrap()
+}
+
+fn volume(s: &Store, guid: &str) -> VolumeId {
+    s.upsert_volume(guid, Some("1234"), "Drive", 1).unwrap()
+}
+
+fn root(s: &Store, vol: VolumeId, rel: &str) -> RootId {
+    s.add_root(vol, rel, &format!("E:\\{rel}"), 1)
+        .unwrap()
+        .root_id
+}
+
+fn audio(s: &Store, size: i64, crc32: u32) -> AudioId {
+    s.upsert_audio(&AudioSpec {
+        size,
+        crc32,
+        ..AudioSpec::default()
+    })
+    .unwrap()
+}
+
+fn loose(rel: &str) -> LocationSource {
+    LocationSource::Loose {
+        rel_path: rel.to_owned(),
+    }
+}
+
+fn entry(container_id: ContainerId, path: &str) -> LocationSource {
+    LocationSource::Entry {
+        container_id,
+        entry_path: path.to_owned(),
+    }
+}
+
+fn zip(s: &Store, root: RootId, rel: &str, gen_: Generation) -> ContainerId {
+    s.ensure_container(
+        root,
+        &ContainerSource::OnDisk {
+            rel_path: rel.to_owned(),
+        },
+        gen_,
+    )
+    .unwrap()
+    .id
+}
+
+fn vector(seed: f32) -> Vec<f32> {
+    (0..EMBEDDING_DIM)
+        .map(|i| (seed + i as f32 * 0.01).sin())
+        .collect()
+}
+
+fn embed(s: &Store, audio: AudioId, seed: f32) {
+    let windows = [
+        WindowEmbedding::from_f32(0.0, &vector(seed)),
+        WindowEmbedding::from_f32(10.0, &vector(seed + 1.0)),
+    ];
+    s.replace_embeddings(audio, MODEL, &windows).unwrap();
+}
+
+fn single(audio: AudioId, name: &str) -> GroupSpec {
+    GroupSpec {
+        group_type: GroupType::Single,
+        pack: "Pack".into(),
+        name: name.into(),
+        kind: TrackKind::Sfx,
+        main_audio_id: None,
+        members: vec![GroupMemberSpec {
+            audio_id: audio,
+            label: name.into(),
+            sort: 0,
+            embedded: true,
+        }],
+    }
+}
+
+fn song(main: AudioId, versions: &[AudioId]) -> GroupSpec {
+    let mut members = vec![GroupMemberSpec {
+        audio_id: main,
+        label: "Main".into(),
+        sort: 0,
+        embedded: true,
+    }];
+    for (i, v) in versions.iter().enumerate() {
+        members.push(GroupMemberSpec {
+            audio_id: *v,
+            label: format!("Intensity {}", i + 1),
+            sort: i as i64 + 1,
+            embedded: false,
+        });
+    }
+    GroupSpec {
+        group_type: GroupType::Song,
+        pack: "Ovani Pack".into(),
+        name: "Song".into(),
+        kind: TrackKind::Music,
+        main_audio_id: Some(main),
+        members,
+    }
+}
+
+fn takes(audios: &[AudioId]) -> GroupSpec {
+    GroupSpec {
+        group_type: GroupType::Takes,
+        pack: "SFX".into(),
+        name: "Sword Combo".into(),
+        kind: TrackKind::Sfx,
+        main_audio_id: None,
+        members: audios
+            .iter()
+            .enumerate()
+            .map(|(i, a)| GroupMemberSpec {
+                audio_id: *a,
+                label: ((b'A' + i as u8) as char).to_string(),
+                sort: i as i64,
+                embedded: true,
+            })
+            .collect(),
+    }
+}
+
+// ---- migrations ----------------------------------------------------------------------------
+
+#[test]
+fn migrates_from_empty_and_reopens() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    {
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.schema_version().unwrap(), migrations::latest_version());
+        let mode: String = s
+            .conn()
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_lowercase(), "wal");
+        let fk: i64 = s
+            .conn()
+            .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk, 1);
+        s.set_meta("k", "v").unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.schema_version().unwrap(), migrations::latest_version());
+    assert_eq!(s.get_meta("k").unwrap().as_deref(), Some("v"));
+}
+
+#[test]
+fn rejects_database_from_newer_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    drop(Store::open(&path).unwrap());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.pragma_update(None, "user_version", 99).unwrap();
+    drop(conn);
+    match Store::open(&path) {
+        Err(StoreError::SchemaTooNew { found: 99, .. }) => {}
+        other => panic!("expected SchemaTooNew, got {:?}", other.err()),
+    }
+}
+
+// ---- vectors -------------------------------------------------------------------------------
+
+#[test]
+fn vectors_round_trip_bit_exact_little_endian() {
+    let s = store();
+    let a = audio(&s, 100, 1);
+    let mut v: Vec<f16> = vec![f16::ZERO; EMBEDDING_DIM];
+    v[0] = f16::from_f32(1.0);
+    v[1] = f16::from_f32(-2.5);
+    v[2] = f16::MAX;
+    v[3] = f16::MIN_POSITIVE_SUBNORMAL;
+    v[EMBEDDING_DIM - 1] = f16::from_f32(0.333);
+    let w = WindowEmbedding {
+        start_sec: 12.5,
+        vector: v.clone(),
+    };
+    s.replace_embeddings(a, MODEL, std::slice::from_ref(&w))
+        .unwrap();
+
+    let back = s.embedding_windows(a, MODEL).unwrap();
+    assert_eq!(back.len(), 1);
+    assert_eq!(back[0].start_sec, 12.5);
+    for (x, y) in back[0].vector.iter().zip(&v) {
+        assert_eq!(x.to_bits(), y.to_bits());
+    }
+
+    let blob: Vec<u8> = s
+        .conn()
+        .query_row("SELECT vector FROM embeddings", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(blob.len(), EMBEDDING_DIM * 2);
+    assert_eq!(&blob[0..2], &[0x00, 0x3C]); // 1.0 = 0x3C00, low byte first
+}
+
+#[test]
+fn embedding_dimension_is_validated_and_windows_replace() {
+    let s = store();
+    let a = audio(&s, 100, 1);
+    let bad = WindowEmbedding::from_f32(0.0, &[0.0; 7]);
+    assert!(matches!(
+        s.replace_embeddings(a, MODEL, &[bad]),
+        Err(StoreError::Invalid(_))
+    ));
+    embed(&s, a, 0.0);
+    assert_eq!(s.embedding_windows(a, MODEL).unwrap().len(), 2);
+    s.replace_embeddings(a, MODEL, &[WindowEmbedding::from_f32(0.0, &vector(5.0))])
+        .unwrap();
+    assert_eq!(s.embedding_windows(a, MODEL).unwrap().len(), 1);
+    // A failed replace leaves the previous vectors alone.
+    let bad = WindowEmbedding::from_f32(0.0, &[0.0; 7]);
+    assert!(s.replace_embeddings(a, MODEL, &[bad]).is_err());
+    assert_eq!(s.embedding_windows(a, MODEL).unwrap().len(), 1);
+}
+
+#[test]
+fn models_are_kept_apart_and_matrix_loads_one_model() {
+    let s = store();
+    let a = audio(&s, 100, 1);
+    let b = audio(&s, 200, 2);
+    embed(&s, a, 0.0);
+    embed(&s, b, 3.0);
+    s.replace_embeddings(a, "other", &[WindowEmbedding::from_f32(0.0, &vector(9.0))])
+        .unwrap();
+
+    let m = s.load_embedding_matrix(MODEL).unwrap();
+    assert_eq!(m.rows(), 4);
+    assert_eq!(m.dim, EMBEDDING_DIM);
+    assert_eq!(m.data.len(), 4 * EMBEDDING_DIM);
+    assert_eq!(m.start_secs.len(), 4);
+    let row = (0..m.rows())
+        .find(|i| m.audio_ids[*i] == b && m.window_idx[*i] == 1)
+        .unwrap();
+    assert_eq!(m.start_secs[row], 10.0);
+    let expected = f16::from_f32(vector(4.0)[0]);
+    assert_eq!(m.data[row * EMBEDDING_DIM], expected);
+
+    assert_eq!(s.load_embedding_matrix("other").unwrap().rows(), 1);
+    assert_eq!(s.load_embedding_matrix("nope").unwrap().rows(), 0);
+    assert_eq!(s.delete_model_embeddings("other").unwrap(), 1);
+    assert!(!s.has_embeddings(a, "other").unwrap());
+    assert!(s.has_embeddings(a, MODEL).unwrap());
+}
+
+#[test]
+fn audio_missing_embeddings_lists_only_embedded_members() {
+    let s = store();
+    let main = audio(&s, 1, 1);
+    let version = audio(&s, 2, 2);
+    s.upsert_group(&song(main, &[version])).unwrap();
+    assert_eq!(s.audio_missing_embeddings(MODEL).unwrap(), vec![main]);
+    embed(&s, main, 0.0);
+    assert!(s.audio_missing_embeddings(MODEL).unwrap().is_empty());
+}
+
+// ---- audio / locations ---------------------------------------------------------------------
+
+#[test]
+fn same_audio_in_two_locations_is_stored_once() {
+    let s = store();
+    let v = volume(&s, "g1");
+    let r = root(&s, v, "Music");
+    let g = s.begin_generation().unwrap();
+    let a1 = audio(&s, 5000, 0xDEADBEEF);
+    let a2 = audio(&s, 5000, 0xDEADBEEF);
+    assert_eq!(a1, a2);
+    assert_eq!(s.count_audio().unwrap(), 1);
+
+    let z = zip(&s, r, "pack.zip", g);
+    s.upsert_location(a1, r, &loose("Extracted/a.wav"), 5000, 10, g)
+        .unwrap();
+    s.upsert_location(a2, r, &entry(z, "pack/a.wav"), 5000, 11, g)
+        .unwrap();
+    assert_eq!(s.locations_for_audio(a1).unwrap().len(), 2);
+    assert_eq!(s.count_audio().unwrap(), 1);
+    assert_eq!(s.find_audio(5000, 0xDEADBEEF).unwrap().unwrap().id, a1);
+    assert!(s.find_audio(5000, 1).unwrap().is_none());
+}
+
+#[test]
+fn removing_a_location_keeps_audio_until_the_last_one() {
+    let s = store();
+    let v = volume(&s, "g1");
+    let r = root(&s, v, "Music");
+    let g = s.begin_generation().unwrap();
+    let a = audio(&s, 5000, 7);
+    let l1 = s
+        .upsert_location(a, r, &loose("a.wav"), 5000, 1, g)
+        .unwrap();
+    let l2 = s
+        .upsert_location(a, r, &loose("copy/a.wav"), 5000, 1, g)
+        .unwrap();
+    embed(&s, a, 1.0);
+    let gid = s.upsert_group(&single(a, "a")).unwrap();
+    s.star_group(gid, 5).unwrap();
+
+    let report = s.remove_location(l1).unwrap();
+    assert_eq!(report, GcReport::default());
+    assert!(s.get_audio(a).unwrap().is_some());
+    assert!(s.has_embeddings(a, MODEL).unwrap());
+    assert!(s.get_group(gid).unwrap().is_some());
+
+    let report = s.remove_location(l2).unwrap();
+    assert_eq!(report.audio_deleted, 1);
+    assert_eq!(report.groups_deleted, 1);
+    assert!(s.get_audio(a).unwrap().is_none());
+    assert!(!s.has_embeddings(a, MODEL).unwrap());
+    assert_eq!(s.load_embedding_matrix(MODEL).unwrap().rows(), 0);
+    assert!(s.get_group(gid).unwrap().is_none());
+    assert!(!s.is_starred(gid).unwrap());
+    // Removing something already gone is a no-op.
+    assert_eq!(s.remove_location(l2).unwrap(), GcReport::default());
+}
+
+#[test]
+fn repointing_a_location_collects_the_old_audio() {
+    let s = store();
+    let v = volume(&s, "g1");
+    let r = root(&s, v, "Music");
+    let g = s.begin_generation().unwrap();
+    let old = audio(&s, 1, 1);
+    let new = audio(&s, 2, 2);
+    let l1 = s.upsert_location(old, r, &loose("a.wav"), 1, 1, g).unwrap();
+    let l2 = s.upsert_location(new, r, &loose("a.wav"), 2, 2, g).unwrap();
+    assert_eq!(l1, l2);
+    assert!(s.get_audio(old).unwrap().is_none());
+    assert_eq!(s.get_location(l1).unwrap().unwrap().audio_id, new);
+}
+
+#[test]
+fn audio_metadata_is_merged_not_erased() {
+    let s = store();
+    let id = s
+        .upsert_audio(&AudioSpec {
+            size: 9,
+            crc32: 9,
+            title: Some("Title".into()),
+            ..AudioSpec::default()
+        })
+        .unwrap();
+    s.upsert_audio(&AudioSpec {
+        size: 9,
+        crc32: 9,
+        duration_sec: Some(3.5),
+        ..AudioSpec::default()
+    })
+    .unwrap();
+    let a = s.get_audio(id).unwrap().unwrap();
+    assert_eq!(a.spec.title.as_deref(), Some("Title"));
+    assert_eq!(a.spec.duration_sec, Some(3.5));
+}
+
+#[test]
+fn preferred_location_orders_online_then_loose_zip_nested() {
+    let s = store();
+    let v_on = volume(&s, "on");
+    let v_off = volume(&s, "off");
+    let r_on = root(&s, v_on, "Music");
+    let r_off = root(&s, v_off, "Music");
+    let g = s.begin_generation().unwrap();
+    let a = audio(&s, 1, 1);
+
+    let z_on = zip(&s, r_on, "pack.zip", g);
+    let inner = s
+        .ensure_container(
+            r_on,
+            &ContainerSource::Inner {
+                parent: z_on,
+                entry_path: "inner.zip".into(),
+            },
+            g,
+        )
+        .unwrap()
+        .id;
+    let nested = s
+        .upsert_location(a, r_on, &entry(inner, "x.wav"), 1, 1, g)
+        .unwrap();
+    let online = |v: VolumeId| v == v_on;
+    assert_eq!(s.preferred_location(a, online).unwrap().unwrap().id, nested);
+    assert_eq!(
+        s.get_location(nested).unwrap().unwrap().kind,
+        LocationKind::Nested
+    );
+
+    let in_zip = s
+        .upsert_location(a, r_on, &entry(z_on, "x.wav"), 1, 1, g)
+        .unwrap();
+    let kind = s.get_location(in_zip).unwrap().unwrap().kind;
+    assert_eq!(kind, LocationKind::Zip);
+    assert_eq!(s.preferred_location(a, online).unwrap().unwrap().id, in_zip);
+
+    let l_on = s
+        .upsert_location(a, r_on, &loose("x.wav"), 1, 1, g)
+        .unwrap();
+    assert_eq!(s.preferred_location(a, online).unwrap().unwrap().id, l_on);
+
+    // A loose file on an offline volume loses to any online location...
+    let l_off = s
+        .upsert_location(a, r_off, &loose("x.wav"), 1, 1, g)
+        .unwrap();
+    assert_eq!(s.preferred_location(a, online).unwrap().unwrap().id, l_on);
+    // ...but is chosen when nothing is online.
+    assert_eq!(
+        s.preferred_location(a, |_| false).unwrap().unwrap().id,
+        l_on
+    );
+    assert_eq!(
+        s.preferred_location(a, |vol| vol == v_off)
+            .unwrap()
+            .unwrap()
+            .id,
+        l_off
+    );
+    assert!(
+        s.preferred_location(AudioId(9999), online)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn nesting_deeper_than_one_level_and_cross_root_use_are_rejected() {
+    let s = store();
+    let v = volume(&s, "g1");
+    let r1 = root(&s, v, "A");
+    let r2 = root(&s, v, "B");
+    let g = s.begin_generation().unwrap();
+    let outer = zip(&s, r1, "p.zip", g);
+    let inner = s
+        .ensure_container(
+            r1,
+            &ContainerSource::Inner {
+                parent: outer,
+                entry_path: "i.zip".into(),
+            },
+            g,
+        )
+        .unwrap()
+        .id;
+    let deeper = s.ensure_container(
+        r1,
+        &ContainerSource::Inner {
+            parent: inner,
+            entry_path: "d.zip".into(),
+        },
+        g,
+    );
+    assert!(matches!(deeper, Err(StoreError::Invalid(_))));
+    let a = audio(&s, 1, 1);
+    assert!(matches!(
+        s.upsert_location(a, r2, &entry(outer, "x.wav"), 1, 1, g),
+        Err(StoreError::Invalid(_))
+    ));
+}
+
+// ---- containers ----------------------------------------------------------------------------
+
+#[test]
+fn container_stat_is_only_recorded_when_completed() {
+    let s = store();
+    let v = volume(&s, "g1");
+    let r = root(&s, v, "Music");
+    let g1 = s.begin_generation().unwrap();
+    let c = s
+        .ensure_container(
+            r,
+            &ContainerSource::OnDisk {
+                rel_path: "p.zip".into(),
+            },
+            g1,
+        )
+        .unwrap();
+    assert!(!c.is_unchanged(100, 5)); // never completed: must be scanned
+    s.complete_container(c.id, 100, 5).unwrap();
+    let g2 = s.begin_generation().unwrap();
+    let again = zip(&s, r, "P.zip".replace('P', "p").as_str(), g2);
+    assert_eq!(again, c.id);
+    let c = s.get_container(c.id).unwrap().unwrap();
+    assert!(c.is_unchanged(100, 5));
+    assert!(!c.is_unchanged(101, 5));
+    assert!(!c.is_unchanged(100, 6));
+}
+
+// ---- roots ---------------------------------------------------------------------------------
+
+#[test]
+fn child_and_duplicate_roots_are_rejected() {
+    let s = store();
+    let v = volume(&s, "g1");
+    let other = volume(&s, "g2");
+    s.add_root(v, "Music", "E:\\Music", 1).unwrap();
+    for path in ["Music", "music", "Music\\Ovani", "MUSIC/a/b/"] {
+        match s.add_root(v, path, "E:\\x", 1) {
+            Err(StoreError::RootCovered { existing }) => assert_eq!(existing, "E:\\Music"),
+            other => panic!("{path}: expected RootCovered, got {other:?}"),
+        }
+    }
+    // Sibling with a shared name prefix is not covered, nor is the same path on another volume.
+    s.add_root(v, "Music2", "E:\\Music2", 1).unwrap();
+    s.add_root(other, "Music", "F:\\Music", 1).unwrap();
+    assert!(matches!(
+        s.add_root(v, "../x", "E:\\x", 1),
+        Err(StoreError::Invalid(_))
+    ));
+    assert_eq!(s.list_roots().unwrap().len(), 3);
+}
+
+#[test]
+fn adding_a_parent_absorbs_children_keeping_embeddings_and_stars() {
+    let s = store();
+    let v = volume(&s, "g1");
+    let ovani = root(&s, v, "Music/Ovani");
+    let sfx = root(&s, v, "Music/SFX");
+    let unrelated = root(&s, v, "Other");
+    let g = s.begin_generation().unwrap();
+
+    let z = zip(&s, ovani, "Pack.zip", g);
+    s.complete_container(z, 100, 5).unwrap();
+    let a_loose = audio(&s, 1, 1);
+    let a_zip = audio(&s, 2, 2);
+    let a_sfx = audio(&s, 3, 3);
+    let a_other = audio(&s, 4, 4);
+    s.upsert_location(a_loose, ovani, &loose("Extracted/Song/Main.wav"), 1, 1, g)
+        .unwrap();
+    let loc_zip = s
+        .upsert_location(a_zip, ovani, &entry(z, "Song/Main.wav"), 2, 2, g)
+        .unwrap();
+    s.upsert_location(a_sfx, sfx, &loose("Hits/hit.wav"), 3, 3, g)
+        .unwrap();
+    s.upsert_location(a_other, unrelated, &loose("x.wav"), 4, 4, g)
+        .unwrap();
+    s.add_scan_error(ovani, "Pack.zip > bad.wav", "decode failed", 7)
+        .unwrap();
+    for (a, seed) in [(a_loose, 1.0), (a_zip, 2.0), (a_sfx, 3.0)] {
+        embed(&s, a, seed);
+    }
+    let group = s.upsert_group(&song(a_loose, &[])).unwrap();
+    s.star_group(group, 9).unwrap();
+    let before = s.load_embedding_matrix(MODEL).unwrap().rows();
+
+    let out = s.add_root(v, "Music", "E:\\Music", 2).unwrap();
+    assert_eq!(out.absorbed, vec![ovani, sfx]);
+    let new_root = out.root_id;
+
+    let roots: Vec<_> = s.list_roots().unwrap().into_iter().map(|r| r.id).collect();
+    assert_eq!(roots, vec![unrelated, new_root]);
+    assert_eq!(s.get_root(new_root).unwrap().unwrap().last_scanned_at, None);
+
+    let l = s
+        .find_loose_location(new_root, "Ovani/Extracted/Song/Main.wav")
+        .unwrap()
+        .unwrap();
+    assert_eq!(l.audio_id, a_loose);
+    assert!(
+        s.find_loose_location(new_root, "Hits/hit.wav")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        s.find_loose_location(new_root, "SFX/Hits/hit.wav")
+            .unwrap()
+            .is_some()
+    );
+    let moved = s.get_location(loc_zip).unwrap().unwrap();
+    assert_eq!(moved.root_id, new_root);
+    assert_eq!(moved.entry_path.as_deref(), Some("Song/Main.wav"));
+    let c = s.get_container(z).unwrap().unwrap();
+    assert_eq!(c.root_id, new_root);
+    assert_eq!(
+        c.source,
+        ContainerSource::OnDisk {
+            rel_path: "Ovani/Pack.zip".into()
+        }
+    );
+    assert!(c.is_unchanged(100, 5)); // a completed zip stays skippable
+    assert_eq!(s.list_scan_errors(new_root).unwrap().len(), 1);
+
+    assert_eq!(s.load_embedding_matrix(MODEL).unwrap().rows(), before);
+    assert!(s.is_starred(group).unwrap());
+    assert_eq!(s.count_audio().unwrap(), 4);
+    assert_eq!(s.count_locations(new_root).unwrap(), 3);
+}
+
+#[test]
+fn absorbing_into_a_volume_top_root_prefixes_the_old_root_path() {
+    let s = store();
+    let v = volume(&s, "g1");
+    let child = root(&s, v, "Lib");
+    let g = s.begin_generation().unwrap();
+    let a = audio(&s, 1, 1);
+    s.upsert_location(a, child, &loose("a.wav"), 1, 1, g)
+        .unwrap();
+    let out = s.add_root(v, "", "E:\\", 2).unwrap();
+    assert!(
+        s.find_loose_location(out.root_id, "Lib/a.wav")
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn removing_a_root_cascades_but_keeps_audio_still_referenced_elsewhere() {
+    let s = store();
+    let v = volume(&s, "g1");
+    let r1 = root(&s, v, "A");
+    let r2 = root(&s, v, "B");
+    let g = s.begin_generation().unwrap();
+    let shared = audio(&s, 1, 1);
+    let only_a = audio(&s, 2, 2);
+    let z = zip(&s, r1, "p.zip", g);
+    s.upsert_location(shared, r1, &loose("s.wav"), 1, 1, g)
+        .unwrap();
+    s.upsert_location(shared, r2, &loose("s.wav"), 1, 1, g)
+        .unwrap();
+    s.upsert_location(only_a, r1, &entry(z, "x.wav"), 2, 1, g)
+        .unwrap();
+    s.add_scan_error(r1, "p.zip", "bad", 1).unwrap();
+    embed(&s, shared, 1.0);
+    embed(&s, only_a, 2.0);
+    let gs = s.upsert_group(&single(shared, "s")).unwrap();
+    let ga = s.upsert_group(&single(only_a, "x")).unwrap();
+    s.star_group(gs, 1).unwrap();
+    s.star_group(ga, 1).unwrap();
+
+    let report = s.remove_root(r1).unwrap();
+    assert_eq!(report.audio_deleted, 1);
+    assert_eq!(report.groups_deleted, 1);
+    assert!(s.get_container(z).unwrap().is_none());
+    assert!(s.list_scan_errors(r1).unwrap().is_empty());
+    assert!(s.get_audio(only_a).unwrap().is_none());
+    assert!(!s.has_embeddings(only_a, MODEL).unwrap());
+    assert!(s.get_audio(shared).unwrap().is_some());
+    assert!(s.has_embeddings(shared, MODEL).unwrap());
+    assert!(s.is_starred(gs).unwrap());
+    assert!(!s.is_starred(ga).unwrap());
+    assert!(matches!(s.remove_root(r1), Err(StoreError::NotFound(_))));
+}
+
+#[test]
+fn a_volume_with_roots_cannot_be_deleted() {
+    let s = store();
+    let v = volume(&s, "g1");
+    root(&s, v, "A");
+    let r = s
+        .conn()
+        .execute("DELETE FROM volumes WHERE id = ?1", params![v]);
+    assert!(r.is_err());
+}
+
+// ---- groups --------------------------------------------------------------------------------
+
+#[test]
+fn songs_dedupe_by_main_audio_across_copies() {
+    let s = store();
+    // The zip copy and the Extracted copy dedupe to the same audio ids, so the same group.
+    let main = audio(&s, 10, 1);
+    let int1 = audio(&s, 11, 2);
+    let cut = audio(&s, 12, 3);
+    let g1 = s.upsert_group(&song(main, &[int1, cut])).unwrap();
+    s.star_group(g1, 3).unwrap();
+    let g2 = s.upsert_group(&song(main, &[int1, cut])).unwrap();
+    assert_eq!(g1, g2);
+    assert_eq!(s.list_groups().unwrap().len(), 1);
+    assert!(s.is_starred(g2).unwrap());
+
+    // A later scan that only sees Main (versions on another drive) must not drop the versions.
+    let g3 = s.upsert_group(&song(main, &[])).unwrap();
+    assert_eq!(g1, g3);
+    let g = s.get_group(g1).unwrap().unwrap();
+    assert_eq!(g.members.len(), 3);
+    assert_eq!(g.main_audio_id, Some(main));
+    assert_eq!(g.members[0].audio_id, main);
+    assert!(g.members[0].embedded && !g.members[1].embedded);
+    assert_eq!(s.group_of_audio(cut).unwrap(), Some(g1));
+}
+
+#[test]
+fn take_groups_dedupe_by_member_set_and_grow() {
+    let s = store();
+    let a: Vec<_> = (0..5).map(|i| audio(&s, 100 + i, i as u32)).collect();
+    let g1 = s.upsert_group(&takes(&a)).unwrap();
+    let g2 = s.upsert_group(&takes(&a)).unwrap();
+    assert_eq!(g1, g2);
+    let extra = audio(&s, 999, 99);
+    let mut more = a.clone();
+    more.push(extra);
+    let g3 = s.upsert_group(&takes(&more)).unwrap();
+    assert_eq!(g1, g3);
+    assert_eq!(s.get_group(g1).unwrap().unwrap().members.len(), 6);
+    assert_eq!(s.list_groups().unwrap().len(), 1);
+}
+
+#[test]
+fn regrouping_moves_members_merges_stars_and_deletes_emptied_groups() {
+    let s = store();
+    let main = audio(&s, 1, 1);
+    let v1 = audio(&s, 2, 2);
+    let v2 = audio(&s, 3, 3);
+    // First seen as two singles (no Main yet recognised), one starred.
+    let g_v1 = s.upsert_group(&single(v1, "v1")).unwrap();
+    let g_v2 = s.upsert_group(&single(v2, "v2")).unwrap();
+    s.star_group(g_v2, 4).unwrap();
+    assert_ne!(g_v1, g_v2);
+
+    let g_song = s.upsert_group(&song(main, &[v1, v2])).unwrap();
+    assert_eq!(g_song, g_v1); // lowest holder wins
+    assert_eq!(s.list_groups().unwrap().len(), 1);
+    assert!(s.is_starred(g_song).unwrap()); // star followed the emptied group
+    let g = s.get_group(g_song).unwrap().unwrap();
+    assert_eq!(g.group_type, GroupType::Song);
+    assert_eq!(g.members.len(), 3);
+
+    // Main disappears (audio GC'd): the song loses its main but keeps its versions.
+    let r = s
+        .conn()
+        .execute("DELETE FROM audio WHERE id = ?1", params![main])
+        .unwrap();
+    assert_eq!(r, 1);
+    let g = s.get_group(g_song).unwrap().unwrap();
+    assert_eq!(g.main_audio_id, None);
+    assert_eq!(g.members.len(), 2);
+    // The next scan regroups the leftovers as takes, same group id and star.
+    let g2 = s.upsert_group(&takes(&[v1, v2])).unwrap();
+    assert_eq!(g2, g_song);
+    assert_eq!(
+        s.get_group(g2).unwrap().unwrap().group_type,
+        GroupType::Takes
+    );
+    assert!(s.is_starred(g2).unwrap());
+}
+
+#[test]
+fn invalid_group_specs_are_rejected() {
+    let s = store();
+    let a = audio(&s, 1, 1);
+    let b = audio(&s, 2, 2);
+    let mut no_main = song(a, &[b]);
+    no_main.main_audio_id = None;
+    let mut version_embedded = song(a, &[b]);
+    version_embedded.members[1].embedded = true;
+    let mut take_not_embedded = takes(&[a, b]);
+    take_not_embedded.members[0].embedded = false;
+    let mut two_singles = single(a, "a");
+    two_singles.members.push(two_singles.members[0].clone());
+    let mut empty = takes(&[a]);
+    empty.members.clear();
+    for spec in [
+        no_main,
+        version_embedded,
+        take_not_embedded,
+        two_singles,
+        empty,
+    ] {
+        assert!(
+            matches!(s.upsert_group(&spec), Err(StoreError::Invalid(_))),
+            "{spec:?}"
+        );
+    }
+    assert!(s.list_groups().unwrap().is_empty());
+}
+
+#[test]
+fn pack_override_changes_effective_kind_only() {
+    let s = store();
+    let a = audio(&s, 1, 1);
+    let g = s.upsert_group(&song(a, &[])).unwrap();
+    assert_eq!(s.get_group(g).unwrap().unwrap().kind, TrackKind::Music);
+    s.set_pack_override("Ovani Pack", TrackKind::Sfx).unwrap();
+    let grp = s.get_group(g).unwrap().unwrap();
+    assert_eq!(grp.kind, TrackKind::Sfx);
+    assert_eq!(grp.scanned_kind, TrackKind::Music);
+    assert_eq!(s.list_pack_overrides().unwrap().len(), 1);
+    s.clear_pack_override("Ovani Pack").unwrap();
+    assert_eq!(s.get_group(g).unwrap().unwrap().kind, TrackKind::Music);
+}
+
+#[test]
+fn stars_are_idempotent_and_listed_newest_first() {
+    let s = store();
+    let a = audio(&s, 1, 1);
+    let b = audio(&s, 2, 2);
+    let ga = s.upsert_group(&single(a, "a")).unwrap();
+    let gb = s.upsert_group(&single(b, "b")).unwrap();
+    s.star_group(ga, 1).unwrap();
+    s.star_group(gb, 2).unwrap();
+    s.star_group(ga, 99).unwrap();
+    assert_eq!(s.list_starred().unwrap(), vec![(gb, 2), (ga, 1)]);
+    s.unstar_group(ga).unwrap();
+    assert!(!s.is_starred(ga).unwrap());
+}
+
+// ---- pruning / data safety -----------------------------------------------------------------
+
+/// Two locations in a root (a loose file and a zip entry); returns what is needed to prune.
+struct Fixture {
+    s: Store,
+    root: RootId,
+    zip: ContainerId,
+    loose_loc: LocationId,
+    entry_loc: LocationId,
+    a_loose: AudioId,
+    a_entry: AudioId,
+}
+
+fn fixture() -> Fixture {
+    let s = store();
+    let v = volume(&s, "g1");
+    let r = root(&s, v, "Music");
+    let g = s.begin_generation().unwrap();
+    let z = zip(&s, r, "p.zip", g);
+    let a_loose = audio(&s, 1, 1);
+    let a_entry = audio(&s, 2, 2);
+    let loose_loc = s
+        .upsert_location(a_loose, r, &loose("a.wav"), 1, 1, g)
+        .unwrap();
+    let entry_loc = s
+        .upsert_location(a_entry, r, &entry(z, "b.wav"), 2, 1, g)
+        .unwrap();
+    embed(&s, a_loose, 1.0);
+    embed(&s, a_entry, 2.0);
+    s.complete_container(z, 50, 1).unwrap();
+    Fixture {
+        s,
+        root: r,
+        zip: z,
+        loose_loc,
+        entry_loc,
+        a_loose,
+        a_entry,
+    }
+}
+
+#[test]
+fn prune_refuses_when_volume_offline_or_root_missing_and_touches_nothing() {
+    let f = fixture();
+    let g = f.s.begin_generation().unwrap(); // nothing marked seen in this generation
+    for state in [
+        RootAvailability::VolumeOffline,
+        RootAvailability::RootMissing,
+    ] {
+        match f.s.prune_unseen(f.root, g, state) {
+            Err(StoreError::PruneRefused(s)) => assert_eq!(s, state),
+            other => panic!("expected refusal, got {other:?}"),
+        }
+    }
+    assert_eq!(f.s.count_locations(f.root).unwrap(), 2);
+    assert_eq!(f.s.count_audio().unwrap(), 2);
+    assert!(f.s.get_container(f.zip).unwrap().is_some());
+    assert_eq!(f.s.load_embedding_matrix(MODEL).unwrap().rows(), 4);
+}
+
+#[test]
+fn prune_removes_only_unseen_and_collects_orphans() {
+    let f = fixture();
+    let g = f.s.begin_generation().unwrap();
+    // The scan saw the loose file again, but the zip is gone.
+    f.s.mark_locations_seen(&[f.loose_loc], g).unwrap();
+    let report =
+        f.s.prune_unseen(f.root, g, RootAvailability::Available)
+            .unwrap();
+    assert_eq!(report.locations_removed, 1);
+    assert_eq!(report.containers_removed, 1);
+    assert_eq!(report.gc.audio_deleted, 1);
+    assert!(f.s.get_location(f.entry_loc).unwrap().is_none());
+    assert!(f.s.get_audio(f.a_entry).unwrap().is_none());
+    assert!(!f.s.has_embeddings(f.a_entry, MODEL).unwrap());
+    assert!(f.s.get_audio(f.a_loose).unwrap().is_some());
+    assert!(f.s.get_location(f.loose_loc).unwrap().is_some());
+}
+
+#[test]
+fn skipped_unchanged_zip_survives_pruning_via_mark_container_seen() {
+    let f = fixture();
+    let g = f.s.begin_generation().unwrap();
+    f.s.mark_locations_seen(&[f.loose_loc], g).unwrap();
+    // Unchanged zip: skipped without opening it, marked seen as a whole.
+    let c =
+        f.s.ensure_container(
+            f.root,
+            &ContainerSource::OnDisk {
+                rel_path: "p.zip".into(),
+            },
+            g,
+        )
+        .unwrap();
+    assert!(c.is_unchanged(50, 1));
+    f.s.mark_container_seen(c.id, g).unwrap();
+    let report =
+        f.s.prune_unseen(f.root, g, RootAvailability::Available)
+            .unwrap();
+    assert_eq!(report, PruneReport::default());
+    assert!(f.s.get_location(f.entry_loc).unwrap().is_some());
+}
+
+#[test]
+fn mark_container_seen_covers_inner_zips() {
+    let f = fixture();
+    let g0 = f.s.begin_generation().unwrap();
+    let inner =
+        f.s.ensure_container(
+            f.root,
+            &ContainerSource::Inner {
+                parent: f.zip,
+                entry_path: "in.zip".into(),
+            },
+            g0,
+        )
+        .unwrap()
+        .id;
+    let a = audio(&f.s, 77, 77);
+    let l =
+        f.s.upsert_location(a, f.root, &entry(inner, "deep.wav"), 77, 1, g0)
+            .unwrap();
+
+    let g = f.s.begin_generation().unwrap();
+    f.s.mark_locations_seen(&[f.loose_loc], g).unwrap();
+    f.s.mark_container_seen(f.zip, g).unwrap();
+    let report =
+        f.s.prune_unseen(f.root, g, RootAvailability::Available)
+            .unwrap();
+    assert_eq!(report, PruneReport::default());
+    assert!(f.s.get_location(l).unwrap().is_some());
+    assert!(f.s.get_container(inner).unwrap().is_some());
+}
+
+#[test]
+fn prune_is_scoped_to_its_root() {
+    let f = fixture();
+    let v2 = volume(&f.s, "g2");
+    let r2 = root(&f.s, v2, "Other");
+    let g1 = f.s.begin_generation().unwrap();
+    let a = audio(&f.s, 55, 55);
+    let l =
+        f.s.upsert_location(a, r2, &loose("o.wav"), 55, 1, g1)
+            .unwrap();
+    let g2 = f.s.begin_generation().unwrap();
+    f.s.prune_unseen(f.root, g2, RootAvailability::Available)
+        .unwrap();
+    assert!(f.s.get_location(l).unwrap().is_some());
+    assert_eq!(f.s.count_locations(f.root).unwrap(), 0);
+}
+
+#[test]
+fn atomic_rolls_back_everything_on_error() {
+    let s = store();
+    let v = volume(&s, "g1");
+    let r = root(&s, v, "Music");
+    let g = s.begin_generation().unwrap();
+    let result: Result<()> = s.atomic(|s| {
+        let a = s.upsert_audio(&AudioSpec {
+            size: 1,
+            crc32: 1,
+            ..AudioSpec::default()
+        })?;
+        s.upsert_location(
+            a,
+            r,
+            &LocationSource::Loose {
+                rel_path: "a.wav".into(),
+            },
+            1,
+            1,
+            g,
+        )?;
+        s.replace_embeddings(a, MODEL, &[WindowEmbedding::from_f32(0.0, &[0.0; 3])])?;
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(s.count_audio().unwrap(), 0);
+    assert_eq!(s.count_locations(r).unwrap(), 0);
+}
+
+#[test]
+fn generations_increase_and_scan_errors_round_trip() {
+    let s = store();
+    let v = volume(&s, "g1");
+    let r = root(&s, v, "Music");
+    let g1 = s.begin_generation().unwrap();
+    let g2 = s.begin_generation().unwrap();
+    assert!(g2 > g1);
+    s.add_scan_error(r, "a.wav", "corrupt", 1).unwrap();
+    s.add_scan_error(r, "p.zip > b.wav", "encrypted", 2)
+        .unwrap();
+    let errs = s.list_scan_errors(r).unwrap();
+    assert_eq!(errs[0].location, "p.zip > b.wav");
+    assert_eq!(s.clear_scan_errors(r).unwrap(), 2);
+    s.set_root_scanned(r, 5).unwrap();
+    assert_eq!(s.get_root(r).unwrap().unwrap().last_scanned_at, Some(5));
+}
+
+// ---- relpath -------------------------------------------------------------------------------
+
+#[test]
+fn relpath_helpers() {
+    use super::relpath::*;
+    assert_eq!(normalize("\\Music\\\\Ovani/./x/").unwrap(), "Music/Ovani/x");
+    assert_eq!(normalize("").unwrap(), "");
+    assert!(normalize("a/../b").is_err());
+    assert!(is_within("", "anything/at/all"));
+    assert!(is_within("Music", "music/Ovani"));
+    assert!(is_within("Music", "Music"));
+    assert!(!is_within("Music", "Music2"));
+    assert!(!is_strictly_within("Music", "Music"));
+    assert_eq!(
+        strip_parent("Music", "Music/Ovani/x").as_deref(),
+        Some("Ovani/x")
+    );
+    assert_eq!(strip_parent("", "Lib").as_deref(), Some("Lib"));
+    assert_eq!(strip_parent("A", "B/C"), None);
+    assert_eq!(join("", "a"), "a");
+    assert_eq!(join("a", "b"), "a/b");
+}

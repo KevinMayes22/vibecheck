@@ -71,3 +71,7 @@ Prove the Rust-native design: Rust produces the same embeddings as the Python re
     VC-22: ship DirectML.dll (1.15.4, 18.5 MB) next to vibecheck.exe, plus app-local msvcp140.dll, msvcp140_1.dll,
     vcruntime140.dll, vcruntime140_1.dll (per-user installer cannot run vc_redist elevated); without DirectML.dll the
     exe falls back to System32's copy (OS-versioned) and will not start if none exists.
+- 2026-12-16 builder: merged main (VC-07 volumes, store schema v3); Cargo.lock conflict resolved as the exact union
+  of both sides (no version changes). Gates on the merged tree: fmt ok; clippy -D warnings ok; cargo test --workspace
+  = 165 unit (+1 ignored, VC-07's) + 19 audio + 14 parity + 3 ignored GPU (DirectML 2/2 rerun locally: pass);
+  pnpm build ok; pnpm test 1/1.

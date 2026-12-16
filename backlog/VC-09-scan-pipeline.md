@@ -41,3 +41,4 @@ song's Main audio once.
 ## Log
 - 2026-12-16 created.
 - 2026-12-16 coordinator: reworked for archives, dedupe and songs after surveying the owner's library.
+- 2026-12-16 coordinator (VC-05 review): use store's scan contract — record_track (audio + first location atomically), mark_locations_seen / mark_container_seen / mark_subtree_seen on every error path, finish_root_scan before prune_unseen (never after cancel). Consume PruneReport/GcReport deleted ids to update the in-memory matrix. Handle headless songs (see VC-07 log).

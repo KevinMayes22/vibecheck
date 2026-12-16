@@ -66,3 +66,4 @@ ONNX audio/text encoders for both candidate models, plus golden reference output
   guard (47999 Hz -> 960001 taps) and zero-length decode -> decode error. AIFF window 0 samples + mel stored; 12 s crop case
   gets mel_file (deduped onto w0) + samples_pieces. scipy/tokenizers/huggingface-hub pinned in pyproject (re-locked; scipy
   1.15.3 for all Pythons).
+- 2026-12-16 coordinator (VC-06 review windowing ruling, PLAN §4): fix round 2 — update FEATURES.md §2 and golden.py: ≤15 s whole clip (head-crop 10–15 s stays, done in model input fitting); >15 s full windows on the 10 s grid + one end-aligned full window if remainder ≥ 5 s, else drop; cap 24 at floor((n−W)·i/23). Regenerate (orchestra_75s gains an exact window at 65 s; synthetic tail_5s becomes a short-whole-clip repeatpad case).

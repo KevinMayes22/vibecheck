@@ -86,6 +86,10 @@ tools/ (Python, offline only, never shipped: ONNX export, golden parity fixtures
 - Decode → 48 kHz mono.
 - Duration ≤ 15 s: one window = whole clip. Otherwise **10 s windows on a 10 s stride, capped at 24 windows**
   (evenly spread across the track when the cap applies). Stride and cap configurable.
+  Precisely (VC-06 review, 2026-12-16): a remainder ≥ 5 s after the last full window gets one more full 10 s window
+  **aligned to the track end**; a shorter remainder is dropped. With the cap, 24 full windows at
+  `start_i = floor((n − 10 s)·i / 23)`. Fitting a window to the 10 s model input (repeatpad if shorter, head-crop a
+  10–15 s whole clip) happens in the model layer (VC-04).
 - **Store every window vector** as float16 with its start time. Track score = **max over windows**, mean as tie-breaker.
   Player seeks to the best window's start.
 - Query wrapped in a caption template by default (tuned in VC-11, e.g. `This is a piece of music that sounds like: {query}`);
@@ -195,3 +199,4 @@ Tickets live in `backlog/`. Each ticket names the **agent model and effort** tha
 - 2026-12-16: owner's library surveyed (read-only): zips, nested zips, duplicates, versions. Added archives, dedupe,
   songs/versions (Main only embedded), pack and kind; new ticket VC-25.
 - 2026-12-16: VC-03 found `laion/larger_clap_music` broken upstream; owner chose `laion/larger_clap_general` as the second candidate.
+- 2026-12-16: windowing tail rule settled (end-aligned final window if remainder ≥ 5 s); see §4.

@@ -42,3 +42,10 @@ song's Main audio once.
 - 2026-12-16 created.
 - 2026-12-16 coordinator: reworked for archives, dedupe and songs after surveying the owner's library.
 - 2026-12-16 coordinator (VC-05 review): use store's scan contract — record_track (audio + first location atomically), mark_locations_seen / mark_container_seen / mark_subtree_seen on every error path, finish_root_scan before prune_unseen (never after cancel). Consume PruneReport/GcReport deleted ids to update the in-memory matrix. Handle headless songs (see VC-07 log).
+- 2026-12-16 coordinator (VC-05 review r3 follow-ups — the store's first real consumer fixes these in vc-core::store, as a schema v3 migration where needed):
+  F1 cross-root stale copy + cancelled move loses content: always set (orphaned_root_id, orphaned_gen) when re-pointing away from an audio; in gc_audio_ids skip candidates marked by a different root (pass the current root; remove_container/remove_location take it from the row).
+  F2 add `CREATE INDEX audio_orphaned ON audio(orphaned_root_id) WHERE orphaned_root_id IS NOT NULL` (v3).
+  F3 Main changing content in place loses the star: when a song spec moves every non-main member out of a song, transfer that song's star (as groups.rs 'emptied by the move' path) or pick it as fallback target.
+  F4 upsert_group B4 no-op returns the first member's holder — callers must not assume it holds every member; decide when gc_orphans runs (e.g. startup with no scan).
+  Reviewer probe tests (8, incl. F1/F3 repro) saved at D:\src\Vibecheck\.worktrees\_review-probes\vc05-probe-tests.rs (fn probe_*) — adopt as regression tests.
+- 2026-12-16 coordinator (VC-06 review): bound decode→inference channels by **window count** (~64), not tracks (each AnalyzedAudio ≈ 40 MB of f32 windows); add a byte-budget semaphore so very large files decode one at a time; only decode-pool code calls the catch_unwind-guarded decoders. Use is_junk_path on directory names to skip walking __MACOSX.

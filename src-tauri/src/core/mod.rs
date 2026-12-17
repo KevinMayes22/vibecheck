@@ -18,6 +18,7 @@ mod playback;
 mod scan;
 #[cfg(test)]
 mod tests;
+mod update;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -29,10 +30,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use vc_core::archive::ExtractCache;
 use vc_core::audio::WindowConfig;
 use vc_core::model::TextEncoder;
-use vc_core::models::{CancelToken, ModelManager, TokenStore};
+use vc_core::models::{CancelToken, Manifest, ModelManager, TokenStore};
+use vc_core::reindex::{ActiveInit, init_active_model};
 use vc_core::scan::{ClapAudioEmbedder, ScanQueue};
 use vc_core::search::{MatchScale, QueryVector, SearchIndex, SharedIndex};
-use vc_core::store::{RootId, Store};
+use vc_core::store::{ModelRef, RootId, Store};
 use vc_core::volumes::{RootState, RootStatus, RootWatcher, VolumeProvider};
 
 use crate::dto::{AppError, EnginePhase, EngineStateDto};
@@ -74,17 +76,23 @@ pub struct CoreConfig {
     pub token: Arc<dyn TokenStore>,
     /// The machine's drives.
     pub volumes: Arc<dyn VolumeProvider>,
+    /// The model manifest; `None` = the one compiled in (tests pass their own).
+    pub manifest: Option<Manifest>,
 }
 
-/// The text encoder and where it runs.
+/// The text encoder and the model it belongs to (a query is only ever ranked against that model's vectors).
 #[derive(Default)]
 pub(crate) struct Engine {
     pub(crate) text: Option<TextEncoder>,
+    /// Model id of `text`.
+    pub(crate) text_model: String,
 }
 
 /// Query vector and scale of a finished search, kept for `window_scores`.
 pub(crate) struct RecentSearch {
     pub(crate) id: u32,
+    /// The model that embedded `query`.
+    pub(crate) model: String,
     pub(crate) query: QueryVector,
     pub(crate) scale: Option<MatchScale>,
 }
@@ -124,8 +132,15 @@ pub struct Core {
     /// while holding a guard from `index.read()`.
     pub(crate) store: Mutex<Store>,
     pub(crate) models: ModelManager,
-    /// Manifest id of the model the app searches with.
-    pub(crate) model_id: String,
+    /// The library's active model: the one the app searches with (VC-21 swaps it). Mirrors `meta`.
+    pub(crate) active: RwLock<ModelRef>,
+    /// "Later" on the model update prompt, for this session.
+    pub(crate) update_dismissed: AtomicBool,
+    /// A model swap is running.
+    pub(crate) switching: AtomicBool,
+    /// Roots whose scan the user cancelled: background re-index / re-plan work leaves them alone until the user scans
+    /// them again (or the next start).
+    pub(crate) paused_roots: Mutex<HashSet<RootId>>,
     pub(crate) token: Arc<dyn TokenStore>,
     pub(crate) volumes: Arc<dyn VolumeProvider>,
     /// The one extract cache of the process (`extracted\`, never a user-chosen folder).
@@ -136,12 +151,13 @@ pub struct Core {
     pub(crate) index: Arc<SharedIndex>,
     /// Whether `index` holds the library (searches before that report `EngineLoading`).
     pub(crate) index_loaded: AtomicBool,
-    /// The audio encoder of scans, loaded when the first scan is requested (never at startup); shared with the
-    /// queue's embedder. Dropped when the device changes.
+    /// The audio encoder of scans, loaded by the first batch that needs it (never at startup or for a scan that
+    /// embeds nothing); shared with the queue's embedder. Dropped when the queue runs dry, the device changes or the
+    /// scan model changes.
     pub(crate) audio: Arc<Mutex<Option<ClapAudioEmbedder>>>,
     /// The scan queue (one worker thread; see `scan.rs`). Set once by [`Core::new`].
     pub(crate) scan: OnceLock<ScanQueue>,
-    /// Serialises engine loads (startup, after a download, after a device change).
+    /// Serialises engine loads (startup, after a download, after a device change, model swap).
     pub(crate) load_lock: Mutex<()>,
     pub(crate) roots: RwLock<RootsCache>,
     /// Roots already allowed in the asset scope, so the host is told once.
@@ -173,8 +189,27 @@ impl Core {
             .map_err(|e| AppError::other(format!("cannot create the data folders: {e}")))?;
         let settings = Settings::load(&cfg.paths.settings());
         let store = Store::open(&cfg.paths.database())?;
-        let models = ModelManager::new(cfg.paths.models())?;
-        let model_id = models.manifest().default_model.clone();
+        let models = match cfg.manifest {
+            Some(manifest) => ModelManager::with_manifest(cfg.paths.models(), manifest),
+            None => ModelManager::new(cfg.paths.models())?,
+        };
+        let (active, init) = init_active_model(&store, models.manifest())?;
+        match init {
+            ActiveInit::Kept => {}
+            ActiveInit::Recorded => tracing::info!(model = %active.id, "active model recorded"),
+            ActiveInit::Switched { from } => tracing::info!(
+                from = %from.id,
+                to = %active.id,
+                "nothing was indexed with the old model; switched to the new one"
+            ),
+            ActiveInit::RevisionChanged { from } => tracing::warn!(
+                model = %active.id,
+                from = %from,
+                to = %active.revision,
+                "the manifest changed a model's revision in place; its vectors cannot be told apart"
+            ),
+        }
+        let model_id = active.id.clone();
         // One cache per process; its own folder, so opening it may wipe `tmp` and eviction may delete files in it.
         let extract = Arc::new(
             ExtractCache::open(cfg.paths.extracted(), settings.cache_limit_bytes())
@@ -192,7 +227,10 @@ impl Core {
             settings: Mutex::new(settings),
             store: Mutex::new(store),
             models,
-            model_id,
+            active: RwLock::new(active),
+            update_dismissed: AtomicBool::new(false),
+            switching: AtomicBool::new(false),
+            paused_roots: Mutex::new(HashSet::new()),
             token: cfg.token,
             volumes: cfg.volumes,
             extract,
@@ -261,6 +299,11 @@ impl Core {
     /// The current settings.
     pub fn settings(&self) -> Settings {
         lock(&self.settings).clone()
+    }
+
+    /// Id of the model the app searches with.
+    pub(crate) fn active_model_id(&self) -> String {
+        read(&self.active).id.clone()
     }
 }
 

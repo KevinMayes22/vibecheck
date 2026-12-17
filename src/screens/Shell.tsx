@@ -6,6 +6,7 @@ import { PlayerBar } from "../player/PlayerBar";
 import { SearchPane } from "../search/SearchPane";
 import { useSearchStore } from "../search-store";
 import { Wordmark } from "../components/Wordmark";
+import { UpdateBanner } from "./UpdateBanner";
 import { formatApproxMb, percent } from "../format";
 import { defaultModel, useAppStore } from "../store";
 import type { View } from "../store";
@@ -120,11 +121,12 @@ export function ModelBanner() {
   );
 }
 
-/** The workspace: the banner and the search pane (VC-17); the library sidebar lives in `Shell` (VC-16). */
+/** The workspace: the banners and the search pane (VC-17); the library sidebar lives in `Shell` (VC-16). */
 export function Workspace() {
   return (
     <Shell current="workspace">
       <ModelBanner />
+      <UpdateBanner />
       <SearchPane />
     </Shell>
   );

@@ -54,6 +54,10 @@ export function mockBindings() {
     startDragOut: vi.fn((_audio: number): Promise<unknown> => Promise.resolve(null)),
     pickFolder: vi.fn((_title: string | null): Promise<unknown> => Promise.resolve(null)),
     checkLocationOnline: vi.fn((_id: number): Promise<unknown> => Promise.resolve({ online: false, volume_label: null })),
+    modelUpdateState: vi.fn((): Promise<unknown> => Promise.resolve(null)),
+    modelUpdateStart: vi.fn((): Promise<unknown> => Promise.resolve(null)),
+    modelUpdateLater: vi.fn((): Promise<unknown> => Promise.resolve(null)),
+    modelUpdateSwitchNow: vi.fn((): Promise<unknown> => Promise.resolve(null)),
   };
   const events = {
     modelStatusChanged: event("model-status-changed"),
@@ -68,6 +72,7 @@ export function mockBindings() {
     rootMissing: event("root-missing"),
     rootUnconfirmed: event("root-unconfirmed"),
     preparePackProgress: event("prepare-pack-progress"),
+    modelUpdateChanged: event("model-update-changed"),
   };
   return { commands, events, listeners };
 }

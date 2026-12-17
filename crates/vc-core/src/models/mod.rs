@@ -167,6 +167,23 @@ impl ModelManager {
         })
     }
 
+    /// Deletes a model's directory with everything in it (the old model after a swap, VC-21). Refused with
+    /// [`ModelsError::Busy`] while a download, verification or import of the model runs in this manager; a file held
+    /// open elsewhere fails it with an I/O error (some files may be gone already; call it again later).
+    /// A directory that does not exist is fine. Never touches the network.
+    pub fn delete_model(&self, id: &str) -> Result<(), ModelsError> {
+        let spec = self.manifest.model(id)?;
+        let guard = self.begin(id)?;
+        let dir = self.root.join(spec.dir_name());
+        let result = match fs::remove_dir_all(&dir) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(ModelsError::io(&dir, e)),
+        };
+        drop(guard);
+        result
+    }
+
     /// Hashes files and settles them into `Ready` or `Corrupt`. With `full == false` only files that have not been
     /// hashed yet are read; with `full == true` every file present is re-hashed.
     pub fn verify(

@@ -62,6 +62,7 @@ impl<R: Runtime> Host for TauriHost<R> {
             AppEvent::ScanQueue(e) => log_emit("scan_queue", e.emit(app)),
             AppEvent::ScanProgress(e) => log_emit("scan_progress", e.emit(app)),
             AppEvent::ScanFinished(e) => log_emit("scan_finished", e.emit(app)),
+            AppEvent::ModelUpdate(e) => log_emit("model_update", e.emit(app)),
         }
     }
 

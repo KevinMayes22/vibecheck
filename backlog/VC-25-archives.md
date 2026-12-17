@@ -1,7 +1,7 @@
 ---
 id: VC-25
 title: Archives: zip + one-level nested zip reading, spool, junk filter, extract cache, grouping rules
-status: review
+status: done
 milestone: M1
 model: claude-opus-5-5
 effort: high
@@ -96,3 +96,4 @@ provide the pure grouping rules (songs, takes, pack, kind) the scanner uses.
   (`Content` for Unreal, `AutoFootStepsPlugin_0.0.5` for Godot); loose non-Ovani `Game Music\<bundle>\<pack>\WAV\`
   gives format folders (`WAV`, `WAVE (Looped)`, `NEW VERSION`) as packs, and `cosmosmusicpack`-style names do not
   count as `... Pack` (one word).
+- 2026-12-17 coordinator: review CHANGES REQUIRED → fix round e022a17 (NBSP panic, vendor pack + ancestor SFX kind, # dropped, cache cleanup, ratio cap). Gates re-run on merged main (255 + 19 + 14). Merged. Owner: cosmetic pack-name edges fixed later.

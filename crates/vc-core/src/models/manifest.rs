@@ -227,6 +227,21 @@ impl Manifest {
                     .host_str()
                     .is_some_and(|h| h == "huggingface.co" || h.ends_with(".huggingface.co"));
             }
+            // The page is opened in the user's browser: only the real Hugging Face site, over https.
+            if let Some(page) = &m.model_page_url {
+                let ok = Url::parse(page).is_ok_and(|u| {
+                    u.scheme() == "https"
+                        && u.host_str() == Some("huggingface.co")
+                        && u.username().is_empty()
+                        && u.password().is_none()
+                });
+                if !ok {
+                    return bad(format!(
+                        "{}: model_page_url must be an https://huggingface.co URL",
+                        m.id
+                    ));
+                }
+            }
             if any_hf && m.model_page_url.is_none() {
                 return bad(format!(
                     "{}: huggingface.co files need model_page_url",

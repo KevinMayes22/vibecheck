@@ -43,6 +43,22 @@ impl Store {
         Ok(())
     }
 
+    /// Forgets every remembered decode failure when the decoder version recorded in `meta` differs from `version`
+    /// (or none was recorded), then records `version`. Returns whether the table was cleared. Called when the store
+    /// opens, with [`crate::audio::DECODER_VERSION`].
+    pub fn sync_decoder_version(&self, version: u32) -> Result<bool> {
+        const KEY: &str = "decoder_version";
+        let current = version.to_string();
+        if self.get_meta(KEY)?.as_deref() == Some(current.as_str()) {
+            return Ok(false);
+        }
+        self.atomic(|s| {
+            s.conn().execute("DELETE FROM decode_failures", [])?;
+            s.set_meta(KEY, &current)
+        })?;
+        Ok(true)
+    }
+
     // ---- stars ------------------------------------------------------------------------------
 
     /// Star a group (idempotent; keeps the original time).

@@ -156,6 +156,19 @@ fn compiled_manifest_is_valid_and_pins_xenova() {
     assert_eq!(at(FileRole::PreprocessorConfig), layout.preprocessor);
 }
 
+/// Release guard: a new release may add models but must keep the entry of every model an existing install can have
+/// active (its vectors are keyed by the model id, and the update flow swaps *from* it). When a model is replaced,
+/// keep the old entry and add its id here.
+#[test]
+fn compiled_manifest_keeps_every_model_an_install_may_have_active() {
+    const EVER_SHIPPED: &[&str] = &["xenova-clap-htsat-unfused"];
+    let m = Manifest::compiled().unwrap();
+    for id in EVER_SHIPPED {
+        assert!(m.model(id).is_ok(), "the manifest dropped model {id}");
+    }
+    assert!(EVER_SHIPPED.contains(&m.default_model.as_str()));
+}
+
 #[test]
 fn manifest_rejects_bad_input() {
     let good: serde_json::Value =
@@ -205,6 +218,27 @@ fn manifest_rejects_bad_input() {
             .map(drop)
             .unwrap_or(()))
         .is_err()
+    );
+    // The model page is opened in a browser: https on huggingface.co only.
+    for page in [
+        "http://huggingface.co/x/y",
+        "https://example.com/x/y",
+        "https://huggingface.co.evil.example/x",
+        "https://huggingface.co@evil.example/x",
+        "https://user:pw@huggingface.co/x",
+        "https://cdn.huggingface.co/x",
+        "file:///C:/Windows/System32/calc.exe",
+        "not a url",
+        "",
+    ] {
+        assert!(
+            mutate(&|v| v["models"][0]["model_page_url"] = json!(page)).is_err(),
+            "{page}"
+        );
+    }
+    assert!(
+        mutate(&|v| v["models"][0]["model_page_url"] = json!("https://huggingface.co/a/b?x=1"))
+            .is_ok()
     );
     // huggingface.co files need a page to send the user to.
     assert!(

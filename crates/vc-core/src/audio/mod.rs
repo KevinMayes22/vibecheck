@@ -40,6 +40,11 @@ pub use tags::{Tags, read_tags};
 pub use wav::{wav_header_len, write_wav_pcm16};
 pub use window::{WindowConfig, WindowSpec, plan_windows};
 
+/// Version of what the decoders accept. Bump it whenever a decoder or format is added, fixed or removed (or the
+/// window/feature step changes what counts as undecodable): the store then forgets its remembered decode failures
+/// (see `Store::sync_decoder_version`), so content that used to fail is tried again.
+pub const DECODER_VERSION: u32 = 1;
+
 /// The sample rate every window is delivered at.
 pub const TARGET_SAMPLE_RATE: u32 = 48_000;
 

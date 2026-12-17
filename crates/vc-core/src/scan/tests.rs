@@ -1192,6 +1192,38 @@ fn a_zip_holding_undecodable_content_twice_is_not_reopened_by_every_rescan() {
 }
 
 #[test]
+fn a_broken_loose_file_is_not_decoded_again_by_a_rescan() {
+    let lib = Lib::new();
+    lib.write("Bad/corrupt.mp3", &clip("corrupt_garbage.mp3"));
+    lib.write("Good/fine.wav", &sine(440.0, 1.0));
+    let first = lib.scan();
+    completed(&first);
+    assert_eq!((first.progress.embedded, first.progress.errors), (1, 1));
+    let s = lib.store();
+    let real = s.list_scan_errors(lib.root).unwrap()[0].error.clone();
+    // Swap the remembered message for a marker: a rescan that reports it did not decode the file again.
+    assert_eq!(
+        s.conn()
+            .execute("UPDATE decode_failures SET error = 'remembered'", [])
+            .unwrap(),
+        1
+    );
+    let again = lib.scan();
+    completed(&again);
+    assert_eq!((again.progress.embedded, again.progress.errors), (0, 1));
+    let errors = s.list_scan_errors(lib.root).unwrap();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].error, "remembered");
+    // A new decoder version forgets the failure: the file is decoded (and fails) again with its real error.
+    assert!(
+        s.sync_decoder_version(crate::audio::DECODER_VERSION + 1)
+            .unwrap()
+    );
+    completed(&lib.scan());
+    assert_eq!(s.list_scan_errors(lib.root).unwrap()[0].error, real);
+}
+
+#[test]
 fn identical_content_twice_in_one_folder_is_skipped_by_a_rescan() {
     let lib = Lib::new();
     let tone = sine(440.0, 1.0);

@@ -228,9 +228,21 @@ impl Manifest {
     }
 }
 
+/// Names Windows refuses as a file or directory name, with or without an extension (`con`, `nul.txt`, `com1`...).
+fn is_windows_reserved(s: &str) -> bool {
+    let stem = s.split('.').next().unwrap_or(s);
+    matches!(stem, "con" | "prn" | "aux" | "nul")
+        || ["com", "lpt"].iter().any(|p| {
+            stem.strip_prefix(p)
+                .is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']))
+        })
+}
+
 fn is_simple_name(s: &str) -> bool {
     !s.is_empty()
         && !s.starts_with('.')
+        && !s.ends_with('.')
+        && !is_windows_reserved(s)
         && s.bytes().all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
         })

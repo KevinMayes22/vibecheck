@@ -1,6 +1,7 @@
 //! Offline fallback: import model files the user already has (a folder in the model layout, a flat folder, or single
-//! files). Every file is hashed while it is copied into `<name>.part`, compared with the manifest, and only then renamed
-//! into place, so a wrong or damaged file never lands in the models directory.
+//! files). Every file is hashed while it is copied into `<name>.import` (never the downloader's `<name>.part`), compared
+//! with the manifest, and only then renamed into place, so a wrong or damaged file never lands in the models directory
+//! and an import cannot destroy a resumable download.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::error::ModelsError;
 use super::manifest::FileSpec;
-use super::state::{CancelToken, Phase, Reporter, copy_hashed, file_path, part_path};
+use super::state::{CancelToken, Phase, Reporter, copy_hashed, file_path, import_path};
 
 /// A file that was found but not accepted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,10 +36,13 @@ pub struct ImportReport {
     pub not_found: Vec<String>,
 }
 
-/// Candidate source files for `spec` among the user's `sources` (files or folders), in preference order.
+/// Candidate source files for `spec` among the user's `sources` (files or folders), in preference order: files by
+/// the expected layout or name first, then single files of exactly the pinned size under any name (a browser may have
+/// saved `audio_model (1).onnx`); the hash decides.
 fn candidates(spec: &FileSpec, sources: &[PathBuf]) -> Vec<PathBuf> {
     let base = spec.path.rsplit('/').next().unwrap_or(&spec.path);
     let mut found = Vec::new();
+    let mut by_size = Vec::new();
     for src in sources {
         if src.is_dir() {
             let layout = file_path(src, spec);
@@ -55,6 +59,16 @@ fn candidates(spec: &FileSpec, sources: &[PathBuf]) -> Vec<PathBuf> {
             && !found.contains(src)
         {
             found.push(src.clone());
+        } else if src.is_file()
+            && fs::metadata(src).is_ok_and(|m| m.len() == spec.size)
+            && !by_size.contains(src)
+        {
+            by_size.push(src.clone());
+        }
+    }
+    for c in by_size {
+        if !found.contains(&c) {
+            found.push(c);
         }
     }
     found
@@ -77,7 +91,7 @@ pub(crate) fn import_file(
     result: &mut ImportReport,
 ) -> Result<Option<String>, ModelsError> {
     let dest = file_path(model_dir, f);
-    let part = part_path(&dest);
+    let tmp = import_path(&dest);
     for cand in candidates(f, sources) {
         if same_file(&cand, &dest) {
             continue;
@@ -97,16 +111,16 @@ pub(crate) fn import_file(
             fs::create_dir_all(parent).map_err(|e| ModelsError::io(parent, e))?;
         }
         report.begin(&f.path, f.size, Phase::Importing, 0, true);
-        let copied = copy_hashed(&cand, &part, cancel, |n| report.tick(n));
+        let copied = copy_hashed(&cand, &tmp, cancel, |n| report.tick(n));
         let (digest, bytes) = match copied {
             Ok(v) => v,
             Err(e) => {
-                let _ = fs::remove_file(&part);
+                let _ = fs::remove_file(&tmp);
                 return Err(e);
             }
         };
         if digest != f.sha256 || bytes != f.size {
-            let _ = fs::remove_file(&part);
+            let _ = fs::remove_file(&tmp);
             result.rejected.push(ImportRejection {
                 file: f.path.clone(),
                 source: cand,
@@ -114,7 +128,7 @@ pub(crate) fn import_file(
             });
             continue;
         }
-        fs::rename(&part, &dest).map_err(|e| ModelsError::io(&dest, e))?;
+        fs::rename(&tmp, &dest).map_err(|e| ModelsError::io(&dest, e))?;
         report.end_file();
         return Ok(Some(digest));
     }

@@ -40,9 +40,13 @@ pub enum ModelsError {
         /// URL without query or fragment.
         url: String,
     },
-    /// Connecting, redirects or reading the body failed.
+    /// Connecting or reading the body failed (retried). The message never contains a URL query.
     #[error("network error: {0}")]
     Network(String),
+    /// The URL or a redirect broke the download policy (non-https, redirect loop, unusable redirect target). Not
+    /// retried: asking again would get the same answer.
+    #[error("refused: {0}")]
+    Refused(String),
     /// The file is not the size the manifest pins.
     #[error("{path}: expected {expected} bytes, got {actual}")]
     SizeMismatch {

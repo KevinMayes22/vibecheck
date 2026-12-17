@@ -5,8 +5,8 @@
 //!
 //! [`ModelManager::download_missing`]: super::ModelManager::download_missing
 
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ use reqwest::redirect::Policy;
 
 use super::error::ModelsError;
 use super::manifest::{FileSpec, ModelSpec};
-use super::state::{CancelToken, Phase, Reporter, file_len, part_path, sha256_file};
+use super::state::{CancelToken, Phase, Reporter, file_len, part_path, sha256_reader};
 use super::token::Secret;
 
 /// Network behaviour. The defaults are what the app uses; tests point them at a local server.
@@ -38,7 +38,8 @@ pub struct HttpConfig {
     pub retries: u32,
     /// Base delay between retries (multiplied by the attempt number).
     pub retry_delay: Duration,
-    /// Hosts that may receive the HF token (the host itself and its subdomains).
+    /// Hosts that may receive the HF token (the host itself and its subdomains, on any port: the port is not part of
+    /// the check, so list only hosts you would trust on every port).
     pub token_hosts: Vec<String>,
     /// Refuse non-https URLs (including redirects to them) and never send the token over plain http.
     pub require_https: bool,
@@ -87,7 +88,7 @@ impl HttpConfig {
             .connect_timeout(self.connect_timeout)
             .timeout(self.io_timeout)
             .build()
-            .map_err(|e| ModelsError::Network(describe(&e)))
+            .map_err(|e| ModelsError::Network(describe(&e.without_url(), None)))
     }
 }
 
@@ -117,8 +118,6 @@ impl<'a> Fetcher<'a> {
 /// A response plus how we got it.
 struct Fetched {
     resp: Response,
-    /// Number of redirects followed.
-    hops: usize,
     /// URL that produced `resp`.
     url: Url,
     token_sent: bool,
@@ -128,6 +127,11 @@ struct Fetched {
 enum Step {
     /// The partial file is unusable (server ignored/misreported the range): delete it and start over.
     Restart,
+    /// A resumed file failed its hash and was deleted: fetch the whole file again (this happens at most once, as the
+    /// next attempt starts without a partial file).
+    BadPartial,
+    /// The data was bad: delete the partial file and fail with this error.
+    Discard(ModelsError),
     Fail(ModelsError),
 }
 
@@ -141,11 +145,12 @@ impl Fetcher<'_> {
     /// GET `start` with an optional `Range: bytes=from-`, following redirects manually. The `Authorization` header is
     /// built per hop and only for token hosts; `Range` is kept on every hop.
     fn get(&self, start: &str, from: u64) -> Result<Fetched, ModelsError> {
-        let mut url = Url::parse(start).map_err(|e| ModelsError::Network(e.to_string()))?;
-        for hops in 0..=self.cfg.max_redirects {
+        let mut url =
+            Url::parse(start).map_err(|e| ModelsError::Refused(format!("bad URL: {e}")))?;
+        for _ in 0..=self.cfg.max_redirects {
             self.cancel.check()?;
             if self.cfg.require_https && url.scheme() != "https" {
-                return Err(ModelsError::Network(format!(
+                return Err(ModelsError::Refused(format!(
                     "refusing non-https URL for {}",
                     redact(&url)
                 )));
@@ -165,7 +170,9 @@ impl Fetcher<'_> {
                 req = req.header(AUTHORIZATION, v);
                 token_sent = true;
             }
-            let resp = req.send().map_err(|e| ModelsError::Network(describe(&e)))?;
+            let resp = req
+                .send()
+                .map_err(|e| ModelsError::Network(describe(&e.without_url(), Some(&url))))?;
             let status = resp.status();
             if !matches!(
                 status,
@@ -177,7 +184,6 @@ impl Fetcher<'_> {
             ) {
                 return Ok(Fetched {
                     resp,
-                    hops,
                     url,
                     token_sent,
                 });
@@ -187,16 +193,16 @@ impl Fetcher<'_> {
                 .get(LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| {
-                    ModelsError::Network(format!("redirect without Location from {}", redact(&url)))
+                    ModelsError::Refused(format!("redirect without Location from {}", redact(&url)))
                 })?;
             url = url
                 .join(location)
-                .map_err(|e| ModelsError::Network(format!("bad redirect target: {e}")))?;
+                .map_err(|e| ModelsError::Refused(format!("bad redirect target: {e}")))?;
             if !matches!(url.scheme(), "http" | "https") {
-                return Err(ModelsError::Network("redirect to a non-http URL".into()));
+                return Err(ModelsError::Refused("redirect to a non-http URL".into()));
             }
         }
-        Err(ModelsError::Network(format!(
+        Err(ModelsError::Refused(format!(
             "more than {} redirects",
             self.cfg.max_redirects
         )))
@@ -213,8 +219,24 @@ impl Fetcher<'_> {
         let part = part_path(dest);
         let mut attempt = 0u32;
         loop {
-            match self.try_download(model, f, dest, &part, report) {
+            let before = file_len(&part);
+            let outcome = self.try_download(model, f, dest, &part, report);
+            // An attempt that failed before any byte arrived must not leave an empty `.part` behind. A busy file
+            // belongs to someone else and is not touched.
+            if !matches!(outcome, Ok(()) | Err(Step::Fail(ModelsError::Busy { .. })))
+                && file_len(&part) == 0
+            {
+                let _ = fs::remove_file(&part);
+            }
+            // The retry budget is for attempts that get nowhere: a drop after the partial file grew starts it afresh.
+            if matches!(outcome, Err(Step::Fail(_))) && file_len(&part) > before {
+                attempt = 0;
+            }
+            match outcome {
                 Ok(()) => return Ok(()),
+                // The bad partial file is already gone; the next attempt downloads everything.
+                Err(Step::BadPartial) => {}
+                Err(Step::Discard(e)) => return Err(e),
                 Err(Step::Restart) if attempt < self.cfg.retries => {
                     let _ = fs::remove_file(&part);
                     attempt += 1;
@@ -257,23 +279,62 @@ impl Fetcher<'_> {
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|e| ModelsError::io(parent, e))?;
         }
-        let mut have = file_len(part);
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(part)
+            .map_err(|e| ModelsError::io(part, e))?;
+        // The lock lives as long as the handle: another process (or manager) working on the same `.part` gets `Busy`.
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(ModelsError::Busy {
+                    model_id: model.id.clone(),
+                }
+                .into());
+            }
+            Err(TryLockError::Error(e)) => return Err(ModelsError::io(part, e).into()),
+        }
+        let mut have = file.metadata().map_err(|e| ModelsError::io(part, e))?.len();
         if have > f.size {
-            fs::remove_file(part).map_err(|e| ModelsError::io(part, e))?;
+            file.set_len(0).map_err(|e| ModelsError::io(part, e))?;
             have = 0;
         }
         report.begin(&f.path, f.size, Phase::Downloading, have, true);
+        // Whether the bytes being verified include ones left by an earlier attempt.
+        let mut reused = have > 0;
         if have < f.size {
-            have = self.fetch_body(model, f, part, have, report)?;
+            match self.fetch_body(model, f, part, &mut file, have, report) {
+                Ok((n, appended)) => {
+                    have = n;
+                    reused = appended;
+                }
+                Err(Step::Discard(e)) => {
+                    drop(file);
+                    let _ = fs::remove_file(part);
+                    return Err(Step::Fail(e));
+                }
+                Err(other) => return Err(other),
+            }
         }
         if have != f.size {
             return Err(ModelsError::Network("the download ended early".into()).into());
         }
 
         report.begin(&f.path, f.size, Phase::Verifying, 0, false);
-        let digest = sha256_file(part, self.cancel, |n| report.tick(n))?;
+        // Hash through the locking handle: on Windows another handle could not read a locked file.
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| ModelsError::io(part, e))?;
+        let digest = sha256_reader(&mut file, part, self.cancel, |n| report.tick(n))?;
+        drop(file);
         if digest != f.sha256 {
             let _ = fs::remove_file(part);
+            if reused {
+                // Possibly just a damaged partial file from an earlier run: fetch the whole file once.
+                return Err(Step::BadPartial);
+            }
             return Err(ModelsError::HashMismatch {
                 path: f.path.clone(),
                 expected: f.sha256.clone(),
@@ -285,15 +346,18 @@ impl Fetcher<'_> {
         Ok(())
     }
 
-    /// Requests the missing tail of `f` and appends it to `part`; returns the new length of `part`.
+    /// Requests the missing tail of `f` and appends it to `out` (the locked `.part` handle). Returns the new length
+    /// and whether bytes from before this call were kept (a successful resume).
     fn fetch_body(
         &self,
         model: &ModelSpec,
         f: &FileSpec,
         part: &Path,
+        out: &mut File,
         mut have: u64,
         report: &mut Reporter<'_>,
-    ) -> Result<u64, Step> {
+    ) -> Result<(u64, bool), Step> {
+        let part_err = |e| ModelsError::io(part, e);
         let fetched = self.get(&f.url, have)?;
         let status = fetched.resp.status();
         let append = match status.as_u16() {
@@ -326,13 +390,13 @@ impl Fetcher<'_> {
                 have = 0;
                 false
             }
-            401 | 403 if fetched.hops == 0 && self.cfg.is_token_host(&fetched.url) => {
+            401 | 403 if self.cfg.is_token_host(&fetched.url) => {
                 return Err(ModelsError::NeedsTermsOrToken {
                     model_id: model.id.clone(),
                     model_page_url: model
                         .model_page_url
                         .clone()
-                        .unwrap_or_else(|| f.url.clone()),
+                        .unwrap_or_else(|| redact_str(&f.url)),
                     token_sent: fetched.token_sent,
                 }
                 .into());
@@ -347,41 +411,37 @@ impl Fetcher<'_> {
             }
         };
 
-        let mut out = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .append(append)
-            .truncate(!append)
-            .open(part)
-            .map_err(|e| ModelsError::io(part, e))?;
+        if append {
+            out.seek(SeekFrom::End(0)).map_err(part_err)?;
+        } else {
+            out.set_len(0).map_err(part_err)?;
+            out.seek(SeekFrom::Start(0)).map_err(part_err)?;
+        }
         report.begin(&f.path, f.size, Phase::Downloading, have, true);
+        let url = fetched.url;
         let mut body = fetched.resp;
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             self.cancel.check()?;
             let n = body
                 .read(&mut buf)
-                .map_err(|e| ModelsError::Network(describe(&e)))?;
+                .map_err(|e| ModelsError::Network(describe(&e, Some(&url))))?;
             if n == 0 {
                 break;
             }
             if have + n as u64 > f.size {
-                drop(out);
-                let _ = fs::remove_file(part);
-                return Err(ModelsError::SizeMismatch {
+                return Err(Step::Discard(ModelsError::SizeMismatch {
                     path: f.path.clone(),
                     expected: f.size,
                     actual: have + n as u64,
-                }
-                .into());
+                }));
             }
-            out.write_all(&buf[..n])
-                .map_err(|e| ModelsError::io(part, e))?;
+            out.write_all(&buf[..n]).map_err(part_err)?;
             have += n as u64;
             report.tick(have);
         }
-        out.sync_all().map_err(|e| ModelsError::io(part, e))?;
-        Ok(have)
+        out.sync_all().map_err(part_err)?;
+        Ok((have, append))
     }
 }
 
@@ -415,8 +475,16 @@ pub(crate) fn redact(url: &Url) -> String {
     u.to_string()
 }
 
-/// The error and its causes on one line, without the URL (which may carry a signed query).
-fn describe(e: &dyn std::error::Error) -> String {
+/// [`redact`] for a URL that is only available as text (an unparsable one is dropped entirely).
+fn redact_str(url: &str) -> String {
+    Url::parse(url).map_or_else(|_| "<invalid URL>".to_owned(), |u| redact(&u))
+}
+
+/// The error and its causes on one line. Callers pass reqwest errors through `without_url()` first; `url` (the
+/// request the error belongs to) is additionally scrubbed from the text, because an error that reaches us wrapped
+/// (for example the `io::Error` of a body read) can still carry the full URL, and signed URLs carry secrets in the
+/// query.
+fn describe(e: &dyn std::error::Error, url: Option<&Url>) -> String {
     let mut s = e.to_string();
     let mut src = e.source();
     while let Some(c) = src {
@@ -424,7 +492,10 @@ fn describe(e: &dyn std::error::Error) -> String {
         s.push_str(&c.to_string());
         src = c.source();
     }
-    s
+    match url {
+        Some(u) => s.replace(u.as_str(), &redact(u)),
+        None => s,
+    }
 }
 
 #[cfg(test)]

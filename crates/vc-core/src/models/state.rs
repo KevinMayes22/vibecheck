@@ -370,6 +370,13 @@ pub(crate) fn part_path(dest: &Path) -> PathBuf {
     dest.with_file_name(name)
 }
 
+/// Scratch file of an import: never the downloader's `.part`, so an import cannot clobber a resumable download.
+pub(crate) fn import_path(dest: &Path) -> PathBuf {
+    let mut name = dest.file_name().unwrap_or_default().to_os_string();
+    name.push(".import");
+    dest.with_file_name(name)
+}
+
 pub(crate) fn file_len(path: &Path) -> u64 {
     fs::metadata(path).map_or(0, |m| m.len())
 }
@@ -386,9 +393,19 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 pub(crate) fn sha256_file(
     path: &Path,
     cancel: &CancelToken,
-    mut on_bytes: impl FnMut(u64),
+    on_bytes: impl FnMut(u64),
 ) -> Result<String, ModelsError> {
     let mut f = File::open(path).map_err(|e| ModelsError::io(path, e))?;
+    sha256_reader(&mut f, path, cancel, on_bytes)
+}
+
+/// SHA-256 of what is left to read in `f` (`path` is only for error messages).
+pub(crate) fn sha256_reader(
+    f: &mut File,
+    path: &Path,
+    cancel: &CancelToken,
+    mut on_bytes: impl FnMut(u64),
+) -> Result<String, ModelsError> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     let mut done = 0u64;

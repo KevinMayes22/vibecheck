@@ -1,15 +1,15 @@
 //! Downloader, manifest and import tests. Network tests run against `test_server` on 127.0.0.1 only.
 
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use super::state::{file_path, hex, part_path};
+use super::state::{file_path, hex, import_path, part_path};
 use super::test_server::{Reply, Req, TestServer};
 use super::*;
 use crate::model::ModelFiles;
@@ -58,10 +58,15 @@ fn sha(b: &[u8]) -> String {
 
 /// Manifest whose file URLs are `<base>/m/<path>`.
 fn manifest_json(base: &str) -> String {
+    manifest_json_with(base, "")
+}
+
+/// Like [`manifest_json`] with `suffix` (for example a signed query) appended to every URL.
+fn manifest_json_with(base: &str, suffix: &str) -> String {
     let files: Vec<_> = bodies()
         .into_iter()
         .map(|(role, path, body)| {
-            json!({"role": role, "path": path, "url": format!("{base}/m/{path}"),
+            json!({"role": role, "path": path, "url": format!("{base}/m/{path}{suffix}"),
                    "sha256": sha(&body), "size": body.len()})
         })
         .collect();
@@ -115,7 +120,7 @@ fn leftovers(dir: &Path) -> Vec<String> {
             let p = e.path();
             if p.is_dir() {
                 stack.push(p);
-            } else if p.extension().is_some_and(|x| x == "part") {
+            } else if p.extension().is_some_and(|x| x == "part" || x == "import") {
                 out.push(p.display().to_string());
             }
         }
@@ -175,6 +180,21 @@ fn manifest_rejects_bad_input() {
     assert!(mutate(&|v| v["models"][0]["files"][1]["role"] = json!("audio_encoder")).is_err());
     assert!(mutate(&|v| v["models"][0]["id"] = json!("Bad Id")).is_err());
     assert!(mutate(&|v| v["models"][0]["dir"] = json!("..")).is_err());
+    // Names Windows cannot create, with or without an extension; look-alikes are fine.
+    for reserved in [
+        "nul", "con", "aux", "prn", "com1", "lpt9", "con.d", "nul.txt", "ends.",
+    ] {
+        assert!(
+            mutate(&|v| v["models"][0]["dir"] = json!(reserved)).is_err(),
+            "{reserved}"
+        );
+    }
+    for fine in ["com10", "console", "com0", "lpt", "nulled.v1"] {
+        assert!(
+            mutate(&|v| v["models"][0]["dir"] = json!(fine)).is_ok(),
+            "{fine}"
+        );
+    }
     assert!(mutate(&|v| v["default_model"] = json!("nope")).is_err());
     assert!(mutate(&|v| v["schema"] = json!(2)).is_err());
     assert!(
@@ -751,7 +771,7 @@ fn redirect_loops_and_non_https_redirects_are_refused() {
     let mgr = manager(tmp.path(), &server.base());
     let err = download(&mgr, None).unwrap_err();
     assert!(
-        matches!(&err, ModelsError::Network(m) if m.contains("redirects")),
+        matches!(&err, ModelsError::Refused(m) if m.contains("redirects")),
         "{err:?}"
     );
 
@@ -765,7 +785,7 @@ fn redirect_loops_and_non_https_redirects_are_refused() {
         });
     let err = download(&mgr, None).unwrap_err();
     assert!(
-        matches!(&err, ModelsError::Network(m) if m.contains("non-https")),
+        matches!(&err, ModelsError::Refused(m) if m.contains("non-https")),
         "{err:?}"
     );
     assert!(server.requests().is_empty());
@@ -799,6 +819,7 @@ fn credential_manager_round_trip() {
     let t = Secret::new("hf_roundtrip_value").unwrap();
     store.set(&t).unwrap();
     assert_eq!(store.get().unwrap(), Some(t));
+    assert_eq!(store.persistence().as_deref(), Some("Local"));
     store.clear().unwrap();
     assert!(store.get().unwrap().is_none());
 }
@@ -946,3 +967,339 @@ fn imported_model_is_hashed_once_and_then_ready() {
 }
 
 use std::sync::Mutex;
+
+// --- review fixes (round 1) -------------------------------------------------------------------------------------------
+
+const SIG: &str = "SUPERSECRETSIGNATURE";
+
+fn manager_with(root: &Path, base: &str, suffix: &str, cfg: HttpConfig) -> ModelManager {
+    let manifest = Manifest::parse_with(&manifest_json_with(base, suffix), true).unwrap();
+    ModelManager::with_manifest(root, manifest).with_http(cfg)
+}
+
+/// Like [`plain`] but ignores a query string on the request path.
+fn plain_q(req: &Req, i: usize) -> Reply {
+    let mut r = req.clone();
+    r.path = req.path.split('?').next().unwrap_or("").to_owned();
+    plain(&r, i)
+}
+
+fn audio_requests(server: &TestServer) -> Vec<Req> {
+    server
+        .requests()
+        .into_iter()
+        .filter(|r| r.path.contains(AUDIO))
+        .collect()
+}
+
+type Handler = Box<dyn Fn(&Req, usize) -> Reply + Send + Sync>;
+
+#[test]
+fn signed_url_queries_never_appear_in_errors() {
+    let suffix = format!("?X-Amz-Signature={SIG}");
+    let cfg = HttpConfig {
+        retries: 0,
+        ..test_http()
+    };
+    let check = |err: &ModelsError, what: &str| {
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(!text.contains(SIG), "{what}: {text}");
+            assert!(!text.contains("X-Amz"), "{what}: {text}");
+        }
+    };
+
+    // Connection refused: nothing listens on the port any more.
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://127.0.0.1:{}", l.local_addr().unwrap().port())
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = manager_with(tmp.path(), &closed, &suffix, cfg.clone());
+    let err = download(&mgr, None).unwrap_err();
+    assert!(matches!(err, ModelsError::Network(_)), "{err:?}");
+    check(&err, "connect");
+
+    // Connection cut in the middle of the body.
+    let server = TestServer::start(|req, i| plain_q(req, i).cut(1_000));
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = manager_with(tmp.path(), &server.base(), &suffix, cfg.clone());
+    let err = download(&mgr, None).unwrap_err();
+    assert!(matches!(err, ModelsError::Network(_)), "{err:?}");
+    check(&err, "cut body");
+
+    // HTTP error, redirect loop and a redirect to an unusable target.
+    let handlers: Vec<(&str, Handler)> = vec![
+        ("500", Box::new(|_, _| Reply::status(500))),
+        ("loop", Box::new(|req, _| Reply::redirect(&req.path))),
+        (
+            "ftp",
+            Box::new(|_, _| Reply::redirect("ftp://x.example/a?sig=1")),
+        ),
+    ];
+    for (what, handler) in handlers {
+        let server = TestServer::start(handler);
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = manager_with(tmp.path(), &server.base(), &suffix, cfg.clone());
+        let err = download(&mgr, None).unwrap_err();
+        check(&err, what);
+    }
+
+    // Terms page fallback when the manifest has no model page.
+    let server = TestServer::start(|_, _| Reply::status(403));
+    let mut v: serde_json::Value =
+        serde_json::from_str(&manifest_json_with(&server.base(), &suffix)).unwrap();
+    v["models"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("model_page_url");
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = ModelManager::with_manifest(
+        tmp.path(),
+        Manifest::parse_with(&v.to_string(), true).unwrap(),
+    )
+    .with_http(cfg);
+    let err = download(&mgr, None).unwrap_err();
+    assert!(
+        matches!(err, ModelsError::NeedsTermsOrToken { .. }),
+        "{err:?}"
+    );
+    check(&err, "terms fallback");
+}
+
+#[test]
+fn retry_budget_resets_while_the_partial_file_grows() {
+    // Six drops (more than the three retries), each after 40 kB of new data: still completes.
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = Arc::clone(&hits);
+    let server = TestServer::start(move |req, i| {
+        let reply = plain(req, i);
+        if req.path.ends_with(AUDIO) && h.fetch_add(1, Ordering::SeqCst) < 6 {
+            return reply.cut(40_000);
+        }
+        reply
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = manager(tmp.path(), &server.base());
+    assert!(download(&mgr, None).unwrap().is_ready());
+    assert_files_equal_bodies(&mgr.model_dir(ID).unwrap());
+    assert_eq!(audio_requests(&server).len(), 7);
+
+    // Without any progress the budget still runs out: 1 try + 3 retries.
+    let server = TestServer::start(|req, i| plain(req, i).cut(0));
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = manager(tmp.path(), &server.base());
+    let err = download(&mgr, None).unwrap_err();
+    assert!(matches!(err, ModelsError::Network(_)), "{err:?}");
+    assert_eq!(audio_requests(&server).len(), 4);
+}
+
+#[test]
+fn policy_refusals_are_not_retried() {
+    let cfg = HttpConfig {
+        retry_delay: Duration::from_secs(30),
+        max_redirects: 2,
+        ..test_http()
+    };
+    let started = Instant::now();
+
+    let server = TestServer::start(|req, _| Reply::redirect(&req.path));
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = manager_with(tmp.path(), &server.base(), "", cfg.clone());
+    let err = download(&mgr, None).unwrap_err();
+    assert!(matches!(err, ModelsError::Refused(_)), "{err:?}");
+    assert_eq!(server.requests().len(), 3, "one attempt: 1 + 2 redirects");
+
+    let server = TestServer::start(|_, _| Reply::redirect("ftp://example.com/x"));
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = manager_with(tmp.path(), &server.base(), "", cfg.clone());
+    let err = download(&mgr, None).unwrap_err();
+    assert!(matches!(err, ModelsError::Refused(_)), "{err:?}");
+    assert_eq!(server.requests().len(), 1);
+
+    let server = TestServer::start(|_, _| Reply::status(302));
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = manager_with(tmp.path(), &server.base(), "", cfg);
+    let err = download(&mgr, None).unwrap_err();
+    assert!(
+        matches!(err, ModelsError::Refused(_)),
+        "no Location: {err:?}"
+    );
+    assert_eq!(server.requests().len(), 1);
+
+    let server = TestServer::start(plain);
+    let tmp = tempfile::tempdir().unwrap();
+    let prod = HttpConfig {
+        retry_delay: Duration::from_secs(30),
+        ..HttpConfig::default()
+    };
+    let mgr = manager_with(tmp.path(), &server.base(), "", prod);
+    let err = download(&mgr, None).unwrap_err();
+    assert!(matches!(err, ModelsError::Refused(_)), "{err:?}");
+    assert!(server.requests().is_empty());
+
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "a refusal must not sleep before retrying"
+    );
+}
+
+#[test]
+fn a_bad_resumed_partial_file_is_refetched_not_reported() {
+    // Garbage prefix: resumed with a Range request, fails the hash, then fetched whole.
+    let server = TestServer::start(plain);
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = manager(tmp.path(), &server.base());
+    let dir = mgr.model_dir(ID).unwrap();
+    fs::create_dir_all(dir.join("onnx")).unwrap();
+    fs::write(part_path(&dir.join(AUDIO)), bytes(98, 50_000)).unwrap();
+    assert!(download(&mgr, None).unwrap().is_ready());
+    assert_files_equal_bodies(&dir);
+    let audio = audio_requests(&server);
+    assert_eq!(audio.len(), 2);
+    assert_eq!(
+        audio[0].headers.get("range").map(String::as_str),
+        Some("bytes=50000-")
+    );
+    assert!(!audio[1].headers.contains_key("range"));
+    assert!(leftovers(&dir).is_empty());
+
+    // Complete but wrong partial file: no resume request is possible, the whole file is fetched.
+    let server = TestServer::start(plain);
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = manager(tmp.path(), &server.base());
+    let dir = mgr.model_dir(ID).unwrap();
+    fs::create_dir_all(dir.join("onnx")).unwrap();
+    fs::write(part_path(&dir.join(AUDIO)), bytes(98, 300_000)).unwrap();
+    assert!(download(&mgr, None).unwrap().is_ready());
+    assert_files_equal_bodies(&dir);
+    let audio = audio_requests(&server);
+    assert_eq!(audio.len(), 1);
+    assert!(!audio[0].headers.contains_key("range"));
+
+    // A server that really serves wrong bytes: after the one re-fetch the mismatch is reported.
+    let server = TestServer::start(|req, i| {
+        if req.path.ends_with(AUDIO) {
+            Reply::ranged(req, &bytes(99, 300_000))
+        } else {
+            plain(req, i)
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = manager(tmp.path(), &server.base());
+    let dir = mgr.model_dir(ID).unwrap();
+    fs::create_dir_all(dir.join("onnx")).unwrap();
+    fs::write(part_path(&dir.join(AUDIO)), bytes(98, 50_000)).unwrap();
+    let err = download(&mgr, None).unwrap_err();
+    assert!(matches!(err, ModelsError::HashMismatch { .. }), "{err:?}");
+    assert_eq!(audio_requests(&server).len(), 2);
+    assert!(leftovers(&dir).is_empty());
+}
+
+#[test]
+fn a_locked_partial_file_means_busy() {
+    let server = TestServer::start(plain);
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = manager(tmp.path(), &server.base());
+    let dir = mgr.model_dir(ID).unwrap();
+    fs::create_dir_all(dir.join("onnx")).unwrap();
+    let part = part_path(&dir.join(AUDIO));
+    // Another process (here: another handle) is downloading into this file.
+    let held = File::create(&part).unwrap();
+    held.lock().unwrap();
+    let err = download(&mgr, None).unwrap_err();
+    assert!(
+        matches!(&err, ModelsError::Busy { model_id } if model_id == ID),
+        "{err:?}"
+    );
+    assert!(part.exists(), "the other download's file is left alone");
+    assert!(audio_requests(&server).is_empty());
+
+    drop(held);
+    assert!(download(&mgr, None).unwrap().is_ready());
+    assert_files_equal_bodies(&dir);
+}
+
+#[test]
+fn a_403_after_a_same_host_redirect_still_needs_terms_or_a_token() {
+    let server = TestServer::start(|req, _| {
+        if req.path.starts_with("/m/") {
+            Reply::redirect("/gate/x")
+        } else {
+            Reply::status(403)
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = manager(tmp.path(), &server.base());
+    let token = Secret::new(TOKEN).unwrap();
+    let err = download(&mgr, Some(&token)).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            ModelsError::NeedsTermsOrToken {
+                token_sent: true,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn a_failed_import_leaves_a_resumable_download_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = manager(&tmp.path().join("models"), "http://127.0.0.1:9");
+    let dir = mgr.model_dir(ID).unwrap();
+    fs::create_dir_all(dir.join("onnx")).unwrap();
+    let part = part_path(&dir.join(AUDIO));
+    let partial = body_of(AUDIO)[..10_000].to_vec();
+    fs::write(&part, &partial).unwrap();
+
+    // Right size, wrong content: rejected.
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("audio_model.onnx"), bytes(77, 300_000)).unwrap();
+    let (report, _) = import(&mgr, std::slice::from_ref(&src));
+    assert_eq!(report.rejected.len(), 1);
+    assert_eq!(fs::read(&part).unwrap(), partial);
+    assert!(!import_path(&dir.join(AUDIO)).exists());
+
+    // Cancelled import.
+    write_layout(&src);
+    let cancel = CancelToken::new();
+    let c = cancel.clone();
+    let err = mgr
+        .import(ID, &[src], &cancel, &mut |_| c.cancel())
+        .unwrap_err();
+    assert!(matches!(err, ModelsError::Cancelled));
+    assert_eq!(fs::read(&part).unwrap(), partial);
+    assert!(!import_path(&dir.join(AUDIO)).exists());
+}
+
+#[test]
+fn single_files_are_matched_by_size_and_hash_when_the_name_differs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("downloads");
+    fs::create_dir_all(&src).unwrap();
+    let audio = src.join("audio_model (1).onnx");
+    let text = src.join("text.onnx.download");
+    let unrelated = src.join("notes.txt");
+    fs::write(&audio, body_of(AUDIO)).unwrap();
+    fs::write(&text, body_of(TEXT)).unwrap();
+    fs::write(&unrelated, b"not a model").unwrap();
+    let mgr = manager(&tmp.path().join("models"), "http://127.0.0.1:9");
+    let (report, st) = import(&mgr, &[audio, text, unrelated]);
+    assert_eq!(report.imported, vec![AUDIO.to_owned(), TEXT.to_owned()]);
+    assert_eq!(
+        report.not_found,
+        vec![TOKENIZER.to_owned(), PREPROC.to_owned()]
+    );
+    assert!(report.rejected.is_empty());
+    assert_eq!(st.state, FileState::Missing);
+
+    // A same-size file with other content is still refused by the hash.
+    let fake = src.join("whatever.bin");
+    fs::write(&fake, bytes(5, 2_000)).unwrap();
+    let (report, _) = import(&mgr, &[fake]);
+    assert_eq!(report.rejected.len(), 1);
+    assert!(!mgr.model_dir(ID).unwrap().join(TOKENIZER).exists());
+}

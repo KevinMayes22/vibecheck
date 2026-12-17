@@ -10,7 +10,7 @@
 //! * Everything here is blocking and `Send + Sync`; the app runs it on a worker thread and forwards [`Progress`]
 //!   to the UI. [`CancelToken`] stops it between chunks; interrupted downloads keep their `.part` file and resume.
 //! * The token ([`Secret`], [`TokenStore`]) lives in Windows Credential Manager only. It is sent as `Bearer` solely to
-//!   `huggingface.co` (and subdomains) over https. Redirects are followed by hand, so it is dropped the moment a
+//!   `huggingface.co` (and subdomains, on any port) over https. Redirects are followed by hand, so it is dropped the moment a
 //!   redirect leaves those hosts (HF redirects LFS files to `*.hf.co` CDNs, which need no token).
 
 mod download;
@@ -223,7 +223,10 @@ impl ModelManager {
     ///
     /// Errors: [`ModelsError::NeedsTermsOrToken`] on a 401/403 from huggingface.co, [`ModelsError::Cancelled`] (the
     /// partial file is kept), [`ModelsError::HashMismatch`]/[`ModelsError::SizeMismatch`] for bad data (the partial file
-    /// is discarded), [`ModelsError::Busy`] if this model is already being worked on.
+    /// is discarded; a resumed partial file that fails its hash is deleted and the file fetched once more),
+    /// [`ModelsError::Refused`] for a non-https URL or an unusable/looping redirect (never retried),
+    /// [`ModelsError::Busy`] if this model is already being worked on, here or by another process holding the `.part`
+    /// file's lock.
     pub fn download_missing(
         &self,
         id: &str,

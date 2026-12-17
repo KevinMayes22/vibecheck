@@ -68,7 +68,14 @@ impl CredentialManagerStore {
     pub fn with_names(service: &str, user: &str) -> Result<Self, ModelsError> {
         let store: std::sync::Arc<keyring_core::CredentialStore> =
             windows_native_keyring_store::Store::new().map_err(token_err)?;
-        let entry = keyring_core::Entry::new_in_store(&store, service, user).map_err(token_err)?;
+        // `Local` keeps the token on this machine; the store's default (`Enterprise`) can roam with a domain profile.
+        let entry = keyring_core::Entry::new_in_store_with_modifiers(
+            &store,
+            service,
+            user,
+            &std::collections::HashMap::from([("persistence", "Local")]),
+        )
+        .map_err(token_err)?;
         Ok(Self { entry })
     }
 
@@ -78,6 +85,14 @@ impl CredentialManagerStore {
         Err(ModelsError::Token(
             "no credential store on this platform".into(),
         ))
+    }
+}
+
+#[cfg(all(test, windows))]
+impl CredentialManagerStore {
+    /// The `persistence` attribute of the stored credential (`Local`, `Enterprise` or `Session`).
+    pub(crate) fn persistence(&self) -> Option<String> {
+        self.entry.get_attributes().ok()?.remove("persistence")
     }
 }
 

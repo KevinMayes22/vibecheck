@@ -1,7 +1,7 @@
 ---
 id: VC-08
 title: Search engine: matrix, max-sim, result rows (songs/take groups), more-like-this, filters, relative %
-status: todo
+status: review
 milestone: M1
 model: claude-opus-5-5
 effort: medium
@@ -38,3 +38,30 @@ Fast, correct ranking over all window vectors in RAM, returning one row per song
 - 2026-12-16 coordinator: owner approved VC-14 splice-strip player timeline → search must also return a **per-window match score for the playing track** (every stored window: start_sec + score for the current query), cheap since all window vectors are stored. Expose it as an API VC-13/VC-18 can call for the now-playing track.
 - 2026-12-16 coordinator (VC-14 review M1): per-window score contract for the splice strip — return, for the playing track and current query, every stored window as `{start_sec, len_sec, s}` where `s` ∈ [0,1] is computed in Rust (min-max against the same result-set range as Vibe Match, clamped) plus raw cosine. React only maps s → height/ink. Windows follow VC-06's windowing (cap 24 evenly spread ⇒ non-contiguous; ≤15 s ⇒ one window; partial tail).
 - 2026-12-16 coordinator (VC-04): query = TextEncoder::embed(&[apply_template(DEFAULT_QUERY_TEMPLATE, q)]); rows are L2-normalised; > 512 tokens → TextTooLong (VC-04 follow-up adds a char-length cap).
+- 2026-12-17 builder (Opus 5.5): implemented `vc-core::search` (`mod.rs` API + ranking, `matrix.rs` f16 matrix, `catalog.rs`
+  row metadata). Matrix = `store::load_embedding_matrix` taken over in place (no copy when each audio's rows are contiguous
+  in window order, else regrouped), one contiguous span per audio; scoring converts 32-row blocks f16->f32 (half, F16C at
+  runtime) and dots on all cores (`std::thread::scope`, no new deps). Incremental: `set_vectors` (append + tombstone, no I/O),
+  `refresh_audio` / `refresh_groups` / `reload_catalog` (catalog), `remove_audio`, `apply_gc(GcReport)` incl.
+  `demoted_group_ids`; in-place compaction once dead rows >= 4096 and >= 1/4.
+- 2026-12-17 builder: rows = groups; only `embedded` members with vectors rank (song -> Main only, takes -> best take,
+  reported via `audio_id`/`label`/`members[].is_best`); audio in no group never ranks. Order (max, mean) desc, then group id.
+  Filters: group level pack + kind (pack override applied); member level duration, roots, online-only (online = any
+  location in a passed-in online root), tag text. **Tag text = filter, not boost**: all whitespace terms must be
+  case-insensitive substrings of title/artist/album or the row name (CLAP cosines are uncalibrated, a boost would swamp or
+  vanish and distort Vibe Match %). `MatchScale` min-max over returned rows, clamped; one/flat result = 100 %.
+  `window_scores(audio, query, scale)` -> `{start_sec, len_sec, s, cosine}` per stored window (len = whole clip if <= 15 s,
+  else window_secs cut at track end); `None` for audio without vectors (versions). More-like-this = mean window vector of
+  the given member / Main / first embedded member, own group excluded. `encode_text_query(enc, q, Some(template)|None)`.
+- 2026-12-17 builder: fixture sanity (`tests/search_fixtures.rs`, both local models, templated + raw, CPU) RAN locally and
+  passes; skips with `SKIP:` when models are absent (checked with VC_MODELS_DIR=/nonexistent). **The ticket's literal
+  assertion is false for these clips**: "upbeat acoustic" ranks the guitar solo 8th/8 on clap-htsat-unfused (templated and
+  raw), 3rd / 2nd on larger_clap_general. Asserted instead (holds on all 4 combos): "guitar" -> guitar #1; "dark ambient"
+  -> dark alley above guitar; "synth hip hop" -> a synth_hiphop clip #1; the upbeat-acoustic ranking is printed for VC-11.
+- 2026-12-17 builder: benchmark (`bench_1_2m_windows`, #[ignore], release, 32 threads): 1.2M windows / 50k audio; load via
+  load_embedding_matrix 3.76 s (1.6 GB DB file, default SQLite cache; no pragma tuning needed); matrix 1178 MiB; peak
+  process working set 1255 MiB; search top-100 median 62.9 ms (min 55.1, max 179.0 = cold first query). Memory-bandwidth
+  bound: fewer cores will be slower.
+- 2026-12-17 builder: gates: fmt OK; clippy -D warnings OK; cargo test --workspace OK (vc-core lib 188 passed/1 ignored
+  incl. 23 search tests; audio 19; model_parity 14 ran; model_gpu 3 ignored; search_fixtures 1 ran/1 ignored); pnpm build
+  OK; pnpm test 1 passed.

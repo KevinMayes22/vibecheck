@@ -669,6 +669,17 @@ Section Uninstall
     SetShellVarContext current
     RmDir /r "$APPDATA\${BUNDLEID}"
     RmDir /r "$LOCALAPPDATA\${BUNDLEID}"
+
+    ; VibeCheck: the app's own data. %LOCALAPPDATA%\VibeCheck holds the library database, models, logs and caches;
+    ; %APPDATA%\VibeCheck holds settings.json (see src-tauri/src/paths.rs). Per user (SetShellVarContext current
+    ; above), exactly these two folders and never a parent. The checks keep an unexpectedly empty variable from
+    ; turning the path into a root-relative one. The Credential Manager token is not touched.
+    ${If} $LOCALAPPDATA != ""
+      RmDir /r "$LOCALAPPDATA\VibeCheck"
+    ${EndIf}
+    ${If} $APPDATA != ""
+      RmDir /r "$APPDATA\VibeCheck"
+    ${EndIf}
   ${EndIf}
 
   !ifmacrodef NSIS_HOOK_POSTUNINSTALL

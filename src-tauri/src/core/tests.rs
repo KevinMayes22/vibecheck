@@ -747,6 +747,43 @@ fn stars_and_shortlist_survive_offline_and_flag_it() {
 }
 
 #[test]
+fn shortlist_entries_carry_their_members_and_the_best_window_of_the_latest_search() {
+    let e = env();
+    let root = e.add_root();
+    let (audio, group) = e.loose_track(root, "a.wav", b"RIFFaaaa", 0);
+    e.load_index();
+    e.core.star(group).unwrap();
+    let list = e.core.shortlist_list().unwrap();
+    assert_eq!(list[0].members.len(), 1);
+    assert_eq!(list[0].members[0].audio_id, audio);
+    assert!(list[0].members[0].is_best && list[0].members[0].online);
+    assert_eq!(list[0].best_start_sec, None, "no search has run yet");
+
+    e.core
+        .search_vector(&query(0), &FiltersDto::default(), None, None)
+        .unwrap();
+    let list = e.core.shortlist_list().unwrap();
+    assert_eq!(list[0].best_start_sec, Some(0.0));
+}
+
+#[test]
+fn roots_list_counts_each_roots_scan_errors() {
+    let e = env();
+    let root = e.add_root();
+    assert_eq!(e.core.roots_list().unwrap()[0].error_count, 0);
+    {
+        let store = lock(&e.core.store);
+        store
+            .add_scan_error(RootId(root), "a.wav", "cannot decode", 1)
+            .unwrap();
+        store
+            .add_scan_error(RootId(root), "b.wav", "cannot decode", 2)
+            .unwrap();
+    }
+    assert_eq!(e.core.roots_list().unwrap()[0].error_count, 2);
+}
+
+#[test]
 fn packs_list_and_kind_override_reach_the_index() {
     let e = env();
     let root = e.add_root();

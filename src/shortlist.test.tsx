@@ -59,7 +59,8 @@ function entryOf(r: ResultRowDto): ShortlistEntryDto {
     bpm: r.bpm,
     online: r.online,
     volume_label: r.online ? null : "SFX Archive",
-    member_count: 1,
+    members: r.members,
+    best_start_sec: null,
     starred_at: 0,
   };
 }

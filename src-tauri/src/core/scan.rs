@@ -25,6 +25,9 @@ use crate::events::{
     ScanQueue as ScanQueueEvent,
 };
 
+/// How often (at most) a running scan tells the UI that new tracks are searchable.
+const SCAN_REFRESH_EVERY: Duration = Duration::from_secs(5);
+
 /// How long removing a root waits for its running scan to stop.
 const STOP_WAIT: Duration = Duration::from_secs(30);
 
@@ -262,10 +265,10 @@ impl Core {
         }
     }
 
-    /// A root's drive reconnected: after it has stayed online for the settle time, queue one re-scan (setting on, not
+    /// A root's drive reconnected: after it has stayed online for the settle time, queue one re-scan (auto-rescan on or a model update accepted, not
     /// already queued or running, none queued for it within the cooldown). A drive that flaps costs one scan.
     pub(crate) fn schedule_reconnect_rescan(self: &Arc<Self>, root: RootId) {
-        if !self.settings().auto_rescan {
+        if !self.background_index_work_allowed() {
             return;
         }
         let (token, settle) = {
@@ -282,7 +285,9 @@ impl Core {
     }
 
     fn reconnect_rescan(&self, root: RootId, token: u64) {
-        if !self.settings().auto_rescan || !lock(&self.rescan).due(root, token, Instant::now()) {
+        if !self.background_index_work_allowed()
+            || !lock(&self.rescan).due(root, token, Instant::now())
+        {
             return;
         }
         if !self.available_root_ids().contains(&root) {
@@ -422,10 +427,31 @@ impl Core {
             ScanEvent::Queue(snapshot) => self.emit(AppEvent::ScanQueue(ScanQueueEvent {
                 queue: (&snapshot).into(),
             })),
-            ScanEvent::Progress(progress) => self.emit(AppEvent::ScanProgress(ScanProgress {
-                progress: (&progress).into(),
-            })),
+            ScanEvent::Progress(progress) => {
+                self.announce_new_tracks(&progress);
+                self.emit(AppEvent::ScanProgress(ScanProgress {
+                    progress: (&progress).into(),
+                }));
+            }
             ScanEvent::Finished(report) => self.on_scan_finished(&report),
+        }
+    }
+
+    /// Search works during a scan, so the UI is told now and then (not per file) that more tracks are searchable and
+    /// the results on screen should be re-run.
+    fn announce_new_tracks(&self, progress: &vc_core::scan::ScanProgress) {
+        let now = Instant::now();
+        {
+            let mut last = lock(&self.scan_refresh);
+            if !announce_due(*last, now, progress.root_id, progress.embedded) {
+                return;
+            }
+            *last = Some((now, progress.root_id, progress.embedded));
+        }
+        if progress.embedded > 0 {
+            self.emit(AppEvent::LibraryChanged(LibraryChanged {
+                reason: LibraryChange::NewTracks,
+            }));
         }
     }
 
@@ -445,6 +471,7 @@ impl Core {
         if let ScanOutcome::Failed { error } = &report.outcome {
             tracing::warn!(root = report.root_id.0, error = %error, "scan failed");
         }
+        *lock(&self.scan_refresh) = None;
         self.reload_index_if_behind();
         if let Err(e) = self.refresh_roots() {
             tracing::warn!(error = %e, "cannot refresh the state of the library roots");
@@ -497,6 +524,24 @@ impl Core {
     }
 }
 
+/// Whether a running scan should tell the UI now that more tracks are searchable: it has embedded something, and
+/// either this is another scan than the last announcement was for or [`SCAN_REFRESH_EVERY`] passed with news.
+fn announce_due(
+    last: Option<(Instant, RootId, u64)>,
+    now: Instant,
+    root: RootId,
+    embedded: u64,
+) -> bool {
+    match last {
+        Some((at, last_root, last_embedded)) => {
+            last_root != root
+                || (embedded > last_embedded
+                    && now.saturating_duration_since(at) >= SCAN_REFRESH_EVERY)
+        }
+        None => embedded > 0,
+    }
+}
+
 fn outcome_name(outcome: &ScanOutcome) -> &'static str {
     match outcome {
         ScanOutcome::Completed { .. } => "completed",
@@ -520,5 +565,26 @@ fn resolve_error(e: ResolveMissingError) -> AppError {
         ),
         ResolveMissingError::Volume(e) => e.into(),
         ResolveMissingError::Store(e) => e.into(),
+    }
+}
+
+#[cfg(test)]
+mod announce_tests {
+    use super::*;
+
+    #[test]
+    fn a_scan_announces_new_tracks_at_most_every_few_seconds() {
+        let t0 = Instant::now();
+        let root = RootId(1);
+        assert!(!announce_due(None, t0, root, 0), "nothing embedded yet");
+        assert!(announce_due(None, t0, root, 1));
+        let last = Some((t0, root, 5));
+        let soon = t0 + Duration::from_secs(1);
+        let later = t0 + SCAN_REFRESH_EVERY;
+        assert!(!announce_due(last, soon, root, 9), "too soon");
+        assert!(!announce_due(last, later, root, 5), "no news");
+        assert!(announce_due(last, later, root, 6));
+        // Another root's scan starts its own series.
+        assert!(announce_due(last, soon, RootId(2), 1));
     }
 }

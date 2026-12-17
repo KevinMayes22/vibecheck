@@ -1,7 +1,7 @@
 //! float16 window embeddings. See the module docs of `store` for the blob layout.
 
 use half::f16;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 use super::{AudioId, Result, Store, StoreError};
 
@@ -141,6 +141,18 @@ impl Store {
             params![size, crc32, error, at],
         )?;
         Ok(())
+    }
+
+    /// The remembered decode error of the content `(size, crc32)`, if it is known to be undecodable.
+    pub fn decode_failure(&self, size: i64, crc32: u32) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT error FROM decode_failures WHERE size = ?1 AND crc32 = ?2",
+                params![size, crc32],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// The windows of one audio for a model, in window order.

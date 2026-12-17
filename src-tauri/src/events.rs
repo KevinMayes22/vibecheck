@@ -90,6 +90,8 @@ pub enum LibraryChange {
     PackOverride,
     /// A scan finished (tracks were added, updated or removed; track counts and last-scanned times changed).
     Scan,
+    /// A running scan made more tracks searchable (sent now and then, not per file); nothing was removed.
+    NewTracks,
     /// The library switched to a new model (VC-21): results and scores of earlier searches are stale.
     ModelSwapped,
 }

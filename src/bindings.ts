@@ -470,6 +470,8 @@ export type LibraryChange =
 "pack_override" | 
 /**  A scan finished (tracks were added, updated or removed; track counts and last-scanned times changed). */
 "scan" | 
+/**  A running scan made more tracks searchable (sent now and then, not per file); nothing was removed. */
+"new_tracks" | 
 /**  The library switched to a new model (VC-21): results and scores of earlier searches are stale. */
 "model_swapped";
 
@@ -811,6 +813,8 @@ export type RootDto = {
 	last_scanned_at?: number | null,
 	/**  Files and archive entries recorded under the root. */
 	track_count: number,
+	/**  Per-file errors recorded for the root (the list is `scan_errors_list`). */
+	error_count: number,
 };
 
 /**  The drive is connected but the root folder is gone. Nothing is deleted; ask the user. */
@@ -1097,8 +1101,16 @@ export type ShortlistEntryDto = {
 	online: boolean,
 	/**  The drive to name in "Connect {volume_label} to play", set when the entry is not online. */
 	volume_label?: string | null,
-	/**  Members of the group. */
-	member_count: number,
+	/**
+	 *  Members of the group, in order: a song's Main and versions, a take group's takes (no match data: `cosine` is
+	 *  unset and `is_best` marks the member `audio_id` plays).
+	 */
+	members: RowMemberDto[],
+	/**
+	 *  Where to start playing `audio_id`: the best window against the latest search, when there is one and the audio
+	 *  has vectors (`None` plays from the start).
+	 */
+	best_start_sec?: number | null,
 	/**  When it was starred (unix seconds). */
 	starred_at: number,
 };

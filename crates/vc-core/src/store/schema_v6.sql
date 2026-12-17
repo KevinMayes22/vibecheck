@@ -1,7 +1,8 @@
 -- Schema v6 (VC-20). Runs with foreign keys OFF (see migrations.rs); foreign_key_check runs before the commit.
 --
 -- * roots ids are never reused (AUTOINCREMENT): a re-added folder must not inherit the id of a removed one (the app
---   keys queue entries, scan results and UI state by root id). Rebuilt with copy / drop / rename like v4. VC-21 root_index (v5) references roots(id) by name, so it survives the rebuild.
+--   keys queue entries, scan results and UI state by root id). Rebuilt with copy / drop / rename like v4. VC-21
+--   root_index (v5) references roots(id) by name, so it survives the rebuild.
 -- * decode_failures: content (size, crc32) whose audio could not be decoded. Its stored copies have no vectors by
 --   design, so they must not make a zip look "unfinished" and be re-opened by every rescan.
 

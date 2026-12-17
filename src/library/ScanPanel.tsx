@@ -18,6 +18,7 @@ export function ScanPanel() {
   const queue = useLibraryStore((s) => s.queue);
   const roots = useLibraryStore((s) => s.roots);
   const cancel = useLibraryStore((s) => s.cancel);
+  const speed = useLibraryStore((s) => s.speed);
   const progress = queue?.progress;
   if (!queue || queue.running === null || queue.running === undefined || !progress) return null;
   const name = (id: number) => roots.find((r) => r.id === id)?.name ?? "folder";
@@ -42,6 +43,7 @@ export function ScanPanel() {
         <Line label="Already indexed elsewhere" value={n(progress.duplicates)} />
         <Line label="Errors" value={n(progress.errors)} alert={progress.errors > 0} />
         {progress.zips_found > 0 && <Line label="Zips" value={`${n(progress.zips_done)} / ${n(progress.zips_found)}`} />}
+        {speed !== null && <Line label="Speed" value={`${n(speed)} tracks/min`} />}
       </dl>
       {progress.current && (
         <p title={progress.current} className="m-0 break-words text-bone-500 [overflow-wrap:anywhere]">

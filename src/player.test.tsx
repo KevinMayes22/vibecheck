@@ -328,6 +328,7 @@ function usePlayerStoreTrack() {
     rowDurationSec: 200,
     bestStartSec: null,
     starred: true,
+    source: "results" as const,
   };
 }
 
@@ -563,7 +564,7 @@ describe("drag-out", () => {
     useSearchStore.setState({ expanded: [1] });
     render(
       <>
-        <ResultsTable ready />
+        <ResultsTable off={null} />
         <PlayerBar />
       </>,
     );

@@ -64,7 +64,7 @@ export function AccessPrompt({ access, modelName, busy, onOpenPage, onSaveAndRet
                 value={token}
                 onChange={(e) => setToken(e.target.value)}
                 placeholder="hf_…"
-                className="min-w-0 grow bg-transparent tabular-nums outline-none placeholder:text-bone-700 focus-visible:outline-none"
+                className="min-w-0 grow bg-transparent tabular-nums outline-none placeholder:text-bone-500 focus-visible:outline-none"
               />
             </div>
             <Button variant="primary" type="submit" disabled={busy || token.trim() === ""}>

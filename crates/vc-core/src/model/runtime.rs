@@ -99,22 +99,23 @@ fn cpu_session(path: &Path) -> Result<Session, ModelError> {
         .map_err(ModelError::runtime)
 }
 
-/// Whether `DirectML.dll` can be found where the delay-loaded import will look: next to the executable (the installer
-/// puts it there), else in System32 (Windows 10 1903+ ships one). The app is linked with `/DELAYLOAD:DirectML.dll`, so
-/// without this check a missing DLL would raise a loader exception instead of an error that falls back to the CPU.
+/// Whether the `DirectML.dll` the installer ships (1.15.4) sits next to the executable. Only that copy is accepted:
+/// the OS's own `System32\DirectML.dll` is of varying version and not what the EP was built against, so without the
+/// bundled DLL the app runs on the CPU. The app is linked with `/DELAYLOAD:DirectML.dll`, so a missing DLL would
+/// otherwise raise a loader exception instead of an error that falls back to the CPU.
 fn directml_dll_present() -> bool {
     if !cfg!(windows) {
         return true;
     }
-    let beside_exe = std::env::current_exe()
+    std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("DirectML.dll")));
-    let system32 = std::env::var_os("SystemRoot")
-        .map(|root| Path::new(&root).join("System32").join("DirectML.dll"));
-    [beside_exe, system32]
-        .into_iter()
-        .flatten()
-        .any(|p| p.is_file())
+        .is_some_and(|exe| directml_dll_beside(&exe))
+}
+
+/// Whether `DirectML.dll` is a file in the folder of `exe`.
+fn directml_dll_beside(exe: &Path) -> bool {
+    exe.parent()
+        .is_some_and(|dir| dir.join("DirectML.dll").is_file())
 }
 
 fn directml_session(path: &Path) -> Result<Session, ModelError> {
@@ -200,4 +201,26 @@ pub fn list_devices() -> Result<Vec<String>, ModelError> {
             )
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::directml_dll_beside;
+
+    #[test]
+    fn only_a_directml_dll_next_to_the_exe_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let exe = app.join("vibecheck.exe");
+        assert!(!directml_dll_beside(&exe));
+        // A copy elsewhere (the parent folder), or a folder of that name, is not it.
+        std::fs::write(dir.path().join("DirectML.dll"), b"x").unwrap();
+        assert!(!directml_dll_beside(&exe));
+        std::fs::create_dir(app.join("DirectML.dll")).unwrap();
+        assert!(!directml_dll_beside(&exe));
+        std::fs::remove_dir(app.join("DirectML.dll")).unwrap();
+        std::fs::write(app.join("DirectML.dll"), b"x").unwrap();
+        assert!(directml_dll_beside(&exe));
+    }
 }

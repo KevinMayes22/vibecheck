@@ -44,6 +44,7 @@ impl Core {
         self.load_engine(true);
         self.auto_rescan();
         self.purge_stale_vectors();
+        self.retry_model_cleanup();
         self.advance_update();
         self.emit_update();
     }

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
 import {
   Archive,
@@ -6,6 +6,8 @@ import {
   ChevronDown,
   ChevronUp,
   FolderOpen,
+  FolderPlus,
+  LoaderCircle,
   Pause,
   Play,
   ScanSearch,
@@ -15,8 +17,11 @@ import {
 } from "lucide-react";
 import type { ResultRowDto, RowMemberDto, TrackKindDto } from "../bindings";
 import { formatClock } from "../format";
+import { Button } from "../components/Button";
 import { DragGrip } from "../components/DragGrip";
+import { useLibraryStore } from "../library-store";
 import { shortlistRow, useSearchStore } from "../search-store";
+import type { RowSource } from "../search-store";
 import { CAPTION } from "../ui";
 
 /** Wide: rank, play, title, kind, time, best, match, versions. Narrow (< 1024 px) drops rank, kind and best. */
@@ -27,6 +32,9 @@ const KIND_LABEL: Record<TrackKindDto, string> = { music: "Music", sfx: "SFX" };
 
 const ICON_BUTTON =
   "grid size-7 flex-none cursor-pointer place-content-center rounded-sm text-bone-300 hover:bg-oxide-800 hover:text-bone-100 disabled:cursor-not-allowed disabled:text-bone-700";
+
+/** A control inside a row is a tab stop only in the keyboard-cursor row (roving tabindex); the rest stay clickable. */
+const tabStop = (rowActive: boolean) => (rowActive ? 0 : -1);
 
 /** "+4 versions" for a song, "5 takes" for a take group; null for a single. */
 function expanderLabel(row: ResultRowDto): string | null {
@@ -49,13 +57,25 @@ function memberCaption(m: RowMemberDto): string {
   }
 }
 
-export function VibePill({ row, total, playing }: { row: ResultRowDto; total: number; playing: boolean }) {
+export function VibePill({ row, total, playing, rowActive = true }: { row: ResultRowDto; total: number; playing: boolean; rowActive?: boolean }) {
+  const tipId = useId();
   if (row.match_percent === null) return <span className="text-center text-bone-500">—</span>;
   const pct = Math.round(row.match_percent);
   const cosine = row.cosine === null ? "n/a" : row.cosine.toFixed(3);
   const off = !row.online;
   return (
-    <span className="group relative inline-block">
+    <span
+      className="group relative inline-block rounded-full"
+      // Focusable so the raw cosine is not mouse-only; Escape dismisses the tip without moving focus away.
+      tabIndex={tabStop(rowActive)}
+      role="img"
+      aria-label={`${pct}% Vibe Match`}
+      aria-describedby={tipId}
+      onClick={(e) => e.stopPropagation()}
+      onKeyDown={(e) => {
+        if (e.key === "Escape") (e.currentTarget as HTMLElement).blur();
+      }}
+    >
       <span
         className={`relative block h-5 w-16 overflow-hidden rounded-full border bg-oxide-850 ${
           off ? "border-rule" : playing ? "border-bone-500" : "border-rule-strong"
@@ -67,8 +87,9 @@ export function VibePill({ row, total, playing }: { row: ResultRowDto; total: nu
         </data>
       </span>
       <span
+        id={tipId}
         role="tooltip"
-        className="pointer-events-none absolute right-0 top-full z-20 mt-1 hidden whitespace-nowrap rounded-md border border-rule-strong bg-oxide-800 px-3 py-2 text-meta text-bone-300 shadow-float group-hover:block"
+        className="pointer-events-none absolute right-0 top-full z-20 mt-1 hidden whitespace-nowrap rounded-md border border-rule-strong bg-oxide-800 px-3 py-2 text-meta text-bone-300 shadow-float group-focus:block group-hover:block"
       >
         <b className="font-semibold text-bone-100">{pct}% Vibe Match</b> · raw cosine {cosine}
         <br />
@@ -79,28 +100,49 @@ export function VibePill({ row, total, playing }: { row: ResultRowDto; total: nu
 }
 
 /** Pack › Song badge; clicking the pack half opens the Music / SFX override menu. */
-function PackBadge({ row, showSong }: { row: ResultRowDto; showSong: boolean }) {
+function PackBadge({ row, showSong, rowActive }: { row: ResultRowDto; showSong: boolean; rowActive: boolean }) {
   const packs = useSearchStore((s) => s.packs);
   const overridePack = useSearchStore((s) => s.overridePack);
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLSpanElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
   const info = packs.find((p) => p.pack === row.pack);
 
+  const items = () => Array.from(box.current?.querySelectorAll<HTMLButtonElement>("[role^=menuitem]:not(:disabled)") ?? []);
+  // Opening moves focus into the menu (the checked choice, else the first); closing gives it back to the trigger.
   useEffect(() => {
     if (!open) return;
-    const close = (e: Event) => {
-      if (e.type === "keydown" ? (e as globalThis.KeyboardEvent).key === "Escape" : !box.current?.contains(e.target as Node)) setOpen(false);
-    };
-    document.addEventListener("mousedown", close);
-    document.addEventListener("keydown", close);
-    return () => {
-      document.removeEventListener("mousedown", close);
-      document.removeEventListener("keydown", close);
-    };
+    const list = items();
+    (list.find((b) => b.getAttribute("aria-checked") === "true") ?? list[0])?.focus();
   }, [open]);
+  const closeToTrigger = () => {
+    setOpen(false);
+    trigger.current?.focus();
+  };
+  useEffect(() => {
+    if (!open) return;
+    const outside = (e: Event) => {
+      if (!box.current?.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener("mousedown", outside);
+    return () => document.removeEventListener("mousedown", outside);
+  }, [open]);
+  const onMenuKey = (e: KeyboardEvent<HTMLElement>) => {
+    const list = items();
+    const at = list.indexOf(document.activeElement as HTMLButtonElement);
+    if (e.key === "ArrowDown") list[(at + 1) % list.length]?.focus();
+    else if (e.key === "ArrowUp") list[(at - 1 + list.length) % list.length]?.focus();
+    else if (e.key === "Home") list[0]?.focus();
+    else if (e.key === "End") list[list.length - 1]?.focus();
+    else if (e.key === "Escape") closeToTrigger();
+    else if (e.key === "Tab") setOpen(false);
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  };
 
   const choose = (kind: TrackKindDto | null) => {
-    setOpen(false);
+    closeToTrigger();
     void overridePack(row.pack, kind);
   };
   const item = "flex h-7 w-full cursor-pointer items-center justify-between gap-6 rounded-xs px-2 text-left text-meta text-bone-300 hover:bg-oxide-850 hover:text-bone-100";
@@ -109,7 +151,9 @@ function PackBadge({ row, showSong }: { row: ResultRowDto; showSong: boolean }) 
       <span className="flex h-5 min-w-0 items-center gap-1.5 rounded-xs border border-rule-strong px-1.5">
         <Archive aria-hidden size={12} strokeWidth={1.75} className="flex-none text-bone-500" />
         <button
+          ref={trigger}
           type="button"
+          tabIndex={tabStop(rowActive)}
           aria-haspopup="menu"
           aria-expanded={open}
           aria-label={`${row.pack}: set pack kind`}
@@ -117,6 +161,13 @@ function PackBadge({ row, showSong }: { row: ResultRowDto; showSong: boolean }) 
           onClick={(e) => {
             e.stopPropagation();
             setOpen(!open);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowDown" && !open) {
+              e.preventDefault();
+              e.stopPropagation();
+              setOpen(true);
+            }
           }}
           className={`${CAPTION} min-w-0 max-w-[26ch] cursor-pointer truncate hover:text-bone-300`}
         >
@@ -132,7 +183,7 @@ function PackBadge({ row, showSong }: { row: ResultRowDto; showSong: boolean }) 
         )}
       </span>
       {open && (
-        <span role="menu" aria-label="Pack kind" className="absolute left-0 top-full z-30 mt-1 grid min-w-44 gap-px rounded-md border border-rule-strong bg-oxide-800 p-1 shadow-float">
+        <span role="menu" aria-label="Pack kind" onKeyDown={onMenuKey} className="absolute left-0 top-full z-30 mt-1 grid min-w-44 gap-px rounded-md border border-rule-strong bg-oxide-800 p-1 shadow-float">
           {(["music", "sfx"] as const).map((k) => (
             <button key={k} type="button" role="menuitemradio" aria-checked={info?.overridden === true && info.kind === k} onClick={() => choose(k)} className={item}>
               Treat pack as {KIND_LABEL[k]}
@@ -148,11 +199,12 @@ function PackBadge({ row, showSong }: { row: ResultRowDto; showSong: boolean }) 
   );
 }
 
-function PlayButton({ playing, offline, label, onClick }: { playing: boolean; offline: boolean; label: string; onClick: () => void }) {
+function PlayButton({ playing, offline, label, rowActive, onClick }: { playing: boolean; offline: boolean; label: string; rowActive: boolean; onClick: () => void }) {
   const Icon = playing ? Pause : Play;
   return (
     <button
       type="button"
+      tabIndex={tabStop(rowActive)}
       aria-label={`${playing ? "Pause" : "Play"} ${label}`}
       aria-pressed={playing}
       onClick={(e) => {
@@ -171,9 +223,10 @@ function PlayButton({ playing, offline, label, onClick }: { playing: boolean; of
 /** One group. The shortlist (`shortlist`) shows it without the rank, the match pill or "More like this". */
 function ResultRow({ row, index, total, shortlist = false }: { row: ResultRowDto; index: number; total: number; shortlist?: boolean }) {
   const playingAudio = useSearchStore((s) => s.playing?.audioId ?? null);
-  const active = useSearchStore((s) => !shortlist && s.activeIndex === index);
+  const active = useSearchStore((s) => (shortlist ? s.shortlistIndex === index : s.activeIndex === index));
+  const source: RowSource = shortlist ? "shortlist" : "results";
   const expanded = useSearchStore((s) => s.expanded.includes(row.group_id));
-  const { play, reveal, toggleStar, toggleExpanded, moreLikeThis, setActive } = useSearchStore.getState();
+  const { play, reveal, toggleStar, toggleExpanded, moreLikeThis, setActive, setShortlistActive } = useSearchStore.getState();
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (active) ref.current?.scrollIntoView?.({ block: "nearest" });
@@ -201,19 +254,19 @@ function ResultRow({ row, index, total, shortlist = false }: { row: ResultRowDto
         data-playing={playing || undefined}
         data-offline={offline || undefined}
         onClick={() => {
-          if (!shortlist) setActive(index);
-          play(row, row.audio_id, row.best_start_sec);
+          (shortlist ? setShortlistActive : setActive)(index);
+          play(row, row.audio_id, row.best_start_sec, source);
         }}
         className={`${GRID} group relative h-row cursor-pointer ${expanded ? "" : "border-b border-rule"} ${bg} ${active ? "shadow-[inset_2px_0_0_var(--color-bone-500)]" : ""}`}
       >
-        <span role="cell" className={`${WIDE} flex justify-end pr-2 text-body tabular-nums ${playing ? "text-mark" : "text-bone-500"}`}>
+        <span role="gridcell" className={`${WIDE} flex justify-end pr-2 text-body tabular-nums ${playing ? "text-mark" : "text-bone-500"}`}>
           {playing ? <AudioLines aria-label="Playing" size={16} strokeWidth={1.75} /> : offline ? <Unplug aria-label="Offline" size={16} strokeWidth={1.75} /> : shortlist ? null : row.rank}
         </span>
-        <span role="cell" className="contents">
-          <PlayButton playing={playing} offline={offline} label={title} onClick={() => play(row, row.audio_id, row.best_start_sec)} />
+        <span role="gridcell" className="contents">
+          <PlayButton playing={playing} offline={offline} label={title} rowActive={active} onClick={() => play(row, row.audio_id, row.best_start_sec, source)} />
         </span>
 
-        <div role="cell" className={`relative min-w-0 ${offline ? "text-bone-500" : "text-bone-100"}`}>
+        <div role="gridcell" className={`relative min-w-0 ${offline ? "text-bone-500" : "text-bone-100"}`}>
           <div className={`flex items-center gap-1.5 text-body font-medium ${playing ? "font-semibold" : ""}`}>
             <span className="truncate">{title}</span>
             {row.starred && <Star aria-label="In shortlist" size={12} strokeWidth={1.75} fill="currentColor" className="flex-none text-bone-300" />}
@@ -226,7 +279,7 @@ function ResultRow({ row, index, total, shortlist = false }: { row: ResultRowDto
                 {row.volume_label && <span className="text-bone-300">{row.volume_label}</span>}
               </span>
             )}
-            <PackBadge row={row} showSong={isSong} />
+            <PackBadge row={row} showSong={isSong} rowActive={active} />
             {tags && <span className="truncate">{tags}</span>}
             {row.bpm !== null && row.bpm !== undefined && <span className="flex-none tabular-nums">{Math.round(row.bpm)} BPM</span>}
             {row.group_type === "takes" && best && <span className="flex-none">Best take {best.label}</span>}
@@ -238,29 +291,31 @@ function ResultRow({ row, index, total, shortlist = false }: { row: ResultRowDto
               row={row}
               title={title}
               offline={offline}
+              rowActive={active}
               onMore={shortlist ? undefined : () => moreLikeThis(row)}
               onStar={() => toggleStar(row)}
-              onReveal={() => reveal(row, row.audio_id)}
+              onReveal={() => reveal(row, row.audio_id, source)}
             />
           </div>
         </div>
 
-        <span role="cell" className={`${CAPTION} ${WIDE} ${offline ? "" : "text-bone-300"}`}>
+        <span role="gridcell" className={`${CAPTION} ${WIDE} ${offline ? "" : "text-bone-300"}`}>
           {KIND_LABEL[row.kind]}
         </span>
-        <data role="cell" value={row.duration_sec ?? ""} className={`text-right text-body tabular-nums ${offline ? "text-bone-500" : "text-bone-300"}`}>
+        <data role="gridcell" value={row.duration_sec ?? ""} className={`text-right text-body tabular-nums ${offline ? "text-bone-500" : "text-bone-300"}`}>
           {formatClock(row.duration_sec)}
         </data>
-        <data role="cell" value={row.best_start_sec ?? ""} className={`${WIDE} text-right text-body tabular-nums ${offline ? "text-bone-500" : "text-bone-300"}`}>
+        <data role="gridcell" value={row.best_start_sec ?? ""} className={`${WIDE} text-right text-body tabular-nums ${offline ? "text-bone-500" : "text-bone-300"}`}>
           {formatClock(row.best_start_sec)}
         </data>
-        <span role="cell" className="flex justify-center">
-          {!shortlist && <VibePill row={row} total={total} playing={playing} />}
+        <span role="gridcell" className="flex justify-center">
+          {!shortlist && <VibePill row={row} total={total} playing={playing} rowActive={active} />}
         </span>
-        <span role="cell" className="flex justify-end">
+        <span role="gridcell" className="flex justify-end">
           {expander && (
             <button
               type="button"
+              tabIndex={tabStop(active)}
               aria-expanded={expanded}
               aria-label={`${expander}${expanded ? ", hide" : ", show"}`}
               onClick={(e) => {
@@ -276,12 +331,13 @@ function ResultRow({ row, index, total, shortlist = false }: { row: ResultRowDto
         </span>
       </div>
       {expanded &&
-        listed.map((m, i) => <MemberRow key={m.audio_id} row={row} member={m} last={i === listed.length - 1} />)}
+        listed.map((m, i) => <MemberRow key={m.audio_id} row={row} member={m} last={i === listed.length - 1} rowActive={active} source={source} />)}
     </div>
   );
 }
 
-function RowActions({ row, title, offline, onMore, onStar, onReveal }: { row: ResultRowDto; title: string; offline: boolean; onMore?: () => void; onStar: () => void; onReveal: () => void }) {
+function RowActions({ row, title, offline, rowActive, onMore, onStar, onReveal }: { row: ResultRowDto; title: string; offline: boolean; rowActive: boolean; onMore?: () => void; onStar: () => void; onReveal: () => void }) {
+  const tabIndex = tabStop(rowActive);
   const stop = (fn: () => void) => (e: { stopPropagation: () => void }) => {
     e.stopPropagation();
     fn();
@@ -289,14 +345,14 @@ function RowActions({ row, title, offline, onMore, onStar, onReveal }: { row: Re
   return (
     <>
       {onMore && (
-        <button type="button" aria-label={`More like ${row.name}`} title="More like this" onClick={stop(onMore)} className={ICON_BUTTON}>
+        <button type="button" tabIndex={tabIndex} aria-label={`More like ${row.name}`} title="More like this" onClick={stop(onMore)} className={ICON_BUTTON}>
           <ScanSearch aria-hidden size={16} strokeWidth={1.75} />
         </button>
       )}
-      <button type="button" aria-label={row.starred ? `Remove ${row.name} from shortlist` : `Add ${row.name} to shortlist`} aria-pressed={row.starred} title="Shortlist" onClick={stop(onStar)} className={`${ICON_BUTTON} ${row.starred ? "text-bone-100" : ""}`}>
+      <button type="button" tabIndex={tabIndex} aria-label={row.starred ? `Remove ${row.name} from shortlist` : `Add ${row.name} to shortlist`} aria-pressed={row.starred} title="Shortlist" onClick={stop(onStar)} className={`${ICON_BUTTON} ${row.starred ? "text-bone-100" : ""}`}>
         <Star aria-hidden size={16} strokeWidth={1.75} fill={row.starred ? "currentColor" : "none"} />
       </button>
-      <button type="button" aria-label={`Reveal ${row.name} in Explorer`} title="Reveal in Explorer" disabled={offline} onClick={stop(onReveal)} className={ICON_BUTTON}>
+      <button type="button" tabIndex={tabIndex} aria-label={`Reveal ${row.name} in Explorer`} title="Reveal in Explorer" disabled={offline} onClick={stop(onReveal)} className={ICON_BUTTON}>
         <FolderOpen aria-hidden size={16} strokeWidth={1.75} />
       </button>
       <DragGrip audioId={row.audio_id} label={title} disabled={offline} />
@@ -304,31 +360,31 @@ function RowActions({ row, title, offline, onMore, onStar, onReveal }: { row: Re
   );
 }
 
-function MemberRow({ row, member, last }: { row: ResultRowDto; member: RowMemberDto; last: boolean }) {
+function MemberRow({ row, member, last, rowActive, source }: { row: ResultRowDto; member: RowMemberDto; last: boolean; rowActive: boolean; source: RowSource }) {
   const playing = useSearchStore((s) => s.playing?.audioId === member.audio_id);
   const { play, reveal } = useSearchStore.getState();
   const offline = !member.online;
   const name = `${row.name} ${member.label}`;
   return (
     <div role="row" aria-label={name} data-member={member.audio_id} data-playing={playing || undefined} className={`${GRID} h-subrow bg-oxide-900 ${last ? "border-b border-rule" : ""} ${playing ? "bg-oxide-850" : ""}`}>
-      <span role="cell" className={WIDE} />
-      <span role="cell" className="flex h-full items-center justify-center border-l border-rule-strong">
-        <PlayButton playing={playing} offline={offline} label={name} onClick={() => play({ ...row, online: member.online }, member.audio_id, null)} />
+      <span role="gridcell" className={WIDE} />
+      <span role="gridcell" className="flex h-full items-center justify-center border-l border-rule-strong">
+        <PlayButton playing={playing} offline={offline} label={name} rowActive={rowActive} onClick={() => play({ ...row, online: member.online }, member.audio_id, null, source)} />
       </span>
-      <span role="cell" className={`flex min-w-0 items-center gap-2 text-body ${offline ? "text-bone-500" : "text-bone-300"}`}>
+      <span role="gridcell" className={`flex min-w-0 items-center gap-2 text-body ${offline ? "text-bone-500" : "text-bone-300"}`}>
         <span className="truncate">{name}</span>
         <span className={`${CAPTION} flex-none`}>{memberCaption(member)}</span>
       </span>
-      <span role="cell" className={`${CAPTION} ${WIDE}`}>
+      <span role="gridcell" className={`${CAPTION} ${WIDE}`}>
         {KIND_LABEL[row.kind]}
       </span>
-      <data role="cell" value={member.duration_sec ?? ""} className="text-right text-body tabular-nums text-bone-300">
+      <data role="gridcell" value={member.duration_sec ?? ""} className="text-right text-body tabular-nums text-bone-300">
         {formatClock(member.duration_sec)}
       </data>
-      <span role="cell" className={WIDE} />
-      <span role="cell" />
-      <span role="cell" className="flex items-center justify-end gap-1">
-        <button type="button" aria-label={`Reveal ${name} in Explorer`} title="Reveal in Explorer" disabled={offline} onClick={() => reveal(row, member.audio_id)} className={ICON_BUTTON}>
+      <span role="gridcell" className={WIDE} />
+      <span role="gridcell" />
+      <span role="gridcell" className="flex items-center justify-end gap-1">
+        <button type="button" tabIndex={tabStop(rowActive)} aria-label={`Reveal ${name} in Explorer`} title="Reveal in Explorer" disabled={offline} onClick={() => reveal(row, member.audio_id, source)} className={ICON_BUTTON}>
           <FolderOpen aria-hidden size={16} strokeWidth={1.75} />
         </button>
         <DragGrip audioId={member.audio_id} label={name} disabled={offline} text="Drag" />
@@ -377,9 +433,46 @@ function ColumnHeads({ shortlist = false }: { shortlist?: boolean }) {
   );
 }
 
+/**
+ * The keys of a rows grid (results and shortlist alike): Up / Down / Home / End move the cursor, Enter and Space play
+ * the cursor row, Left / Right close and open its versions. The grid itself holds focus and points at the cursor row
+ * with `aria-activedescendant`; the buttons inside the cursor row are the only ones in the tab order. Up / Down from
+ * such a button moves the cursor and gives focus back to the grid.
+ */
+function gridKeys(rows: ResultRowDto[], source: RowSource) {
+  return (e: KeyboardEvent<HTMLDivElement>) => {
+    const s = useSearchStore.getState();
+    const results = source === "results";
+    const activeIndex = results ? s.activeIndex : s.shortlistIndex;
+    const move = results ? s.moveActive : s.moveShortlistActive;
+    const setActive = results ? s.setActive : s.setShortlistActive;
+    if (e.target !== e.currentTarget) {
+      // Keys on a button inside a row keep their own meaning, except Up / Down, which walk the rows.
+      if ((e.key === "ArrowDown" || e.key === "ArrowUp") && (e.target as HTMLElement).closest("[role=row]")) {
+        move(e.key === "ArrowDown" ? 1 : -1);
+        e.currentTarget.focus();
+        e.preventDefault();
+      }
+      return;
+    }
+    const row = rows[activeIndex];
+    if (e.key === "ArrowDown") move(1);
+    else if (e.key === "ArrowUp") move(-1);
+    else if (e.key === "Home") setActive(rows.length > 0 ? 0 : -1);
+    else if (e.key === "End") setActive(rows.length - 1);
+    else if ((e.key === "Enter" || e.key === " ") && row) s.play(row, row.audio_id, row.best_start_sec, source);
+    else if ((e.key === "ArrowRight" || e.key === "ArrowLeft") && row && row.members.length > 1) {
+      const open = s.expanded.includes(row.group_id);
+      if (open === (e.key === "ArrowLeft")) s.toggleExpanded(row.group_id);
+    } else return;
+    e.preventDefault();
+  };
+}
+
 /** The shortlist (VC-19): starred groups, newest first (the backend's order), as the results rows without match. */
 export function ShortlistTable() {
   const entries = useSearchStore((s) => s.shortlist);
+  const activeIndex = useSearchStore((s) => s.shortlistIndex);
   const rows = useMemo(() => entries.map((e) => shortlistRow(e)), [entries]);
   if (rows.length === 0) {
     return (
@@ -389,7 +482,15 @@ export function ShortlistTable() {
     );
   }
   return (
-    <div role="grid" aria-label="Shortlist" aria-rowcount={rows.length + 1} className="flex min-h-0 flex-1 flex-col">
+    <div
+      role="grid"
+      aria-label="Shortlist"
+      aria-rowcount={rows.length + 1}
+      aria-activedescendant={rows[activeIndex] ? `row-${rows[activeIndex].group_id}` : undefined}
+      tabIndex={0}
+      onKeyDown={gridKeys(rows, "shortlist")}
+      className="flex min-h-0 flex-1 flex-col outline-offset-[-2px]"
+    >
       <ColumnHeads shortlist />
       <div className="min-h-0 flex-1 overflow-y-auto">
         {rows.map((row, i) => (
@@ -400,7 +501,7 @@ export function ShortlistTable() {
   );
 }
 
-export function ResultsTable({ ready }: { ready: boolean }) {
+export function ResultsTable({ off }: { off: "model" | "loading" | "failed" | null }) {
   const response = useSearchStore((s) => s.response);
   const loading = useSearchStore((s) => s.loading);
   const error = useSearchStore((s) => s.error);
@@ -409,26 +510,32 @@ export function ResultsTable({ ready }: { ready: boolean }) {
   const mode = useSearchStore((s) => s.mode);
   const activeIndex = useSearchStore((s) => s.activeIndex);
   const submit = useSearchStore((s) => s.submit);
+  const rootCount = useLibraryStore((s) => s.roots.length);
+  const adding = useLibraryStore((s) => s.adding);
+  const addFolder = useLibraryStore((s) => s.addFolder);
 
   const rows = response?.rows ?? [];
 
-  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.target !== e.currentTarget) return; // keys on a button inside a row keep their own meaning
-    const { moveActive, play, toggleExpanded } = useSearchStore.getState();
-    const row = rows[activeIndex];
-    if (e.key === "ArrowDown") moveActive(1);
-    else if (e.key === "ArrowUp") moveActive(-1);
-    else if (e.key === "Home") useSearchStore.getState().setActive(rows.length > 0 ? 0 : -1);
-    else if (e.key === "End") useSearchStore.getState().setActive(rows.length - 1);
-    else if ((e.key === "Enter" || e.key === " ") && row) play(row, row.audio_id, row.best_start_sec);
-    else if ((e.key === "ArrowRight" || e.key === "ArrowLeft") && row && row.members.length > 1) {
-      const open = useSearchStore.getState().expanded.includes(row.group_id);
-      if (open === (e.key === "ArrowLeft")) toggleExpanded(row.group_id);
-    } else return;
-    e.preventDefault();
-  };
+  const onKeyDown = gridKeys(rows, "results");
 
-  if (!ready && rows.length === 0) {
+  if (off !== null && rows.length === 0) {
+    if (off === "loading") {
+      return (
+        <Empty lead="Getting the search engine ready…">
+          <span className="inline-flex items-center gap-2">
+            <LoaderCircle aria-hidden size={16} strokeWidth={1.75} className="animate-spin text-leader-amber" />
+            This takes a few seconds, longer for a big library.
+          </span>
+        </Empty>
+      );
+    }
+    if (off === "failed") {
+      return (
+        <Empty lead="Search is off">
+          The search engine could not start; the message above says why. Your shortlist and playback still work.
+        </Empty>
+      );
+    }
     return (
       <Empty icon lead="Search is off until the model is downloaded">
         Download the CLAP model from the banner above. Your shortlist and playback still work.
@@ -448,6 +555,19 @@ export function ResultsTable({ ready }: { ready: boolean }) {
   if (!response) {
     if (loading) return <Empty lead="Searching…" />;
     const tagOnly = query.trim() === "" && tagText.trim() !== "";
+    if (rootCount === 0 && !tagOnly) {
+      return (
+        <Empty icon lead="Your library is empty">
+          <span className="grid justify-items-center gap-3">
+            Add the folder or drive that holds your music and sound effects, and VibeCheck indexes it. Nothing in it is changed or moved.
+            <Button variant="primary" large disabled={adding} onClick={() => void addFolder()}>
+              <FolderPlus aria-hidden size={16} strokeWidth={1.75} />
+              Add music folder…
+            </Button>
+          </span>
+        </Empty>
+      );
+    }
     return (
       <Empty icon lead={tagOnly ? "Describe the sound to search" : "What should it sound like?"}>
         {tagOnly

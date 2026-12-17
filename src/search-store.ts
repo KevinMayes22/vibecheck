@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { commands } from "./bindings";
 import type {
   FiltersDto,
+  LibraryChange,
   KindFilterDto,
   PackDto,
   ResultRowDto,
@@ -50,13 +51,18 @@ export interface PlayerIntent {
   searchId: number | null;
   /** Where to start (best window) for `play`; null = from the start. */
   startSec: number | null;
+  /** The list the row came from: previous / next walk that list. */
+  source: RowSource;
 }
+
+/** Which list a row is in. */
+export type RowSource = "results" | "shortlist";
 
 export type SearchMode = { type: "vibe" } | { type: "similar"; groupId: number; name: string };
 
 /**
- * A shortlist entry shown with the results row component. The list carries no members, rank, match or best window,
- * so a shortlisted row has no versions to expand and plays from the start.
+ * A shortlist entry shown with the results row component. It has no rank or match; its members (versions, takes) and
+ * the best window against the latest search come from the backend.
  */
 export function shortlistRow(e: ShortlistEntryDto): ResultRowDto {
   return {
@@ -75,11 +81,11 @@ export function shortlistRow(e: ShortlistEntryDto): ResultRowDto {
     bpm: e.bpm,
     cosine: null,
     match_percent: null,
-    best_start_sec: null,
+    best_start_sec: e.best_start_sec ?? null,
     online: e.online,
     volume_label: e.volume_label,
     starred: true,
-    members: [],
+    members: e.members,
   };
 }
 
@@ -100,6 +106,8 @@ interface SearchState {
   expanded: number[];
   /** Keyboard cursor into `response.rows`; -1 = none. */
   activeIndex: number;
+  /** Keyboard cursor into the shortlist; -1 = none. */
+  shortlistIndex: number;
 
   packs: PackDto[];
   roots: RootDto[];
@@ -111,6 +119,8 @@ interface SearchState {
   intent: PlayerIntent | null;
 
   setQuery: (query: string) => void;
+  setShortlistActive: (index: number) => void;
+  moveShortlistActive: (delta: number) => void;
   setTagText: (text: string) => void;
   setKind: (kind: KindFilterDto) => void;
   setDuration: (duration: DurationId) => void;
@@ -123,16 +133,16 @@ interface SearchState {
   clearSimilar: () => void;
   refreshLists: () => Promise<void>;
   refreshShortlist: () => Promise<void>;
-  /** The row for a group: from the current results, else from the shortlist. */
-  rowForGroup: (groupId: number) => ResultRowDto | undefined;
+  /** The row for a group: from the list it was played from (`source`), else the other one. */
+  rowForGroup: (groupId: number, source?: RowSource) => ResultRowDto | undefined;
   /** The library changed (scan, pack override, roots): refresh lists and quietly re-run the current search. */
-  libraryChanged: () => void;
+  libraryChanged: (reason?: LibraryChange) => void;
   toggleExpanded: (groupId: number) => void;
   setActive: (index: number) => void;
   moveActive: (delta: number) => void;
   /** Play or pause (toggle) one audio. Offline audio shows the "Connect {drive} to play" toast instead. */
-  play: (row: ResultRowDto, audioId: number, startSec: number | null) => void;
-  reveal: (row: ResultRowDto, audioId: number) => void;
+  play: (row: ResultRowDto, audioId: number, startSec: number | null, source?: RowSource) => void;
+  reveal: (row: ResultRowDto, audioId: number, source?: RowSource) => void;
   toggleStar: (row: ResultRowDto) => void;
   overridePack: (pack: string, kind: TrackKindDto | null) => Promise<void>;
 }
@@ -160,6 +170,8 @@ function isSuperseded(error: unknown): boolean {
 
 export const useSearchStore = create<SearchState>((set, get) => {
   let timer: ReturnType<typeof setTimeout> | null = null;
+  /** The pending re-run is a background refresh (library news), not the user's own change. */
+  let timerQuiet = false;
   let requestSeq = 0;
   let intentSeq = 0;
 
@@ -167,11 +179,14 @@ export const useSearchStore = create<SearchState>((set, get) => {
     if (timer !== null) clearTimeout(timer);
     timer = null;
   };
-  const schedule = (ms: number) => {
+  const schedule = (ms: number, quiet = false) => {
+    // A change the user made is never downgraded to a quiet refresh by library news arriving after it.
+    const isQuiet = quiet && (timer === null || timerQuiet);
     cancelTimer();
+    timerQuiet = isQuiet;
     timer = setTimeout(() => {
       timer = null;
-      void run();
+      void run(isQuiet);
     }, ms);
   };
   /** Re-runs after a filter change, only when a search is already on screen. */
@@ -189,7 +204,11 @@ export const useSearchStore = create<SearchState>((set, get) => {
     }
   };
 
-  async function run() {
+  /**
+   * Runs the search on screen. `quiet` is a background refresh (library news): no loading dim, the old results stay
+   * if it fails, and the keyboard cursor stays on the same group instead of jumping to the top.
+   */
+  async function run(quiet = false) {
     const s = get();
     const filters = buildFilters(s);
     const tag_text = s.tagText.trim() === "" ? null : s.tagText.trim();
@@ -202,13 +221,18 @@ export const useSearchStore = create<SearchState>((set, get) => {
       return;
     }
     const mine = ++requestSeq;
-    set({ loading: true, error: null });
+    if (!quiet) set({ loading: true, error: null });
     try {
       const response = await call;
       if (mine !== requestSeq) return;
-      set({ response, loading: false, activeIndex: response.rows.length > 0 ? 0 : -1 });
+      set((cur) => {
+        const keep = quiet ? cur.response?.rows[cur.activeIndex]?.group_id : undefined;
+        const kept = keep === undefined ? -1 : response.rows.findIndex((r) => r.group_id === keep);
+        return { response, loading: false, activeIndex: kept >= 0 ? kept : response.rows.length > 0 ? 0 : -1 };
+      });
     } catch (error) {
       if (isSuperseded(error) || mine !== requestSeq) return;
+      if (quiet) return;
       set({ loading: false, error: describe(error) });
     }
   }
@@ -222,8 +246,8 @@ export const useSearchStore = create<SearchState>((set, get) => {
     }
   };
 
-  const emit = (action: PlayerIntent["action"], row: ResultRowDto, audioId: number, startSec: number | null) => {
-    set({ intent: { seq: ++intentSeq, action, audioId, groupId: row.group_id, searchId: get().response?.search_id ?? null, startSec } });
+  const emit = (action: PlayerIntent["action"], row: ResultRowDto, audioId: number, startSec: number | null, source: RowSource) => {
+    set({ intent: { seq: ++intentSeq, action, audioId, groupId: row.group_id, searchId: get().response?.search_id ?? null, startSec, source } });
   };
 
   return {
@@ -240,6 +264,7 @@ export const useSearchStore = create<SearchState>((set, get) => {
     error: null,
     expanded: [],
     activeIndex: -1,
+    shortlistIndex: -1,
     packs: [],
     roots: [],
     shortlist: [],
@@ -274,7 +299,15 @@ export const useSearchStore = create<SearchState>((set, get) => {
 
     submit: (query) => {
       cancelTimer();
-      set((s) => ({ query: query ?? s.query, mode: { type: "vibe" }, expanded: [] }));
+      const next = query ?? get().query;
+      if (next.trim() === "") {
+        // Nothing to search for (e.g. the box was emptied after "More like this"): clear what is on screen instead of
+        // leaving the old results, and drop any search still in flight.
+        requestSeq++;
+        set({ query: next, mode: { type: "vibe" }, response: null, loading: false, error: null, activeIndex: -1, expanded: [] });
+        return;
+      }
+      set({ query: next, mode: { type: "vibe" }, expanded: [] });
       void run();
     },
 
@@ -307,26 +340,36 @@ export const useSearchStore = create<SearchState>((set, get) => {
       }
     },
 
-    libraryChanged: () => {
+    libraryChanged: (reason) => {
       void get().refreshLists();
       void refreshShortlist();
-      if (hasActiveSearch(get())) schedule(500);
+      // A running scan reports now and then: refresh the results without dimming or moving the cursor.
+      if (hasActiveSearch(get())) schedule(500, reason === "new_tracks");
     },
 
     refreshShortlist,
 
-    rowForGroup: (groupId) => {
+    rowForGroup: (groupId, source = "results") => {
       const s = get();
-      const row = s.response?.rows.find((r) => r.group_id === groupId);
-      if (row) return row;
-      const entry = s.shortlist.find((e) => e.group_id === groupId);
-      return entry ? shortlistRow(entry) : undefined;
+      const fromResults = () => s.response?.rows.find((r) => r.group_id === groupId);
+      const fromShortlist = () => {
+        const entry = s.shortlist.find((e) => e.group_id === groupId);
+        return entry ? shortlistRow(entry) : undefined;
+      };
+      return source === "shortlist" ? (fromShortlist() ?? fromResults()) : (fromResults() ?? fromShortlist());
     },
 
     toggleExpanded: (groupId) =>
       set((s) => ({ expanded: s.expanded.includes(groupId) ? s.expanded.filter((g) => g !== groupId) : [...s.expanded, groupId] })),
 
     setActive: (activeIndex) => set({ activeIndex }),
+    setShortlistActive: (shortlistIndex) => set({ shortlistIndex }),
+    moveShortlistActive: (delta) =>
+      set((s) => {
+        const n = s.shortlist.length;
+        if (n === 0) return {};
+        return { shortlistIndex: Math.min(n - 1, Math.max(0, (s.shortlistIndex < 0 ? (delta > 0 ? -1 : n) : s.shortlistIndex) + delta)) };
+      }),
     moveActive: (delta) =>
       set((s) => {
         const n = s.response?.rows.length ?? 0;
@@ -334,16 +377,16 @@ export const useSearchStore = create<SearchState>((set, get) => {
         return { activeIndex: Math.min(n - 1, Math.max(0, (s.activeIndex < 0 ? (delta > 0 ? -1 : n) : s.activeIndex) + delta)) };
       }),
 
-    play: (row, audioId, startSec) => {
+    play: (row, audioId, startSec, source = "results") => {
       const playing = get().playing;
       if (playing?.audioId === audioId) {
         set({ playing: null });
-        emit("pause", row, audioId, null);
+        emit("pause", row, audioId, null, source);
         return;
       }
       const go = () => {
         set({ playing: { audioId, groupId: row.group_id } });
-        emit("play", row, audioId, startSec);
+        emit("play", row, audioId, startSec, source);
       };
       if (row.online) return go();
       void checkPlayable(audioId).then(({ online, label, error }) => {
@@ -353,7 +396,7 @@ export const useSearchStore = create<SearchState>((set, get) => {
         useToastStore.getState().show(`Connect ${label ?? member?.volume_label ?? row.volume_label ?? "the drive"} to play`, "offline");
       });
     },
-    reveal: (row, audioId) => emit("reveal", row, audioId, null),
+    reveal: (row, audioId, source = "results") => emit("reveal", row, audioId, null, source),
 
     toggleStar: (row) => {
       const next = !row.starred;

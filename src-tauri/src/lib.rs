@@ -144,6 +144,31 @@ fn token_store() -> Arc<dyn TokenStore> {
     }
 }
 
+/// Keeps the log writer alive (see `run`).
+struct LogGuard(#[allow(dead_code)] Option<tracing_appender::non_blocking::WorkerGuard>);
+
+/// What the "cannot start" dialog says.
+fn startup_error_text(error: &str, logs: &std::path::Path) -> String {
+    let app = vc_core::APP_NAME;
+    let logs = logs.display();
+    format!(
+        "{app} could not open its library, so it cannot start.\n\n{error}\n\n\
+         Close any other copy of {app} that may be running and try again. If it keeps happening, the log in {logs} \
+         has details."
+    )
+}
+
+/// A native error box, shown before the app exits because the engine could not start (a locked or corrupt library
+/// database would otherwise make the app vanish without a word). Works without the event loop.
+fn show_startup_error(error: &str, logs: &std::path::Path) {
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title(vc_core::APP_NAME)
+        .set_description(startup_error_text(error, logs))
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
+}
+
 /// Build and run the Tauri application.
 pub fn run() {
     let Some(paths) = AppPaths::from_env() else {
@@ -157,19 +182,9 @@ pub fn run() {
         eprintln!("cannot create {}: {e}", paths.local.display());
         std::process::exit(1);
     }
-    // Keep the guard alive for the whole run: dropping it stops the log writer.
-    let _log_guard = logging::init(&paths.logs());
-    tracing::info!(version = vc_core::version(), "starting");
+    let logs = paths.logs();
 
     let builder = specta_builder();
-    #[cfg(debug_assertions)]
-    {
-        let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(BINDINGS_FILE);
-        if let Err(e) = builder.export(Typescript::default(), &target) {
-            tracing::warn!(error = %e, "cannot write src/bindings.ts");
-        }
-    }
-
     let result = tauri::Builder::default()
         // Must be first. Two processes would share `models\*.part` and the database; the second launch focuses the
         // first one's window instead.
@@ -183,14 +198,34 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
+            // The log starts here, not before the builder: a second launch exits inside the single-instance plugin
+            // (above) and must not log "starting" or rotate the running app's log. The guard lives as long as the app:
+            // dropping it stops the log writer.
+            app.manage(LogGuard(logging::init(&logs)));
+            tracing::info!(version = vc_core::version(), "starting");
+            #[cfg(debug_assertions)]
+            {
+                let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(BINDINGS_FILE);
+                if let Err(e) = builder.export(Typescript::default(), &target) {
+                    tracing::warn!(error = %e, "cannot write src/bindings.ts");
+                }
+            }
             builder.mount_events(app)?;
-            let core = Core::new(CoreConfig {
+            let core = match Core::new(CoreConfig {
                 paths,
                 host: Arc::new(TauriHost::new(app.handle().clone())),
                 token: token_store(),
                 volumes: Arc::new(SystemVolumes),
                 manifest: None,
-            })?;
+            }) {
+                Ok(core) => core,
+                Err(e) => {
+                    // No window would work without the engine (the library may be locked or damaged): say why.
+                    tracing::error!(error = %e, "cannot start the engine");
+                    show_startup_error(&e.to_string(), &logs);
+                    return Err(e.into());
+                }
+            };
             core.start();
             app.manage(core);
             Ok(())
@@ -200,6 +235,18 @@ pub fn run() {
         tracing::error!(error = %err, "the app stopped with an error");
         eprintln!("error while running {}: {err}", vc_core::APP_NAME);
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn the_startup_error_names_the_problem_and_the_log() {
+        let text = startup_error_text("database is locked", std::path::Path::new("C:\\logs"));
+        assert!(text.contains("database is locked"));
+        assert!(text.contains("C:\\logs"));
     }
 }
 

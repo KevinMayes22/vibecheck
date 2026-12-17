@@ -17,13 +17,26 @@ const KINDS: { id: KindFilterDto; label: string }[] = [
 function Segmented() {
   const kind = useSearchStore((s) => s.kind);
   const setKind = useSearchStore((s) => s.setKind);
+  const group = useRef<HTMLDivElement>(null);
+  // A radio group is one tab stop; the arrows choose (and move focus with the choice).
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    const step = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
+    if (step === 0) return;
+    e.preventDefault();
+    const at = KINDS.findIndex((k) => k.id === kind);
+    const next = KINDS[(at + step + KINDS.length) % KINDS.length];
+    if (!next) return;
+    setKind(next.id);
+    group.current?.querySelectorAll<HTMLButtonElement>("[role=radio]")[KINDS.indexOf(next)]?.focus();
+  };
   return (
-    <div role="radiogroup" aria-label="Kind" className="flex h-7 items-center gap-0.5 rounded-sm border border-bone-700 p-0.5">
+    <div ref={group} role="radiogroup" aria-label="Kind" onKeyDown={onKeyDown} className="flex h-7 items-center gap-0.5 rounded-sm border border-bone-700 p-0.5">
       {KINDS.map((k) => (
         <button
           key={k.id}
           type="button"
           role="radio"
+          tabIndex={kind === k.id ? 0 : -1}
           aria-checked={kind === k.id}
           onClick={() => setKind(k.id)}
           className={`h-full cursor-pointer rounded-xs px-3 text-meta font-medium ${
@@ -55,7 +68,7 @@ function FilterSelect({
 }) {
   return (
     <label
-      className={`relative h-7 cursor-pointer items-center gap-1.5 rounded-sm border border-rule-strong px-2.5 text-meta text-bone-300 focus-within:border-bone-300 hover:border-bone-500 ${className || "flex"}`}
+      className={`relative h-7 cursor-pointer items-center gap-1.5 rounded-sm border border-rule-strong px-2.5 text-meta text-bone-300 focus-within:border-bone-300 focus-within:ring-1 focus-within:ring-bone-300 hover:border-bone-500 ${className || "flex"}`}
     >
       <span>{label}</span>
       <b className="max-w-[16ch] truncate font-medium text-bone-100">{shown}</b>
@@ -171,7 +184,13 @@ function Summary() {
   );
 }
 
-function SearchField({ ready }: { ready: boolean }) {
+const OFF_TITLE = {
+  model: "Search is off until the model is downloaded",
+  loading: "Search turns on once the engine has loaded",
+  failed: "Search is off: the search engine could not start",
+} as const;
+
+function SearchField({ ready, why }: { ready: boolean; why?: keyof typeof OFF_TITLE | null }) {
   const query = useSearchStore((s) => s.query);
   const setQuery = useSearchStore((s) => s.setQuery);
   const submit = useSearchStore((s) => s.submit);
@@ -191,8 +210,8 @@ function SearchField({ ready }: { ready: boolean }) {
 
   return (
     <div
-      className={`flex h-10 items-center gap-2.5 rounded-sm border bg-oxide-850 pl-3 pr-2 text-title font-medium focus-within:border-bone-300 ${ready ? "border-bone-700" : "border-rule-strong"}`}
-      title={ready ? undefined : "Search is off until the model is downloaded"}
+      className={`flex h-10 items-center gap-2.5 rounded-sm border bg-oxide-850 pl-3 pr-2 text-title font-medium focus-within:border-bone-300 focus-within:ring-1 focus-within:ring-bone-300 ${ready ? "border-bone-700" : "border-rule-strong"}`}
+      title={ready || !why ? undefined : OFF_TITLE[why]}
     >
       <Search aria-hidden size={16} strokeWidth={1.75} className="flex-none text-bone-500" />
       <input
@@ -258,7 +277,7 @@ function Chips({ ready }: { ready: boolean }) {
         })}
       </div>
       <span className="grow" />
-      <label className="flex h-[26px] w-44 flex-none items-center gap-1.5 rounded-xs border border-rule-strong px-2 text-meta text-bone-300 focus-within:border-bone-300">
+      <label className="flex h-[26px] w-44 flex-none items-center gap-1.5 rounded-xs border border-rule-strong px-2 text-meta text-bone-300 focus-within:border-bone-300 focus-within:ring-1 focus-within:ring-bone-300">
         <Tag aria-hidden size={13} strokeWidth={1.75} className="flex-none text-bone-500" />
         <input
           aria-label="Tag text"
@@ -279,13 +298,17 @@ function Chips({ ready }: { ready: boolean }) {
 /** The search band, filter toolbar and results of the workspace. Renders store state and sends intents. */
 export function SearchPane() {
   const overview = useAppStore((s) => s.overview);
-  const ready = defaultModel(overview)?.state === "ready";
+  const phase = useAppStore((s) => s.engine?.phase);
+  const modelReady = defaultModel(overview)?.state === "ready";
+  // While the engine loads or has failed a search could only fail: the banner above says why.
+  const off: "model" | "loading" | "failed" | null = !modelReady ? "model" : phase === "loading" ? "loading" : phase === "failed" ? "failed" : null;
+  const ready = off === null;
   const refreshLists = useSearchStore((s) => s.refreshLists);
   const libraryChanged = useSearchStore((s) => s.libraryChanged);
 
   useEffect(() => {
     void refreshLists();
-    const unlisten = events.libraryChanged.listen(() => libraryChanged());
+    const unlisten = events.libraryChanged.listen((e) => libraryChanged(e.payload.reason));
     return () => {
       void unlisten.then((u) => u());
     };
@@ -294,7 +317,7 @@ export function SearchPane() {
   return (
     <>
       <div className="px-5 pb-3 pt-3">
-        <SearchField ready={ready} />
+        <SearchField ready={ready} why={off} />
       </div>
       <Chips ready={ready} />
       <div className="flex min-h-11 flex-wrap items-center gap-x-2 gap-y-1 border-b border-rule px-5 py-2">
@@ -305,7 +328,7 @@ export function SearchPane() {
         <span aria-hidden className="mx-1 h-5 w-px bg-rule" />
         <OnlineSwitch />
       </div>
-      <ResultsTable ready={ready} />
+      <ResultsTable off={off} />
     </>
   );
 }

@@ -278,6 +278,7 @@ impl Store {
             depth: Cell::new(0),
         };
         migrations::migrate(&store.conn)?;
+        store.sync_decoder_version(crate::audio::DECODER_VERSION)?;
         Ok(store)
     }
 

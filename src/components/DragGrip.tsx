@@ -18,7 +18,8 @@ export function DragGrip({ audioId, label, disabled = false, text, large = false
   return (
     <span
       role="button"
-      tabIndex={disabled ? -1 : 0}
+      // A drag needs a pointer, so the grip is no tab stop: from the keyboard, Reveal in Explorer and Extract to… do the job.
+      tabIndex={-1}
       aria-disabled={disabled}
       aria-label={`Drag ${label}`}
       title="Drag into your DAW or NLE"

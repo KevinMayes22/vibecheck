@@ -43,6 +43,22 @@ impl Store {
         Ok(())
     }
 
+    /// Forgets every remembered decode failure when the decoder version recorded in `meta` differs from `version`
+    /// (or none was recorded), then records `version`. Returns whether the table was cleared. Called when the store
+    /// opens, with [`crate::audio::DECODER_VERSION`].
+    pub fn sync_decoder_version(&self, version: u32) -> Result<bool> {
+        const KEY: &str = "decoder_version";
+        let current = version.to_string();
+        if self.get_meta(KEY)?.as_deref() == Some(current.as_str()) {
+            return Ok(false);
+        }
+        self.atomic(|s| {
+            s.conn().execute("DELETE FROM decode_failures", [])?;
+            s.set_meta(KEY, &current)
+        })?;
+        Ok(true)
+    }
+
     // ---- stars ------------------------------------------------------------------------------
 
     /// Star a group (idempotent; keeps the original time).
@@ -175,6 +191,16 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// How many errors a root has recorded.
+    pub fn count_scan_errors(&self, root_id: RootId) -> Result<u64> {
+        let count: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM scan_errors WHERE root_id = ?1",
+            params![root_id],
+            |row| row.get(0),
+        )?;
+        Ok(u64::try_from(count).unwrap_or(0))
     }
 
     /// Clear a root's errors (typically at the start of its next scan).

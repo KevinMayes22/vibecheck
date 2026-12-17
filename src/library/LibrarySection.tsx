@@ -59,7 +59,7 @@ function RootRow({ root }: { root: RootDto }) {
         {scanning ? (
           <>
             <LoaderCircle aria-hidden size={12} strokeWidth={1.75} className="flex-none animate-spin text-leader-amber" />
-            <span className="truncate">Scanning · {path}</span>
+            <span className="truncate">Scanning · {root.volume_label} · {path}</span>
           </>
         ) : root.state === "offline" ? (
           <>
@@ -98,7 +98,7 @@ function RootRow({ root }: { root: RootDto }) {
       {errors > 0 && !scanning && readable && (
         <button type="button" onClick={() => void openErrors(root.id)} className="flex cursor-pointer items-center gap-1.5 pl-[26px] text-left text-meta text-leader-red">
           <TriangleAlert aria-hidden size={12} strokeWidth={1.75} />
-          {errors} file{errors === 1 ? "" : "s"} skipped
+          {errors} file{errors === 1 ? "" : "s"} failed to scan
         </button>
       )}
     </li>

@@ -229,6 +229,80 @@ fn an_offline_folder_is_waited_for_and_a_cancelled_one_is_left_alone() {
 }
 
 #[test]
+fn background_index_work_follows_the_setting_unless_an_update_was_accepted() {
+    let e = env_with(Some(two_models()), old_library);
+    let mut settings = e.core.settings();
+    settings.auto_rescan = false;
+    e.core.settings_set(settings).unwrap();
+    assert!(!e.core.background_index_work_allowed());
+    e.core
+        .side_store()
+        .unwrap()
+        .set_target_model(Some(&ModelRef::new(NEW, "r2")))
+        .unwrap();
+    assert!(
+        e.core.background_index_work_allowed(),
+        "accepting an update is the consent to re-index"
+    );
+}
+
+#[test]
+fn re_index_does_not_queue_a_root_that_is_being_removed() {
+    let e = env_with(Some(two_models()), old_library);
+    install(&e.core, OLD);
+    install(&e.core, NEW);
+    let root = e.add_root();
+    wait_until("the first scan records the root", || {
+        root_model(&e, root).is_some()
+    });
+    e.core
+        .side_store()
+        .unwrap()
+        .set_target_model(Some(&ModelRef::new(NEW, "r2")))
+        .unwrap();
+    {
+        let _guard = e.core.begin_removal(&[RootId(root)]);
+        e.core.resume_index_work();
+        let queue = e.core.scan_queue().unwrap();
+        assert!(queue.pending.is_empty() && queue.running.is_none());
+    }
+    e.core.resume_index_work();
+    wait_until("the root is re-indexed", || {
+        root_model(&e, root).as_deref() == Some(NEW)
+    });
+}
+
+#[test]
+fn a_cleanup_a_swap_left_behind_is_retried_and_never_touches_other_models() {
+    let e = env_with(Some(two_models()), old_library);
+    install(&e.core, OLD);
+    install(&e.core, NEW);
+    let old_dir = e.core.models.model_dir(OLD).unwrap();
+    let new_dir = e.core.models.model_dir(NEW).unwrap();
+    let side = e.core.side_store().unwrap();
+
+    // Nothing noted: a model that is neither active nor the target stays (the user may have downloaded it).
+    e.core.retry_model_cleanup();
+    assert!(new_dir.exists());
+
+    // The active model is never deleted, whatever the note says.
+    side.set_meta("model_files_pending_cleanup", OLD).unwrap();
+    e.core.retry_model_cleanup();
+    assert!(old_dir.exists());
+
+    // A noted old model is deleted and the note cleared.
+    side.set_meta("model_files_pending_cleanup", NEW).unwrap();
+    e.core.retry_model_cleanup();
+    assert!(!new_dir.exists());
+    assert_eq!(
+        side.get_meta("model_files_pending_cleanup")
+            .unwrap()
+            .as_deref(),
+        Some("")
+    );
+}
+
+#[test]
 fn switch_now_needs_the_new_model_downloaded() {
     let e = env_with(Some(two_models()), old_library);
     e.core

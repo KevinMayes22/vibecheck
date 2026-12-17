@@ -123,10 +123,15 @@ function FileStatus({ file, state, progress, busy, needsAccess, onRedownload }: 
     }
     case "corrupt":
       return (
-        <Button variant="danger" onClick={onRedownload} disabled={busy}>
-          <RefreshCw aria-hidden size={14} strokeWidth={1.75} />
-          Corrupt — click to re-download
-        </Button>
+        <>
+          <Button variant="danger" onClick={onRedownload} disabled={busy}>
+            <RefreshCw aria-hidden size={14} strokeWidth={1.75} />
+            Corrupt — click to re-download
+          </Button>
+          <span className="max-w-[44ch] text-right text-meta text-bone-500">
+            Checksum didn’t match the pinned SHA-256 — the file was discarded. Re-downloading resumes cleanly.
+          </span>
+        </>
       );
     case "missing":
       if (needsAccess) {

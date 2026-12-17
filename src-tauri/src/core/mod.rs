@@ -183,6 +183,8 @@ pub struct Core {
     pub(crate) rescan: Mutex<rescan::RescanGate>,
     /// Roots being removed or merged into another: no scan of them may be queued meanwhile.
     pub(crate) removing: Mutex<HashSet<RootId>>,
+    /// When the UI was last told (mid-scan) that new tracks are searchable, and how many the scan had embedded then.
+    pub(crate) scan_refresh: Mutex<Option<(std::time::Instant, RootId, u64)>>,
 }
 
 impl Core {
@@ -259,6 +261,7 @@ impl Core {
             drag_ready: Mutex::new(None),
             rescan: Mutex::new(rescan::RescanGate::default()),
             removing: Mutex::new(HashSet::new()),
+            scan_refresh: Mutex::new(None),
         });
         core.start_scan_queue();
         Ok(core)

@@ -2,8 +2,8 @@ import { create } from "zustand";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { commands, events } from "./bindings";
 import type { PreparePackProgress, ResultRowDto, TrackKindDto, WindowScoreDto } from "./bindings";
-import { useSearchStore } from "./search-store";
-import type { PlayerIntent } from "./search-store";
+import { shortlistRow, useSearchStore } from "./search-store";
+import type { PlayerIntent, RowSource } from "./search-store";
 import { describe } from "./store";
 import { useToastStore } from "./toast";
 
@@ -31,10 +31,12 @@ export interface PlayerTrack {
   /** Where the row's best window starts (from the search), only when `audioId` is the row's own audio. */
   bestStartSec: number | null;
   starred: boolean;
+  /** The list it was played from: previous / next walk that list. */
+  source: RowSource;
 }
 
 /** The track a result row plays when `audioId` is chosen (the row's own audio, or one of its members). */
-export function trackFromRow(row: ResultRowDto, audioId: number, searchId: number | null): PlayerTrack {
+export function trackFromRow(row: ResultRowDto, audioId: number, searchId: number | null, source: RowSource = "results"): PlayerTrack {
   const own = audioId === row.audio_id;
   const member = row.members.find((m) => m.audio_id === audioId);
   const title = own ? (row.group_type === "song" && row.label ? `${row.name} ${row.label}` : row.name) : `${row.name} ${member?.label ?? ""}`.trim();
@@ -50,6 +52,7 @@ export function trackFromRow(row: ResultRowDto, audioId: number, searchId: numbe
     rowDurationSec: row.duration_sec ?? null,
     bestStartSec: own ? row.best_start_sec : null,
     starred: row.starred,
+    source,
   };
 }
 
@@ -83,7 +86,7 @@ interface PlayerState {
   seekBy: (delta: number) => void;
   jumpToBest: () => void;
   fromStart: () => void;
-  /** Previous / next result of the current search. */
+  /** Previous / next row of the list the track was played from (results, or the shortlist). */
   step: (delta: 1 | -1) => void;
   setVolume: (volume: number) => void;
   toggleMute: () => void;
@@ -92,6 +95,8 @@ interface PlayerState {
   extract: () => Promise<void>;
   /** Stops preparing the file (the backend stops copying the pack). */
   cancelPrepare: () => void;
+  /** Forgets the loaded track (it left the library). */
+  clear: () => void;
 }
 
 /** The one `<audio>`; created once so playback survives navigating between screens. */
@@ -290,19 +295,22 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
 
     step: (delta) => {
       const track = get().track;
-      const { response } = useSearchStore.getState();
-      const rows = response?.rows ?? [];
+      const search = useSearchStore.getState();
+      const source: RowSource = track?.source ?? "results";
+      const rows = source === "shortlist" ? search.shortlist.map(shortlistRow) : (search.response?.rows ?? []);
       if (rows.length === 0) return;
       let index = track ? rows.findIndex((r) => r.group_id === track.groupId) : -1;
       if (index < 0) index = delta > 0 ? -1 : rows.length;
       for (let i = index + delta; i >= 0 && i < rows.length; i += delta) {
         const row = rows[i];
         if (!row?.online) continue; // an offline row would only toast; the next playable one is what "next" means
-        useSearchStore.getState().setActive(i);
-        useSearchStore.getState().play(row, row.audio_id, row.best_start_sec);
+        if (source === "shortlist") search.setShortlistActive(i);
+        else search.setActive(i);
+        search.play(row, row.audio_id, row.best_start_sec, source);
         return;
       }
-      useToastStore.getState().show(delta > 0 ? "That was the last result." : "That was the first result.");
+      const what = source === "shortlist" ? "entry" : "result";
+      useToastStore.getState().show(delta > 0 ? `That was the last ${what}.` : `That was the first ${what}.`);
     },
 
     setVolume: (next) => {
@@ -375,6 +383,14 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       }
     },
 
+    clear: () => {
+      current = null;
+      audio.removeAttribute("src");
+      audio.load();
+      set({ track: null, phase: "idle", pack: null, paused: true, currentSec: 0, durationSec: null, windows: null, bestStartSec: null });
+      setSearchPlaying(null);
+    },
+
     cancelPrepare: () => {
       if (get().phase !== "preparing") return;
       // The request the backend is still working on: it stops copying and cleans up; its late result is ignored.
@@ -395,13 +411,32 @@ export function connectPlayer(): () => void {
     handleIntent(intent);
   });
   const listened = events.preparePackProgress.listen((e) => onProgress(e.payload));
+  const library = events.libraryChanged.listen((e) => {
+    if (e.payload.reason === "root_removed" || e.payload.reason === "scan") void dropIfGone(player());
+  });
   const onKey = (e: KeyboardEvent) => handleKey(e, player());
   document.addEventListener("keydown", onKey);
   return () => {
     unsubscribe();
     document.removeEventListener("keydown", onKey);
     void listened.then((unlisten) => unlisten());
+    void library.then((unlisten) => unlisten());
   };
+}
+
+/** The track's folder was removed (or its file pruned by a scan): stop showing it. The backend says whether it is still known. */
+async function dropIfGone(player: PlayerState) {
+  const track = player.track;
+  if (!track || player.phase === "idle") return;
+  try {
+    await commands.checkLocationOnline(track.audioId);
+  } catch (error) {
+    if (typeof error !== "object" || error === null || !("kind" in error) || error.kind !== "not_found") return;
+    if (usePlayerStore.getState().track?.audioId !== track.audioId) return;
+    player.pause();
+    usePlayerStore.getState().clear();
+    useToastStore.getState().show(`${track.title} is no longer in your library.`);
+  }
 }
 
 function handleIntent(intent: PlayerIntent) {
@@ -412,8 +447,8 @@ function handleIntent(intent: PlayerIntent) {
   } else if (intent.action === "reveal") {
     player.reveal(intent.audioId);
   } else {
-    const row = useSearchStore.getState().rowForGroup(intent.groupId);
-    if (row) player.play(trackFromRow(row, intent.audioId, intent.searchId), intent.startSec);
+    const row = useSearchStore.getState().rowForGroup(intent.groupId, intent.source);
+    if (row) player.play(trackFromRow(row, intent.audioId, intent.searchId, intent.source), intent.startSec);
   }
 }
 

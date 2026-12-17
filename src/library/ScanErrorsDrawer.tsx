@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { Copy, RefreshCw, TriangleAlert, X } from "lucide-react";
 import { Button } from "../components/Button";
 import { useLibraryStore } from "../library-store";
@@ -18,6 +18,14 @@ export function ScanErrorsDrawer() {
   const rootId = useLibraryStore((s) => s.errorsRoot);
   const errors = useLibraryStore((s) => s.errors);
   const { closeErrors, selectErrorsRoot, rescan } = useLibraryStore.getState();
+  const closeButton = useRef<HTMLButtonElement>(null);
+  // Focus moves into the drawer when it opens and returns to what opened it when it closes.
+  useEffect(() => {
+    if (!open) return;
+    const before = document.activeElement as HTMLElement | null;
+    closeButton.current?.focus();
+    return () => before?.focus?.();
+  }, [open]);
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
@@ -55,7 +63,7 @@ export function ScanErrorsDrawer() {
             </select>
           </label>
         )}
-        <button type="button" aria-label="Close scan errors" onClick={closeErrors} className={ICON_BUTTON}>
+        <button ref={closeButton} type="button" aria-label="Close scan errors" onClick={closeErrors} className={ICON_BUTTON}>
           <X aria-hidden size={16} strokeWidth={1.75} />
         </button>
       </header>

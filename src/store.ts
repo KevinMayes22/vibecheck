@@ -66,6 +66,7 @@ interface AppState {
   saveSettings: (settings: Settings) => Promise<void>;
   openModelPage: (modelId: string) => Promise<void>;
   openModelsFolder: () => Promise<void>;
+  openNotices: () => Promise<void>;
   /** "Update" / "Resume": the backend downloads the new model, then re-indexes in the background. */
   startUpdate: () => Promise<void>;
   /** "Later": the backend hides the prompt for this session. */
@@ -276,6 +277,14 @@ export const useAppStore = create<AppState>((set, get) => {
     openModelPage: async (modelId) => {
       try {
         await commands.openModelPage(modelId);
+      } catch (error) {
+        set({ error: describe(error) });
+      }
+    },
+
+    openNotices: async () => {
+      try {
+        await commands.openNotices();
       } catch (error) {
         set({ error: describe(error) });
       }

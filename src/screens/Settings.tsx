@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { ReactNode } from "react";
-import { CircleAlert, CircleCheck, CircleStop, FolderOpen, KeyRound, Upload } from "lucide-react";
+import { CircleAlert, CircleCheck, CircleStop, FileText, FolderOpen, KeyRound, Upload } from "lucide-react";
 import type { DeviceSetting } from "../bindings";
 import { Button } from "../components/Button";
 import { DEVICE_LABELS } from "../components/DeviceBadge";
@@ -242,6 +242,22 @@ function TokenSection() {
   );
 }
 
+function AboutSection() {
+  const openNotices = useAppStore((s) => s.openNotices);
+  return (
+    <Section caption="About">
+      <span className="font-medium">VibeCheck {__APP_VERSION__}</span>
+      <div>
+        <Button variant="ghost" onClick={() => void openNotices()}>
+          <FileText aria-hidden size={14} strokeWidth={1.75} />
+          Third-party notices
+        </Button>
+      </div>
+      <span className={HELP}>Licences of the open-source components and Microsoft runtimes VibeCheck ships with.</span>
+    </Section>
+  );
+}
+
 export function Settings() {
   const error = useAppStore((s) => s.error);
   return (
@@ -262,6 +278,7 @@ export function Settings() {
           <SearchSection />
           <ModelsSection />
           <TokenSection />
+          <AboutSection />
         </div>
       </div>
     </Shell>

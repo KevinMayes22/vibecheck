@@ -10,6 +10,7 @@ mod dto;
 mod events;
 mod host;
 mod logging;
+mod notices;
 mod paths;
 mod settings;
 
@@ -77,6 +78,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::extract_cache_clear,
             commands::open_model_page,
             commands::open_models_folder,
+            commands::open_notices,
             commands::pick_folder,
             commands::pick_files,
             commands::model_update_state,

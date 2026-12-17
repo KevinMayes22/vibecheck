@@ -88,6 +88,10 @@ Prove the Rust-native design: Rust produces the same embeddings as the Python re
   before tokenising; `TextTooLong { len, limit, unit: TextUnit }` (was `{ tokens, limit }`). Resampler rejects rates
   < 1 kHz and approximations > 1000 ppm (`AudioError::UnsupportedSampleRate`; a scan of 1 kHz..5.6 MHz found none
   over). CI caches `~/AppData/Local/ort.pyke.io` keyed on the ort-sys version. Tests: 210 unit + 19 audio + 15 parity
-  (models present: all run; `VC_MODELS_DIR`=empty dir: 7 model tests SKIP, 3 tokenizer tests run on the fixture;
+  (models present: all run; `VC_MODELS_DIR`=empty dir: 5 model tests SKIP, 3 tokenizer tests run on the fixture;
   `VC_REQUIRE_MODELS=1` + empty dir: 8 fail as intended; partial dir: 8 fail listing missing files) + 3 ignored
   (DirectML 2/2 rerun locally: pass, same numbers). Gates: fmt, clippy -D warnings, test, pnpm build, pnpm test 1/1.
+- 2026-12-17 builder: merged main (VC-25 archives; `ArchiveError` wraps `AudioError` non-exhaustively, so the new
+  `UnsupportedSampleRate` needs no change there). Gates on the merged tree: fmt ok; clippy -D warnings ok; cargo test
+  --workspace = 260 unit (+3 ignored) + 19 audio + 15 parity + 3 ignored GPU; same three model-dir modes rechecked;
+  pnpm build ok; pnpm test 1/1.

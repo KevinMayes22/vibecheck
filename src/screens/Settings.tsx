@@ -68,6 +68,48 @@ function DeviceSection() {
   );
 }
 
+function SearchSection() {
+  const settings = useAppStore((s) => s.settings);
+  const saveSettings = useAppStore((s) => s.saveSettings);
+  const [draft, setDraft] = useState<string | null>(null);
+  if (!settings) return null;
+  const template = draft ?? settings.query_template;
+  const commit = () => {
+    if (draft !== null && draft !== settings.query_template) void saveSettings({ ...settings, query_template: draft });
+    setDraft(null);
+  };
+  return (
+    <Section caption="Search">
+      <label className="flex items-center gap-2 font-medium">
+        <input
+          type="checkbox"
+          checked={settings.caption_template}
+          onChange={(e) => void saveSettings({ ...settings, caption_template: e.target.checked })}
+        />
+        Caption template
+      </label>
+      <label htmlFor="query-template" className="text-meta text-bone-500">
+        Template
+      </label>
+      <input
+        id="query-template"
+        type="text"
+        spellCheck={false}
+        disabled={!settings.caption_template}
+        value={template}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => e.key === "Enter" && commit()}
+        className={`${FIELD} w-full max-w-[460px] bg-transparent disabled:text-bone-700`}
+      />
+      <span className={HELP}>
+        Off: your query is searched exactly as typed. On: it goes into the template at {"{query}"} first, which can help
+        short or abstract queries but pulls results toward the same few tracks. A template without {"{query}"} is reset.
+      </span>
+    </Section>
+  );
+}
+
 function ModelsSection() {
   const overview = useAppStore((s) => s.overview);
   const running = useAppStore((s) => s.running);
@@ -215,6 +257,7 @@ export function Settings() {
             </p>
           )}
           <DeviceSection />
+          <SearchSection />
           <ModelsSection />
           <TokenSection />
         </div>

@@ -14,6 +14,8 @@ export function mockBindings() {
     engineState: vi.fn(),
     deviceGet: vi.fn(),
     deviceSet: vi.fn(),
+    settingsGet: vi.fn((): Promise<unknown> => Promise.resolve(null)),
+    settingsSet: vi.fn((s: unknown): Promise<unknown> => Promise.resolve(s)),
     modelDownload: vi.fn(),
     modelCancel: vi.fn(() => Promise.resolve(null)),
     modelImport: vi.fn(),

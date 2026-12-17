@@ -244,6 +244,34 @@ describe("Settings → Models", () => {
     expect((await screen.findByTestId("active-device")).textContent).toContain("CPU");
   });
 
+  it("caption template is opt-in and saves the template text", async () => {
+    const stored = {
+      device: "auto" as const,
+      caption_template: false,
+      query_template: "This is a piece of music that sounds like: {query}",
+      auto_rescan: true,
+      extract_cache_limit_mb: 10240,
+    };
+    commands.settingsGet.mockResolvedValue(stored);
+    commands.settingsSet.mockImplementation((s: unknown) => Promise.resolve(s));
+    await toSettings(model(["ready", "ready", "ready", "ready"]));
+    const toggle = screen.getByRole("checkbox", { name: "Caption template" });
+    expect((toggle as HTMLInputElement).checked).toBe(false);
+    expect((screen.getByLabelText("Template") as HTMLInputElement).disabled).toBe(true);
+    fireEvent.click(toggle);
+    await waitFor(() => expect(commands.settingsSet).toHaveBeenCalledWith({ ...stored, caption_template: true }));
+    const field = await waitFor(() => {
+      const f = screen.getByLabelText("Template") as HTMLInputElement;
+      expect(f.disabled).toBe(false);
+      return f;
+    });
+    fireEvent.change(field, { target: { value: "Music like {query}" } });
+    fireEvent.blur(field);
+    await waitFor(() =>
+      expect(commands.settingsSet).toHaveBeenLastCalledWith({ ...stored, caption_template: true, query_template: "Music like {query}" }),
+    );
+  });
+
   it("lists the files, the storage path, and opens the folder", async () => {
     await toSettings(model(["ready", "ready", "ready", "ready"]));
     expect(screen.getAllByText("Ready")).toHaveLength(4);

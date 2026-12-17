@@ -61,11 +61,11 @@ pub struct WindowArgs {
 /// Query wording.
 #[derive(Debug, Args)]
 pub struct QueryArgs {
-    /// Embed the query exactly as typed (no caption template).
+    /// Embed the query exactly as typed (the default; kept for explicitness).
     #[arg(long, conflicts_with = "template")]
     pub raw: bool,
 
-    /// Caption template with {query}; default: "This is a piece of music that sounds like: {query}".
+    /// Caption template with {query}, e.g. "This is a piece of music that sounds like: {query}"; default: none (raw).
     #[arg(long, value_name = "TEXT")]
     pub template: Option<String>,
 

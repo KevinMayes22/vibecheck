@@ -1,0 +1,477 @@
+//! Library roots (add / remove / rebind / watch), packs, stars and scan errors.
+//!
+//! Startup follows the VC-07 notes: `refresh_volumes` (collect rebind proposals) -> `root_statuses` for the initial
+//! state (the watcher's first poll is a silent baseline) -> `RootWatcher`; on every `RootOnline` the volumes are
+//! refreshed again. Everything that can block on a network share runs on a worker thread with a side connection.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Weak};
+
+use vc_core::search::SearchIndex;
+use vc_core::store::{GcReport, GroupId, RootId, TrackKind, VolumeId};
+use vc_core::volumes::{
+    DEFAULT_POLL_INTERVAL, RootAdded, RootEvent, RootState, RootStatus, RootWatcher, RootsSnapshot,
+    SerialMatch, VolumeError, add_root_with, confirm_rebind, refresh_volumes, root_status,
+};
+
+use super::{Core, available_path, lock, now, read, spawn_named, write};
+use crate::dto::{
+    AppError, PackDto, RebindProposalDto, RootAddDto, RootDto, RootStateDto, ScanErrorDto,
+    SerialMatchDto, ShortlistEntryDto, TrackKindDto, path_string,
+};
+use crate::events::{
+    AppEvent, LibraryChange, LibraryChanged, RootMissing, RootOffline, RootOnline, RootUnconfirmed,
+};
+
+impl Core {
+    // ---- startup and watching -------------------------------------------------------------------------------------
+
+    /// VC-07 startup flow, then the watcher. Runs on a worker thread.
+    pub(crate) fn startup_roots(self: &Arc<Self>) {
+        match self.side_store() {
+            Ok(side) => match refresh_volumes(&side, &*self.volumes, now()) {
+                Ok(refresh) => {
+                    for rebind in &refresh.proposed {
+                        tracing::info!(
+                            volume = rebind.volume_id.0,
+                            label = %rebind.label,
+                            "a connected drive looks like a stored one (needs confirmation)"
+                        );
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "cannot refresh volumes"),
+            },
+            Err(e) => tracing::warn!(error = %e, "cannot open the library to refresh volumes"),
+        }
+        match self.refresh_roots() {
+            Ok(statuses) => tracing::info!(roots = statuses.len(), "library roots read"),
+            Err(e) => tracing::warn!(error = %e, "cannot read the state of the library roots"),
+        }
+        self.start_watcher();
+    }
+
+    fn start_watcher(self: &Arc<Self>) {
+        let weak: Weak<Core> = Arc::downgrade(self);
+        let load_from = weak.clone();
+        let load = move || match load_from.upgrade() {
+            Some(core) => RootsSnapshot::load(&lock(&core.store)).map_err(VolumeError::from),
+            None => Ok(RootsSnapshot::default()),
+        };
+        let (watcher, events) =
+            match RootWatcher::spawn(Arc::clone(&self.volumes), load, DEFAULT_POLL_INTERVAL) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    tracing::error!(error = %e, "cannot start the drive watcher");
+                    return;
+                }
+            };
+        *lock(&self.watcher) = Some(watcher);
+        spawn_named("vc-root-events", move || {
+            // The loop ends when the watcher (and with it the sender) is dropped.
+            while let Ok(event) = events.recv() {
+                let Some(core) = weak.upgrade() else { break };
+                core.on_root_event(event);
+            }
+        });
+    }
+
+    /// Reacts to a watcher event: refresh what the UI and search rely on, then tell the UI.
+    pub(crate) fn on_root_event(&self, event: RootEvent) {
+        match event {
+            RootEvent::RootOnline { root_id, path } => {
+                // A reconnected drive may carry a new label or serial.
+                if let Ok(side) = self.side_store()
+                    && let Err(e) = refresh_volumes(&side, &*self.volumes, now())
+                {
+                    tracing::warn!(error = %e, "cannot refresh volumes");
+                }
+                self.refresh_after_event();
+                self.emit(AppEvent::RootOnline(RootOnline {
+                    root_id: root_id.0,
+                    path: path_string(&path),
+                }));
+            }
+            RootEvent::RootOffline {
+                root_id,
+                volume_label,
+            } => {
+                self.refresh_after_event();
+                self.emit(AppEvent::RootOffline(RootOffline {
+                    root_id: root_id.0,
+                    volume_label,
+                }));
+            }
+            RootEvent::RootMissing { root_id, path } => {
+                self.refresh_after_event();
+                self.emit(AppEvent::RootMissing(RootMissing {
+                    root_id: root_id.0,
+                    path: path_string(&path),
+                }));
+            }
+            RootEvent::RootUnconfirmed {
+                root_id,
+                path,
+                rebind,
+            } => {
+                self.refresh_after_event();
+                self.emit(AppEvent::RootUnconfirmed(RootUnconfirmed {
+                    root_id: root_id.0,
+                    path: path_string(&path),
+                    rebind: RebindProposalDto::from(&rebind),
+                }));
+            }
+        }
+    }
+
+    fn refresh_after_event(&self) {
+        if let Err(e) = self.refresh_roots() {
+            tracing::warn!(error = %e, "cannot refresh the state of the library roots");
+        }
+    }
+
+    // ---- state cache ----------------------------------------------------------------------------------------------
+
+    /// Re-reads every root's state (blocking: may wait for a dead share), allows readable roots in the asset scope
+    /// and updates the cache search and playback use.
+    pub(crate) fn refresh_roots(&self) -> Result<Vec<RootStatus>, AppError> {
+        let snapshot = RootsSnapshot::load(&self.side_store()?)?;
+        let statuses = snapshot.resolve(&*self.volumes)?;
+        for status in &statuses {
+            if let Some(path) = available_path(&status.state) {
+                self.allow_asset_dir(path);
+            }
+        }
+        let mut cache = write(&self.roots);
+        cache.statuses.clone_from(&statuses);
+        cache.loaded = true;
+        Ok(statuses)
+    }
+
+    /// Allows `dir` in the asset scope once.
+    fn allow_asset_dir(&self, dir: &Path) {
+        if lock(&self.allowed_dirs).insert(dir.to_path_buf()) {
+            self.host.allow_asset_dir(dir);
+        }
+    }
+
+    pub(crate) fn ensure_roots_loaded(&self) -> Result<(), AppError> {
+        if read(&self.roots).loaded {
+            return Ok(());
+        }
+        self.refresh_roots().map(|_| ())
+    }
+
+    /// Roots whose files can be read now. A failure to read the drive state counts as "none online".
+    pub(crate) fn available_root_ids(&self) -> std::collections::HashSet<RootId> {
+        if let Err(e) = self.ensure_roots_loaded() {
+            tracing::warn!(error = %e, "cannot tell which roots are online");
+        }
+        read(&self.roots).available_ids()
+    }
+
+    // ---- commands -------------------------------------------------------------------------------------------------
+
+    /// Every root with its state.
+    pub fn roots_list(&self) -> Result<Vec<RootDto>, AppError> {
+        self.ensure_roots_loaded()?;
+        let statuses = read(&self.roots).statuses.clone();
+        let store = lock(&self.store);
+        statuses
+            .iter()
+            .map(|status| {
+                let track_count = store.count_locations(status.root.id)?;
+                Ok(root_dto(
+                    status,
+                    u32::try_from(track_count).unwrap_or(u32::MAX),
+                ))
+            })
+            .collect()
+    }
+
+    /// Adds a folder as a library root. Does not scan (VC-13b's queue does). A folder inside an existing root is
+    /// refused (`Covered`); a parent absorbs the roots below it. A folder on a drive that looks like a stored one
+    /// comes back as `RebindProposed`: ask the user, then `rebind_confirm`, or add again with `new_volume`.
+    pub fn root_add(
+        &self,
+        path: &str,
+        serial_match: SerialMatchDto,
+    ) -> Result<RootAddDto, AppError> {
+        let serial_match = match serial_match {
+            SerialMatchDto::Propose => SerialMatch::Propose,
+            SerialMatchDto::NewVolume => SerialMatch::NewVolume,
+        };
+        // Blocking on a share: use a side connection.
+        let side = self.side_store()?;
+        let added = add_root_with(&side, &*self.volumes, Path::new(path), now(), serial_match)?;
+        Ok(match added {
+            RootAdded::Added {
+                root_id,
+                absorbed,
+                path,
+            } => {
+                tracing::info!(root = root_id.0, absorbed = absorbed.len(), "root added");
+                self.library_changed(LibraryChange::RootAdded);
+                RootAddDto::Added {
+                    root_id: root_id.0,
+                    absorbed: absorbed.iter().map(|id| id.0).collect(),
+                    path: path_string(&path),
+                }
+            }
+            RootAdded::AlreadyAdded { root_id, path } => RootAddDto::AlreadyAdded {
+                root_id: root_id.0,
+                path: path_string(&path),
+            },
+            RootAdded::RebindProposed { rebind, path } => RootAddDto::RebindProposed {
+                rebind: RebindProposalDto::from(&rebind),
+                path: path_string(&path),
+            },
+        })
+    }
+
+    /// The user said the connected drive is the stored one: move the stored volume to it (its roots, tracks and stars
+    /// follow). With `then_add`, the folder that triggered the question is added right after.
+    pub fn rebind_confirm(
+        &self,
+        volume_id: i64,
+        key: &str,
+        then_add: Option<&str>,
+    ) -> Result<Option<RootAddDto>, AppError> {
+        {
+            let side = self.side_store()?;
+            confirm_rebind(&side, &*self.volumes, VolumeId(volume_id), key, now())?;
+        }
+        tracing::info!(volume = volume_id, "drive rebound after confirmation");
+        self.library_changed(LibraryChange::VolumeRebound);
+        then_add
+            .map(|path| self.root_add(path, SerialMatchDto::Propose))
+            .transpose()
+    }
+
+    /// Removes a root and the tracks that only it held (the user's explicit action).
+    pub fn root_remove(&self, root_id: i64) -> Result<(), AppError> {
+        let report = lock(&self.store).remove_root(RootId(root_id))?;
+        tracing::info!(
+            root = root_id,
+            audio_deleted = report.audio_deleted,
+            "root removed"
+        );
+        self.apply_gc_report(&report);
+        self.library_changed(LibraryChange::RootRemoved);
+        Ok(())
+    }
+
+    /// The user confirms a root whose folder is gone from a connected drive: remove it. Refused unless the root is
+    /// really `missing` right now, so a click while the drive is unplugged cannot delete anything.
+    pub fn root_confirm_missing(&self, root_id: i64) -> Result<(), AppError> {
+        let status = {
+            let side = self.side_store()?;
+            root_status(&side, &*self.volumes, RootId(root_id))?
+        }
+        .ok_or_else(|| AppError::not_found("root"))?;
+        match status.state {
+            RootState::Missing { .. } => self.root_remove(root_id),
+            _ => Err(AppError::invalid(
+                "the folder is not missing: its drive is offline or the folder is back",
+            )),
+        }
+    }
+
+    /// Applies a store garbage-collection report to the in-memory index (see the table in `vc_core::search`).
+    pub(crate) fn apply_gc_report(&self, report: &GcReport) {
+        self.catalog_changed();
+        let store = lock(&self.store);
+        let delta = read(&self.index)
+            .as_ref()
+            .map(|index| index.gc_delta(&store, report));
+        drop(store);
+        match delta {
+            Some(Ok(delta)) => {
+                if let Some(index) = write(&self.index).as_mut() {
+                    index.apply_delta(delta);
+                }
+            }
+            Some(Err(e)) => tracing::warn!(error = %e, "cannot update the search index"),
+            None => {}
+        }
+    }
+
+    /// Roots, groups or overrides changed in the store: re-read the whole catalog into the index and the root cache,
+    /// and tell the UI.
+    pub(crate) fn library_changed(&self, reason: LibraryChange) {
+        self.catalog_changed();
+        if read(&self.index).is_some() {
+            match self
+                .side_store()
+                .and_then(|side| Ok(SearchIndex::reload_delta(&side)?))
+            {
+                Ok(delta) => {
+                    if let Some(index) = write(&self.index).as_mut() {
+                        index.apply_delta(delta);
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "cannot update the search index"),
+            }
+        }
+        if let Err(e) = self.refresh_roots() {
+            tracing::warn!(error = %e, "cannot refresh the state of the library roots");
+        }
+        self.emit(AppEvent::LibraryChanged(LibraryChanged { reason }));
+    }
+
+    // ---- packs ----------------------------------------------------------------------------------------------------
+
+    /// Every pack with its kind (after overrides) and size, for the pack filter and the Music / SFX override.
+    pub fn packs_list(&self) -> Result<Vec<PackDto>, AppError> {
+        let store = lock(&self.store);
+        let overrides: BTreeMap<String, TrackKind> =
+            store.list_pack_overrides()?.into_iter().collect();
+        // pack -> (rows per kind: music, sfx)
+        let mut counts: BTreeMap<String, [u32; 2]> = BTreeMap::new();
+        for group in store.list_groups()? {
+            let entry = counts.entry(group.pack).or_default();
+            entry[usize::from(group.kind == TrackKind::Sfx)] += 1;
+        }
+        Ok(counts
+            .into_iter()
+            .map(|(pack, [music, sfx])| {
+                let overridden = overrides.get(&pack).copied();
+                let kind = overridden.unwrap_or(if sfx > music {
+                    TrackKind::Sfx
+                } else {
+                    TrackKind::Music
+                });
+                PackDto {
+                    pack,
+                    kind: kind.into(),
+                    overridden: overridden.is_some(),
+                    group_count: music + sfx,
+                }
+            })
+            .collect())
+    }
+
+    /// Forces a pack to Music or SFX, or (with `None`) clears the override.
+    pub fn pack_kind_override(
+        &self,
+        pack: &str,
+        kind: Option<TrackKindDto>,
+    ) -> Result<(), AppError> {
+        {
+            let store = lock(&self.store);
+            match kind {
+                Some(kind) => store.set_pack_override(pack, kind.into())?,
+                None => store.clear_pack_override(pack)?,
+            }
+        }
+        self.library_changed(LibraryChange::PackOverride);
+        Ok(())
+    }
+
+    // ---- stars ----------------------------------------------------------------------------------------------------
+
+    /// Adds a row to the shortlist.
+    pub fn star(&self, group_id: i64) -> Result<(), AppError> {
+        let store = lock(&self.store);
+        if store.get_group(GroupId(group_id))?.is_none() {
+            return Err(AppError::not_found("group"));
+        }
+        store.star_group(GroupId(group_id), now())?;
+        Ok(())
+    }
+
+    /// Removes a row from the shortlist.
+    pub fn unstar(&self, group_id: i64) -> Result<(), AppError> {
+        lock(&self.store).unstar_group(GroupId(group_id))?;
+        Ok(())
+    }
+
+    /// The shortlist, most recently starred first. Rows on a disconnected drive are flagged `online: false` but kept.
+    pub fn shortlist_list(&self) -> Result<Vec<ShortlistEntryDto>, AppError> {
+        let available = self.available_root_ids();
+        let store = lock(&self.store);
+        let mut entries = Vec::new();
+        for (group_id, starred_at) in store.list_starred()? {
+            let Some(group) = store.get_group(group_id)? else {
+                continue;
+            };
+            // What to play: Main, else the first embedded member, else the first member.
+            let member = group
+                .main_audio_id
+                .and_then(|main| group.members.iter().find(|m| m.audio_id == main))
+                .or_else(|| group.members.iter().find(|m| m.embedded))
+                .or_else(|| group.members.first());
+            let Some(member) = member else { continue };
+            let facts = store.audio_facts(&[member.audio_id])?.pop();
+            entries.push(ShortlistEntryDto {
+                group_id: group.id.0,
+                group_type: group.group_type.into(),
+                name: group.name,
+                pack: group.pack,
+                kind: group.kind.into(),
+                audio_id: member.audio_id.0,
+                label: member.label.clone(),
+                duration_sec: facts.as_ref().and_then(|f| f.duration_sec),
+                title: facts.as_ref().and_then(|f| f.title.clone()),
+                artist: facts.as_ref().and_then(|f| f.artist.clone()),
+                album: facts.as_ref().and_then(|f| f.album.clone()),
+                bpm: facts.as_ref().and_then(|f| f.bpm),
+                online: facts
+                    .as_ref()
+                    .is_some_and(|f| f.roots.iter().any(|r| available.contains(r))),
+                member_count: u32::try_from(group.members.len()).unwrap_or(u32::MAX),
+                starred_at,
+            });
+        }
+        Ok(entries)
+    }
+
+    // ---- scan errors ----------------------------------------------------------------------------------------------
+
+    /// The per-file errors recorded for a root, newest first.
+    pub fn scan_errors_list(&self, root_id: i64) -> Result<Vec<ScanErrorDto>, AppError> {
+        Ok(lock(&self.store)
+            .list_scan_errors(RootId(root_id))?
+            .into_iter()
+            .map(|e| ScanErrorDto {
+                id: e.id,
+                root_id: e.root_id.0,
+                location: e.location,
+                error: e.error,
+                at: e.at,
+            })
+            .collect())
+    }
+}
+
+fn root_dto(status: &RootStatus, track_count: u32) -> RootDto {
+    let (state, current_path, error, rebind) = match &status.state {
+        RootState::Online { path } => (RootStateDto::Online, Some(path_string(path)), None, None),
+        RootState::Unconfirmed { path, rebind } => (
+            RootStateDto::Unconfirmed,
+            Some(path_string(path)),
+            None,
+            Some(RebindProposalDto::from(rebind)),
+        ),
+        RootState::Offline => (RootStateDto::Offline, None, None, None),
+        RootState::Missing { path } => (RootStateDto::Missing, Some(path_string(path)), None, None),
+        RootState::Unreadable { path, error } => (
+            RootStateDto::Unreadable,
+            Some(path_string(path)),
+            Some(error.clone()),
+            None,
+        ),
+    };
+    RootDto {
+        id: status.root.id.0,
+        volume_id: status.root.volume_id.0,
+        volume_label: status.volume_label.clone(),
+        display_path: status.root.display_path.clone(),
+        current_path,
+        state,
+        error,
+        rebind,
+        last_scanned_at: status.root.last_scanned_at,
+        track_count,
+    }
+}

@@ -16,5 +16,26 @@ crate-type = ["rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-dialog = "2.9"
+tauri-plugin-drag = "2.2"
+tauri-plugin-opener = "2.7"
+tauri-plugin-single-instance = "2.5"
+# Typed commands and events -> `src/bindings.ts` (exported in debug builds and by the `export_bindings` test).
+specta = { version = "=2.0.0-rc.29", features = ["derive"] }
+specta-typescript = "0.0.16"
+tauri-specta = { version = "=2.0.0-rc.30", features = ["derive", "typescript"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2.0.21"
+tracing = "0.1.45"
+tracing-appender = "0.2.6"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
 vc-core = { path = "../crates/vc-core" }
+
+[dev-dependencies]
+crc32fast = "1.5.6"
+tempfile = "3.27.0"
+# Stored-only zips for the playback tests.
+zip = { version = "9.9.0", default-features = false }
+vc-core = { path = "../crates/vc-core", features = ["test-util"] }

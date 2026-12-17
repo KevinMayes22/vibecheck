@@ -1,0 +1,372 @@
+//! Tauri commands: thin async wrappers. Each runs its [`Core`] method on a blocking thread, so nothing that touches
+//! disk, drives, the network or the models ever runs on the UI thread or the async executor.
+//!
+//! Scan queue / progress / cancel / rescan commands are VC-13b's.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use tauri::{AppHandle, State};
+use tauri_plugin_dialog::DialogExt;
+
+use crate::core::Core;
+use crate::dto::{
+    AppError, DeviceInfoDto, EngineStateDto, EvictReportDto, ExtractCacheInfoDto, ImportOutcomeDto,
+    LocationOnlineDto, ModelStatusDto, ModelsOverviewDto, MoreLikeThisRequestDto, PackDto,
+    PreparedAudioDto, RootAddDto, RootDto, ScanErrorDto, SearchRequestDto, SearchResponseDto,
+    SerialMatchDto, ShortlistEntryDto, TrackKindDto, WindowScoreDto, path_string,
+};
+use crate::settings::{DeviceSetting, Settings};
+
+type CoreState<'a> = State<'a, Arc<Core>>;
+
+/// Runs `f` on a blocking thread with the core.
+async fn blocking<T, F>(core: &CoreState<'_>, f: F) -> Result<T, AppError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Arc<Core>) -> Result<T, AppError> + Send + 'static,
+{
+    let core = Arc::clone(core.inner());
+    tauri::async_runtime::spawn_blocking(move || f(&core))
+        .await
+        .map_err(|e| AppError::other(format!("the task failed: {e}")))?
+}
+
+// ---- models -----------------------------------------------------------------------------------------------------
+
+/// Status of every model, the models folder and whether a Hugging Face token is stored.
+#[tauri::command]
+pub async fn models_overview(core: CoreState<'_>) -> Result<ModelsOverviewDto, AppError> {
+    blocking(&core, |c| c.models_overview()).await
+}
+
+/// Status of one model.
+#[tauri::command]
+pub async fn model_status(
+    core: CoreState<'_>,
+    model_id: String,
+) -> Result<ModelStatusDto, AppError> {
+    blocking(&core, move |c| c.model_status(&model_id)).await
+}
+
+/// Downloads the missing or corrupt files of a model (the user's consent is the click). Resolves when it is done,
+/// cancelled or failed; `model-download-progress` events report progress meanwhile.
+#[tauri::command]
+pub async fn model_download(
+    core: CoreState<'_>,
+    model_id: String,
+) -> Result<ModelStatusDto, AppError> {
+    blocking(&core, move |c| c.model_download(&model_id)).await
+}
+
+/// Cancels the running download, verification or import of a model; a partial download resumes next time.
+#[tauri::command]
+pub async fn model_cancel(core: CoreState<'_>, model_id: String) -> Result<(), AppError> {
+    blocking(&core, move |c| {
+        c.model_cancel(&model_id);
+        Ok(())
+    })
+    .await
+}
+
+/// Re-hashes the model's files (`full`) or only the ones not hashed yet.
+#[tauri::command]
+pub async fn model_verify(
+    core: CoreState<'_>,
+    model_id: String,
+    full: bool,
+) -> Result<ModelStatusDto, AppError> {
+    blocking(&core, move |c| c.model_verify(&model_id, full)).await
+}
+
+/// Imports model files (or folders holding them) the user already has: the offline fallback.
+#[tauri::command]
+pub async fn model_import(
+    core: CoreState<'_>,
+    model_id: String,
+    paths: Vec<String>,
+) -> Result<ImportOutcomeDto, AppError> {
+    blocking(&core, move |c| c.model_import(&model_id, &paths)).await
+}
+
+/// Stores the Hugging Face token in Windows Credential Manager.
+#[tauri::command]
+pub async fn token_set(core: CoreState<'_>, token: String) -> Result<(), AppError> {
+    blocking(&core, move |c| c.token_set(&token)).await
+}
+
+/// Removes the stored token.
+#[tauri::command]
+pub async fn token_clear(core: CoreState<'_>) -> Result<(), AppError> {
+    blocking(&core, |c| c.token_clear()).await
+}
+
+// ---- engine, device, settings -----------------------------------------------------------------------------------
+
+/// Where the search engine is (no model / loading / ready / failed) and its device.
+#[tauri::command]
+pub async fn engine_state(core: CoreState<'_>) -> Result<EngineStateDto, AppError> {
+    blocking(&core, |c| Ok(c.engine_state())).await
+}
+
+/// The device override and the device actually running.
+#[tauri::command]
+pub async fn device_get(core: CoreState<'_>) -> Result<DeviceInfoDto, AppError> {
+    blocking(&core, |c| Ok(c.device_info())).await
+}
+
+/// Changes the device override; the text encoder reloads in the background (`engine-state-changed`).
+#[tauri::command]
+pub async fn device_set(
+    core: CoreState<'_>,
+    device: DeviceSetting,
+) -> Result<DeviceInfoDto, AppError> {
+    blocking(&core, move |c| c.device_set(device)).await
+}
+
+/// The settings.
+#[tauri::command]
+pub async fn settings_get(core: CoreState<'_>) -> Result<Settings, AppError> {
+    blocking(&core, |c| Ok(c.settings())).await
+}
+
+/// Saves the settings and returns them as stored.
+#[tauri::command]
+pub async fn settings_set(core: CoreState<'_>, settings: Settings) -> Result<Settings, AppError> {
+    blocking(&core, move |c| c.settings_set(settings)).await
+}
+
+/// Opens the logs folder in Explorer.
+#[tauri::command]
+pub async fn open_logs_folder(core: CoreState<'_>) -> Result<(), AppError> {
+    blocking(&core, |c| c.open_logs_folder()).await
+}
+
+// ---- library ----------------------------------------------------------------------------------------------------
+
+/// Every root with its state, drive label and track count.
+#[tauri::command]
+pub async fn roots_list(core: CoreState<'_>) -> Result<Vec<RootDto>, AppError> {
+    blocking(&core, |c| c.roots_list()).await
+}
+
+/// Adds a folder as a root. Returns a rebind proposal instead when its drive looks like a stored one.
+#[tauri::command]
+pub async fn root_add(
+    core: CoreState<'_>,
+    path: String,
+    serial_match: Option<SerialMatchDto>,
+) -> Result<RootAddDto, AppError> {
+    blocking(&core, move |c| {
+        c.root_add(&path, serial_match.unwrap_or_default())
+    })
+    .await
+}
+
+/// "Yes, it is the same disk": moves the stored volume to the connected drive; adds `then_add` right after.
+#[tauri::command]
+pub async fn rebind_confirm(
+    core: CoreState<'_>,
+    volume_id: i64,
+    key: String,
+    then_add: Option<String>,
+) -> Result<Option<RootAddDto>, AppError> {
+    blocking(&core, move |c| {
+        c.rebind_confirm(volume_id, &key, then_add.as_deref())
+    })
+    .await
+}
+
+/// Removes a root and the tracks only it held.
+#[tauri::command]
+pub async fn root_remove(core: CoreState<'_>, root_id: i64) -> Result<(), AppError> {
+    blocking(&core, move |c| c.root_remove(root_id)).await
+}
+
+/// "Yes, that folder is gone": removes a root whose folder vanished from a connected drive.
+#[tauri::command]
+pub async fn root_confirm_missing(core: CoreState<'_>, root_id: i64) -> Result<(), AppError> {
+    blocking(&core, move |c| c.root_confirm_missing(root_id)).await
+}
+
+/// Every pack with its kind and size.
+#[tauri::command]
+pub async fn packs_list(core: CoreState<'_>) -> Result<Vec<PackDto>, AppError> {
+    blocking(&core, |c| c.packs_list()).await
+}
+
+/// Forces a pack to Music or SFX (`None` clears the override).
+#[tauri::command]
+pub async fn pack_kind_override(
+    core: CoreState<'_>,
+    pack: String,
+    kind: Option<TrackKindDto>,
+) -> Result<(), AppError> {
+    blocking(&core, move |c| c.pack_kind_override(&pack, kind)).await
+}
+
+/// The per-file scan errors recorded for a root.
+#[tauri::command]
+pub async fn scan_errors_list(
+    core: CoreState<'_>,
+    root_id: i64,
+) -> Result<Vec<ScanErrorDto>, AppError> {
+    blocking(&core, move |c| c.scan_errors_list(root_id)).await
+}
+
+/// Adds a row to the shortlist.
+#[tauri::command]
+pub async fn star(core: CoreState<'_>, group_id: i64) -> Result<(), AppError> {
+    blocking(&core, move |c| c.star(group_id)).await
+}
+
+/// Removes a row from the shortlist.
+#[tauri::command]
+pub async fn unstar(core: CoreState<'_>, group_id: i64) -> Result<(), AppError> {
+    blocking(&core, move |c| c.unstar(group_id)).await
+}
+
+/// The shortlist, most recently starred first.
+#[tauri::command]
+pub async fn shortlist_list(core: CoreState<'_>) -> Result<Vec<ShortlistEntryDto>, AppError> {
+    blocking(&core, |c| c.shortlist_list()).await
+}
+
+// ---- search -----------------------------------------------------------------------------------------------------
+
+/// Vibe search with an optional tag-text filter and filters. A newer search supersedes an older one still waiting
+/// (`superseded` error: ignore it).
+#[tauri::command]
+pub async fn search(
+    core: CoreState<'_>,
+    request: SearchRequestDto,
+) -> Result<SearchResponseDto, AppError> {
+    blocking(&core, move |c| c.search(&request)).await
+}
+
+/// More like this: search by a row's own embedding.
+#[tauri::command]
+pub async fn more_like_this(
+    core: CoreState<'_>,
+    request: MoreLikeThisRequestDto,
+) -> Result<SearchResponseDto, AppError> {
+    blocking(&core, move |c| c.more_like_this(&request)).await
+}
+
+/// Match of every stored window of the playing track against the query of `search_id`.
+#[tauri::command]
+pub async fn window_scores(
+    core: CoreState<'_>,
+    search_id: u32,
+    audio_id: i64,
+) -> Result<Option<Vec<WindowScoreDto>>, AppError> {
+    blocking(&core, move |c| c.window_scores(search_id, audio_id)).await
+}
+
+// ---- playback ---------------------------------------------------------------------------------------------------
+
+/// A real file path for the track (the loose file, or an extract-cache copy for a zip entry), ready for
+/// `convertFileSrc`, drag-out or reveal. For a nested pack the first call reports `prepare-pack-progress` events
+/// tagged with `request_id`.
+#[tauri::command]
+pub async fn prepare_audio(
+    core: CoreState<'_>,
+    request_id: String,
+    audio_id: i64,
+) -> Result<PreparedAudioDto, AppError> {
+    blocking(&core, move |c| c.prepare_audio(&request_id, audio_id)).await
+}
+
+/// Opens Explorer with the track selected.
+#[tauri::command]
+pub async fn reveal_audio(
+    core: CoreState<'_>,
+    request_id: String,
+    audio_id: i64,
+) -> Result<(), AppError> {
+    blocking(&core, move |c| c.reveal_audio(&request_id, audio_id)).await
+}
+
+/// "Extract to...": a permanent copy of the track in `dest_dir` (outside the library). Returns the new file's path.
+#[tauri::command]
+pub async fn extract_audio_to(
+    core: CoreState<'_>,
+    request_id: String,
+    audio_id: i64,
+    dest_dir: String,
+) -> Result<String, AppError> {
+    blocking(&core, move |c| {
+        c.extract_audio_to(&request_id, audio_id, &dest_dir)
+    })
+    .await
+}
+
+/// Whether the track can be played now, checked against the drives right now.
+#[tauri::command]
+pub async fn check_location_online(
+    core: CoreState<'_>,
+    audio_id: i64,
+) -> Result<LocationOnlineDto, AppError> {
+    blocking(&core, move |c| c.check_location_online(audio_id)).await
+}
+
+/// Size and limit of the extract cache.
+#[tauri::command]
+pub async fn extract_cache_info(core: CoreState<'_>) -> Result<ExtractCacheInfoDto, AppError> {
+    blocking(&core, |c| c.extract_cache_info()).await
+}
+
+/// Empties the extract cache.
+#[tauri::command]
+pub async fn extract_cache_clear(core: CoreState<'_>) -> Result<EvictReportDto, AppError> {
+    blocking(&core, |c| c.extract_cache_clear()).await
+}
+
+// ---- native dialogs (so the webview needs no dialog permission) -------------------------------------------------
+
+/// Native folder picker (add folder, extract to...). `None` when cancelled.
+#[tauri::command]
+pub async fn pick_folder(
+    app: AppHandle,
+    title: Option<String>,
+) -> Result<Option<String>, AppError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog = app.dialog().file();
+        if let Some(title) = title {
+            dialog = dialog.set_title(title);
+        }
+        dialog
+            .blocking_pick_folder()
+            .map(|p| p.into_path().map(|p| path_string(&p)))
+            .transpose()
+            .map_err(|e| AppError::other(e.to_string()))
+    })
+    .await
+    .map_err(|e| AppError::other(format!("the task failed: {e}")))?
+}
+
+/// Native multi-file picker (model import). `None` when cancelled.
+#[tauri::command]
+pub async fn pick_files(
+    app: AppHandle,
+    title: Option<String>,
+) -> Result<Option<Vec<String>>, AppError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog = app.dialog().file();
+        if let Some(title) = title {
+            dialog = dialog.set_title(title);
+        }
+        dialog
+            .blocking_pick_files()
+            .map(|files| {
+                files
+                    .into_iter()
+                    .map(|f| f.into_path().map(|p: PathBuf| path_string(&p)))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()
+            .map_err(|e| AppError::other(e.to_string()))
+    })
+    .await
+    .map_err(|e| AppError::other(format!("the task failed: {e}")))?
+}

@@ -8,7 +8,6 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
-use vc_core::search::SearchIndex;
 use vc_core::store::{GcReport, GroupId, RootId, TrackKind, VolumeId};
 use vc_core::volumes::{
     DEFAULT_POLL_INTERVAL, RootAdded, RootEvent, RootState, RootStatus, RootWatcher, RootsSnapshot,
@@ -287,8 +286,15 @@ impl Core {
         drop(store);
         match delta {
             Some(Ok(delta)) => {
-                if let Some(index) = write(&self.index).as_mut() {
-                    index.apply_delta(delta);
+                if let Some(index) = write(&self.index).as_mut()
+                    && let Err(e) = index.apply_delta(delta)
+                {
+                    // Another update ran in between (VC-13b serialises them); re-read the whole catalog instead.
+                    tracing::warn!(error = %e, "stale search index delta; reloading the catalog");
+                    let store = lock(&self.store);
+                    if let Err(e) = index.reload_catalog(&store) {
+                        tracing::warn!(error = %e, "cannot update the search index");
+                    }
                 }
             }
             Some(Err(e)) => tracing::warn!(error = %e, "cannot update the search index"),
@@ -301,15 +307,26 @@ impl Core {
     pub(crate) fn library_changed(&self, reason: LibraryChange) {
         self.catalog_changed();
         if read(&self.index).is_some() {
-            match self
-                .side_store()
-                .and_then(|side| Ok(SearchIndex::reload_delta(&side)?))
-            {
-                Ok(delta) => {
-                    if let Some(index) = write(&self.index).as_mut() {
-                        index.apply_delta(delta);
+            let delta = self.side_store().and_then(|side| {
+                let delta = read(&self.index)
+                    .as_ref()
+                    .map(|index| index.reload_delta(&side))
+                    .transpose()?;
+                Ok((side, delta))
+            });
+            match delta {
+                Ok((side, Some(delta))) => {
+                    if let Some(index) = write(&self.index).as_mut()
+                        && let Err(e) = index.apply_delta(delta)
+                    {
+                        // Another update ran in between (VC-13b serialises them); read the catalog again.
+                        tracing::warn!(error = %e, "stale search index delta; reloading the catalog");
+                        if let Err(e) = index.reload_catalog(&side) {
+                            tracing::warn!(error = %e, "cannot update the search index");
+                        }
                     }
                 }
+                Ok((_, None)) => {}
                 Err(e) => tracing::warn!(error = %e, "cannot update the search index"),
             }
         }

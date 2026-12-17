@@ -1,0 +1,348 @@
+//! Engine loading (text encoder + vector index, in the background) and the search commands.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+use vc_core::audio::WindowConfig;
+use vc_core::model::{DEFAULT_QUERY_TEMPLATE, ModelFiles, TextEncoder, list_devices};
+use vc_core::models::CancelToken;
+use vc_core::search::{
+    Filters, QueryVector, SearchIndex, SearchOptions, SearchResults, encode_text_query,
+};
+use vc_core::store::{AudioId, GroupId, RootId};
+
+use super::{Core, RECENT_SEARCHES, RecentSearch, lock, read, write};
+use crate::dto::{
+    ActiveDeviceDto, AppError, DeviceInfoDto, EnginePhase, EngineStage, FiltersDto,
+    MoreLikeThisRequestDto, SearchRequestDto, SearchResponseDto, WindowScoreDto,
+};
+use crate::events::{AppEvent, ModelStatusChanged};
+
+/// Rows returned when the request does not say.
+const DEFAULT_TOP_K: u32 = 100;
+/// Most rows one search returns.
+const MAX_TOP_K: u32 = 1000;
+
+impl Core {
+    /// Startup: hash any model file that was placed by hand (so `Verifying` settles), then load the engine.
+    pub(crate) fn startup_engine(self: &Arc<Self>) {
+        let id = self.model_id.clone();
+        match self
+            .models
+            .verify(&id, false, &CancelToken::new(), &mut |p| {
+                self.emit_progress(p)
+            }) {
+            Ok(status) => self.emit(AppEvent::ModelStatus(ModelStatusChanged {
+                status: status.into(),
+            })),
+            Err(e) => tracing::warn!(model = %id, error = %e, "startup verification failed"),
+        }
+        self.load_engine(true);
+    }
+
+    /// Loads the text encoder and (when `reload_index` or none is loaded) the index, publishing the state as it goes.
+    /// A model that is not fully `Ready` leaves the engine in `NoModel`. Blocking: call from a worker thread.
+    pub(crate) fn load_engine(&self, reload_index: bool) {
+        let _serial = lock(&self.load_lock);
+        let started = Instant::now();
+        let dir = match self.models.ready_dir(&self.model_id) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => {
+                tracing::info!(model = %self.model_id, "model is not installed; search is disabled");
+                lock(&self.engine).text = None;
+                *write(&self.index) = None;
+                self.set_engine_state(|s| {
+                    s.phase = EnginePhase::NoModel;
+                    s.stage = None;
+                    s.message = None;
+                    s.device = None;
+                    s.indexed_audio = 0;
+                    s.indexed_windows = 0;
+                });
+                return;
+            }
+            Err(e) => return self.fail_engine(&e.to_string()),
+        };
+
+        self.set_engine_state(|s| {
+            s.phase = EnginePhase::Loading;
+            s.stage = Some(EngineStage::TextEncoder);
+            s.message = None;
+        });
+        let device = match self.load_text_encoder(&dir) {
+            Ok(device) => device,
+            Err(e) => return self.fail_engine(&e.to_string()),
+        };
+        tracing::info!(
+            device = %device.label,
+            fallback = device.fallback_reason.as_deref().unwrap_or(""),
+            ms = started.elapsed().as_millis() as u64,
+            "text encoder loaded"
+        );
+        self.set_engine_state(|s| s.device = Some(device));
+
+        if reload_index || read(&self.index).is_none() {
+            self.set_engine_state(|s| s.stage = Some(EngineStage::Index));
+            let index_started = Instant::now();
+            if let Err(e) = self.load_index() {
+                return self.fail_engine(&e.to_string());
+            }
+            tracing::info!(
+                ms = index_started.elapsed().as_millis() as u64,
+                "search index loaded"
+            );
+        }
+
+        let (audio, windows) = read(&self.index)
+            .as_ref()
+            .map_or((0, 0), |ix| (ix.audio_count(), ix.window_count()));
+        self.set_engine_state(|s| {
+            s.phase = EnginePhase::Ready;
+            s.stage = None;
+            s.message = None;
+            s.indexed_audio = u32::try_from(audio).unwrap_or(u32::MAX);
+            s.indexed_windows = u32::try_from(windows).unwrap_or(u32::MAX);
+        });
+        self.warm_up();
+        tracing::info!(
+            total_ms = started.elapsed().as_millis() as u64,
+            audio,
+            windows,
+            "search engine ready"
+        );
+    }
+
+    fn fail_engine(&self, message: &str) {
+        tracing::error!(error = message, "search engine failed to load");
+        self.set_engine_state(|s| {
+            s.phase = EnginePhase::Failed;
+            s.stage = None;
+            s.message = Some(message.to_owned());
+        });
+    }
+
+    fn load_text_encoder(&self, dir: &Path) -> Result<ActiveDeviceDto, AppError> {
+        let files = ModelFiles::in_dir(dir);
+        if !files.missing().is_empty() {
+            return Err(AppError::NoModel);
+        }
+        files.check_preprocessor()?;
+        let preference = lock(&self.settings).device.into();
+        // Free the old session (and its GPU memory) before building the new one.
+        lock(&self.engine).text = None;
+        let encoder = TextEncoder::load(&files.text, &files.tokenizer, preference)?;
+        let device = ActiveDeviceDto::from(encoder.device());
+        lock(&self.engine).text = Some(encoder);
+        Ok(device)
+    }
+
+    pub(super) fn load_index(&self) -> Result<(), AppError> {
+        let version = self.catalog_version.load(Ordering::SeqCst);
+        // Its own connection: the load reads every vector (2-4 s for a big library) and must not hold the main one.
+        let side = self.side_store()?;
+        let mut index = SearchIndex::load(&side, &self.model_id, WindowConfig::default())?;
+        let mut slot = write(&self.index);
+        if self.catalog_version.load(Ordering::SeqCst) != version {
+            // A root, group or override changed while the vectors were loading: the catalog read is stale.
+            index.reload_catalog(&side)?;
+        }
+        *slot = Some(index);
+        Ok(())
+    }
+
+    /// One query after loading: the cold first query takes ~180 ms (page-ins), the next ones ~40 ms.
+    fn warm_up(&self) {
+        let query = {
+            let mut engine = lock(&self.engine);
+            let Some(encoder) = engine.text.as_mut() else {
+                return;
+            };
+            encode_text_query(encoder, "warm up", Some(DEFAULT_QUERY_TEMPLATE))
+        };
+        if let (Ok(query), Some(index)) = (query, read(&self.index).as_ref()) {
+            let opts = SearchOptions {
+                top_k: 1,
+                ..SearchOptions::default()
+            };
+            let _ = index.search(&query, &opts);
+        }
+    }
+
+    /// Reloads the text encoder on the new device in the background (the index stays).
+    pub(crate) fn reload_encoder_async(self: &Arc<Self>) {
+        let core = Arc::clone(self);
+        super::spawn_named("vc-engine-reload", move || core.load_engine(false));
+    }
+
+    /// The device setting, the loaded encoder's device and the hardware ONNX Runtime sees.
+    pub fn device_info(&self) -> DeviceInfoDto {
+        DeviceInfoDto {
+            preference: lock(&self.settings).device,
+            active: lock(&self.engine_state).device.clone(),
+            available: list_devices().unwrap_or_default(),
+        }
+    }
+
+    // ---- search ---------------------------------------------------------------------------------------------------
+
+    /// The error for "the engine cannot search right now", from the published state.
+    fn not_ready(&self) -> AppError {
+        let state = lock(&self.engine_state);
+        match state.phase {
+            EnginePhase::NoModel => AppError::NoModel,
+            EnginePhase::Failed => AppError::EngineFailed {
+                message: state.message.clone().unwrap_or_default(),
+            },
+            EnginePhase::Loading | EnginePhase::Ready => AppError::EngineLoading,
+        }
+    }
+
+    /// Vibe search: embeds the query (wrapped in the caption template unless "exact query" is set), ranks, and keeps
+    /// the query vector for `window_scores`. A newer search arriving while this one waits for the encoder or runs it
+    /// supersedes it (`AppError::Superseded`).
+    pub fn search(&self, req: &SearchRequestDto) -> Result<SearchResponseDto, AppError> {
+        let query = req.query.trim();
+        if query.is_empty() {
+            return Err(AppError::EmptyQuery);
+        }
+        let seq = self.search_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let exact = lock(&self.settings).exact_query;
+        let template = (!exact).then_some(DEFAULT_QUERY_TEMPLATE);
+        let vector = {
+            let mut engine = lock(&self.engine);
+            if self.search_seq.load(Ordering::SeqCst) != seq {
+                return Err(AppError::Superseded);
+            }
+            let Some(encoder) = engine.text.as_mut() else {
+                drop(engine);
+                return Err(self.not_ready());
+            };
+            encode_text_query(encoder, query, template)?
+        };
+        if self.search_seq.load(Ordering::SeqCst) != seq {
+            return Err(AppError::Superseded);
+        }
+        self.search_vector(&vector, &req.filters, req.tag_text.as_deref(), req.top_k)
+    }
+
+    /// Ranks with an embedded query.
+    pub(crate) fn search_vector(
+        &self,
+        vector: &QueryVector,
+        filters: &FiltersDto,
+        tag_text: Option<&str>,
+        top_k: Option<u32>,
+    ) -> Result<SearchResponseDto, AppError> {
+        let opts = self.search_options(filters, tag_text, top_k)?;
+        let results = {
+            let guard = read(&self.index);
+            let Some(index) = guard.as_ref() else {
+                drop(guard);
+                return Err(self.not_ready());
+            };
+            index.search(vector, &opts)
+        };
+        Ok(self.finish_results(results))
+    }
+
+    /// More like this: the row's own embedding is the query. Needs the index, not the text encoder.
+    pub fn more_like_this(
+        &self,
+        req: &MoreLikeThisRequestDto,
+    ) -> Result<SearchResponseDto, AppError> {
+        let opts = self.search_options(&req.filters, req.tag_text.as_deref(), req.top_k)?;
+        let results = {
+            let guard = read(&self.index);
+            let Some(index) = guard.as_ref() else {
+                drop(guard);
+                return Err(self.not_ready());
+            };
+            index.more_like_this(GroupId(req.group_id), req.audio_id.map(AudioId), &opts)?
+        };
+        Ok(self.finish_results(results))
+    }
+
+    /// Every stored window of `audio_id` scored against the query of `search_id` (the splice strip of the playing
+    /// track). `None` when the audio has no vectors (a song version).
+    pub fn window_scores(
+        &self,
+        search_id: u32,
+        audio_id: i64,
+    ) -> Result<Option<Vec<WindowScoreDto>>, AppError> {
+        let (query, scale) = {
+            let recent = lock(&self.recent);
+            let found = recent
+                .iter()
+                .find(|r| r.id == search_id)
+                .ok_or(AppError::StaleSearch)?;
+            (found.query.clone(), found.scale)
+        };
+        let guard = read(&self.index);
+        let Some(index) = guard.as_ref() else {
+            drop(guard);
+            return Err(self.not_ready());
+        };
+        Ok(index
+            .window_scores(AudioId(audio_id), &query, scale)
+            .map(|scores| scores.into_iter().map(Into::into).collect()))
+    }
+
+    fn search_options(
+        &self,
+        filters: &FiltersDto,
+        tag_text: Option<&str>,
+        top_k: Option<u32>,
+    ) -> Result<SearchOptions, AppError> {
+        let online_roots = self.available_root_ids();
+        let text = tag_text
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+        Ok(SearchOptions {
+            top_k: top_k.unwrap_or(DEFAULT_TOP_K).clamp(1, MAX_TOP_K) as usize,
+            filters: Filters {
+                min_duration_sec: filters.min_duration_sec,
+                max_duration_sec: filters.max_duration_sec,
+                roots: filters
+                    .root_ids
+                    .as_ref()
+                    .filter(|v| !v.is_empty())
+                    .map(|v| v.iter().map(|&id| RootId(id)).collect::<HashSet<_>>()),
+                packs: filters
+                    .packs
+                    .as_ref()
+                    .filter(|v| !v.is_empty())
+                    .map(|v| v.iter().cloned().collect::<HashSet<_>>()),
+                kind: filters.kind.into(),
+                online_only: filters.online_only,
+                text,
+            },
+            online_roots,
+            exclude_groups: Vec::new(),
+        })
+    }
+
+    /// Turns engine results into the response and remembers query + scale for `window_scores`.
+    fn finish_results(&self, results: SearchResults) -> SearchResponseDto {
+        let starred: HashSet<i64> = lock(&self.store)
+            .list_starred()
+            .map(|list| list.into_iter().map(|(g, _)| g.0).collect())
+            .unwrap_or_default();
+        let id = self.next_search_id.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut recent = lock(&self.recent);
+            recent.push_back(RecentSearch {
+                id,
+                query: results.query.clone(),
+                scale: results.scale,
+            });
+            while recent.len() > RECENT_SEARCHES {
+                recent.pop_front();
+            }
+        }
+        SearchResponseDto::new(id, results, &|group| starred.contains(&group))
+    }
+}

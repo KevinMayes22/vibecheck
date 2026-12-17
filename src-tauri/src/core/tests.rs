@@ -1,0 +1,836 @@
+//! Command-handler tests: the core against a temp data folder, fake drives and a recording host.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use tempfile::TempDir;
+use vc_core::audio::WindowConfig;
+use vc_core::models::MemoryTokenStore;
+use vc_core::search::{QueryVector, SearchIndex};
+use vc_core::store::{
+    AudioSpec, ContainerSource, EMBEDDING_DIM, GroupMemberSpec, GroupSpec, GroupType,
+    LocationSource, RootId, TrackKind, WindowEmbedding,
+};
+use vc_core::volumes::{FakeVolumes, RootEvent};
+
+use super::*;
+use crate::dto::{
+    EnginePhase, FileStateDto, FiltersDto, KindFilterDto, MoreLikeThisRequestDto,
+    PreparedSourceDto, RootAddDto, RootStateDto, SearchRequestDto, SerialMatchDto, TrackKindDto,
+    path_string,
+};
+use crate::events::{LibraryChange, PrepareStage};
+use crate::host::testing::TestHost;
+use crate::paths::AppPaths;
+use crate::settings::DeviceSetting;
+
+struct Env {
+    tmp: TempDir,
+    core: Arc<Core>,
+    host: Arc<TestHost>,
+    volumes: Arc<FakeVolumes>,
+    key: String,
+    /// Real folder the fake drive is mounted at.
+    mount: PathBuf,
+}
+
+fn core_in(tmp: &Path, host: &Arc<TestHost>, volumes: &Arc<FakeVolumes>) -> Arc<Core> {
+    Core::new(CoreConfig {
+        paths: AppPaths::under(tmp),
+        host: host.clone(),
+        token: Arc::new(MemoryTokenStore::default()),
+        volumes: volumes.clone(),
+    })
+    .unwrap()
+}
+
+/// A core with one connected drive "Samples" mounted at a real folder that holds an empty `Music` folder.
+fn env() -> Env {
+    let tmp = tempfile::tempdir().unwrap();
+    let host = Arc::new(TestHost::default());
+    let volumes = Arc::new(FakeVolumes::new());
+    let mount = tmp.path().join("drive");
+    fs::create_dir_all(mount.join("Music")).unwrap();
+    let key = volumes.add_local(
+        "11111111-2222-3333-4444-555555555555",
+        "AAAA-BBBB",
+        "Samples",
+    );
+    volumes.plug(&key, &[&path_string(&mount)]);
+    volumes.mkdir(&key, "Music");
+    let core = core_in(tmp.path(), &host, &volumes);
+    Env {
+        tmp,
+        core,
+        host,
+        volumes,
+        key,
+        mount,
+    }
+}
+
+impl Env {
+    fn music(&self) -> String {
+        path_string(&self.mount.join("Music"))
+    }
+
+    fn add_root(&self) -> i64 {
+        match self
+            .core
+            .root_add(&self.music(), SerialMatchDto::Propose)
+            .unwrap()
+        {
+            RootAddDto::Added { root_id, .. } => root_id,
+            other => panic!("not added: {other:?}"),
+        }
+    }
+
+    /// Writes `Music/<rel>` and records it as a single with one embedded window of `unit(axis)`.
+    /// Returns `(audio_id, group_id)`.
+    fn loose_track(&self, root: i64, rel: &str, content: &[u8], axis: usize) -> (i64, i64) {
+        let path = self.mount.join("Music").join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, content).unwrap();
+        self.record(
+            root,
+            content,
+            LocationSource::Loose {
+                rel_path: rel.to_owned(),
+            },
+            rel,
+            axis,
+        )
+    }
+
+    fn record(
+        &self,
+        root: i64,
+        content: &[u8],
+        source: LocationSource,
+        name: &str,
+        axis: usize,
+    ) -> (i64, i64) {
+        let store = lock(&self.core.store);
+        let generation = store.begin_generation().unwrap();
+        let size = i64::try_from(content.len()).unwrap();
+        let (audio, _) = store
+            .record_track(
+                &AudioSpec {
+                    size,
+                    crc32: crc32fast::hash(content),
+                    duration_sec: Some(12.0),
+                    title: Some(format!("Title of {name}")),
+                    ..AudioSpec::default()
+                },
+                RootId(root),
+                &source,
+                size,
+                1,
+                generation,
+            )
+            .unwrap();
+        let group = store
+            .upsert_group(&GroupSpec {
+                group_type: GroupType::Single,
+                pack: "Pack One".into(),
+                name: name.to_owned(),
+                kind: TrackKind::Music,
+                main_audio_id: None,
+                members: vec![GroupMemberSpec {
+                    audio_id: audio,
+                    label: String::new(),
+                    sort: 0,
+                    embedded: true,
+                }],
+                source: None,
+            })
+            .unwrap();
+        store
+            .replace_embeddings(
+                audio,
+                &self.core.model_id,
+                &[WindowEmbedding::from_f32(0.0, &unit(axis))],
+            )
+            .unwrap();
+        (audio.0, group.0)
+    }
+
+    /// Loads the index from the store, as the background load would.
+    fn load_index(&self) {
+        let store = lock(&self.core.store);
+        let index =
+            SearchIndex::load(&store, &self.core.model_id, WindowConfig::default()).unwrap();
+        *write(&self.core.index) = Some(index);
+    }
+}
+
+fn unit(axis: usize) -> Vec<f32> {
+    let mut v = vec![0.0; EMBEDDING_DIM];
+    v[axis] = 1.0;
+    v
+}
+
+fn query(axis: usize) -> QueryVector {
+    QueryVector::new(unit(axis)).unwrap()
+}
+
+fn request(text: &str) -> SearchRequestDto {
+    SearchRequestDto {
+        query: text.to_owned(),
+        ..SearchRequestDto::default()
+    }
+}
+
+fn library_changes(host: &TestHost) -> Vec<LibraryChange> {
+    host.events()
+        .into_iter()
+        .filter_map(|e| match e {
+            AppEvent::LibraryChanged(c) => Some(c.reason),
+            _ => None,
+        })
+        .collect()
+}
+
+// ---- startup, models, settings --------------------------------------------------------------------------------
+
+#[test]
+fn starts_with_no_model_and_reports_missing() {
+    let e = env();
+    let overview = e.core.models_overview().unwrap();
+    assert_eq!(overview.default_model_id, "xenova-clap-htsat-unfused");
+    assert!(!overview.token_set);
+    assert_eq!(overview.models.len(), 1);
+    let status = &overview.models[0];
+    assert_eq!(status.state, FileStateDto::Missing);
+    assert!(status.bytes_to_download > 0);
+    assert!(
+        status
+            .files
+            .iter()
+            .all(|f| f.state == FileStateDto::Missing)
+    );
+    assert_eq!(e.core.engine_state().phase, EnginePhase::NoModel);
+
+    // The startup pass (verify what is on disk, load what is ready) leaves it that way without touching the network.
+    e.core.startup_engine();
+    assert_eq!(e.core.engine_state().phase, EnginePhase::NoModel);
+    assert!(matches!(
+        e.core.search(&request("rainy day in a graveyard")),
+        Err(AppError::NoModel)
+    ));
+    assert!(matches!(
+        e.core.search(&request("  ")),
+        Err(AppError::EmptyQuery)
+    ));
+    assert!(matches!(
+        e.core.more_like_this(&MoreLikeThisRequestDto::default()),
+        Err(AppError::NoModel)
+    ));
+    assert!(matches!(
+        e.core.model_status("no-such-model"),
+        Err(AppError::NotFound { .. })
+    ));
+}
+
+#[test]
+fn creates_its_data_folders_and_the_extract_cache_is_the_default_one() {
+    let e = env();
+    let paths = AppPaths::under(e.tmp.path());
+    for dir in [
+        paths.models(),
+        paths.logs(),
+        paths.extracted(),
+        paths.spool(),
+    ] {
+        assert!(dir.is_dir(), "{}", dir.display());
+    }
+    assert!(paths.database().is_file());
+    assert_eq!(e.core.extract.dir(), paths.extracted());
+}
+
+#[test]
+fn token_is_stored_validated_and_never_returned() {
+    let e = env();
+    e.core.token_set("hf_secret_token_value").unwrap();
+    assert!(e.core.models_overview().unwrap().token_set);
+    let err = e.core.token_set("has a space").unwrap_err();
+    assert!(!format!("{err:?}").contains("has a space"));
+    e.core.token_clear().unwrap();
+    assert!(!e.core.models_overview().unwrap().token_set);
+}
+
+#[test]
+fn model_cancel_with_nothing_running_is_a_no_op() {
+    let e = env();
+    e.core.model_cancel("xenova-clap-htsat-unfused");
+    assert!(lock(&e.core.ops).is_empty());
+}
+
+#[test]
+fn settings_persist_clamp_and_drive_the_cache_limit() {
+    let e = env();
+    assert_eq!(e.core.settings(), Settings::default());
+    let saved = e
+        .core
+        .settings_set(Settings {
+            device: DeviceSetting::Cpu,
+            exact_query: true,
+            auto_rescan: false,
+            extract_cache_limit_mb: 1,
+        })
+        .unwrap();
+    assert_eq!(saved.extract_cache_limit_mb, crate::settings::MIN_CACHE_MB);
+    assert_eq!(e.core.extract.limit(), saved.cache_limit_bytes());
+    assert_eq!(e.core.device_info().preference, DeviceSetting::Cpu);
+
+    let again = core_in(e.tmp.path(), &e.host, &e.volumes);
+    assert_eq!(again.settings(), saved);
+}
+
+#[test]
+fn open_logs_folder_asks_the_host() {
+    let e = env();
+    e.core.open_logs_folder().unwrap();
+    let opened = e.host.opened.lock().unwrap().clone();
+    assert_eq!(opened, vec![AppPaths::under(e.tmp.path()).logs()]);
+}
+
+// ---- roots ------------------------------------------------------------------------------------------------------
+
+#[test]
+fn root_lifecycle_add_list_offline_covered_remove() {
+    let e = env();
+    let root = e.add_root();
+    assert_eq!(library_changes(&e.host), vec![LibraryChange::RootAdded]);
+    assert!(
+        e.host
+            .allowed
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.ends_with("Music"))
+    );
+
+    let roots = e.core.roots_list().unwrap();
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0].id, root);
+    assert_eq!(roots[0].state, RootStateDto::Online);
+    assert_eq!(roots[0].volume_label, "Samples");
+    assert!(roots[0].current_path.as_deref().unwrap().ends_with("Music"));
+
+    // The same folder again is a no-op; a child is refused.
+    assert!(matches!(
+        e.core
+            .root_add(&e.music(), SerialMatchDto::Propose)
+            .unwrap(),
+        RootAddDto::AlreadyAdded { .. }
+    ));
+    fs::create_dir_all(e.mount.join("Music").join("Sub")).unwrap();
+    e.volumes.mkdir(&e.key, "Music/Sub");
+    let sub = path_string(&e.mount.join("Music").join("Sub"));
+    assert!(matches!(
+        e.core.root_add(&sub, SerialMatchDto::Propose),
+        Err(AppError::Covered { .. })
+    ));
+
+    // Unplugged: offline, still listed, tracks kept; reconnected: online again.
+    e.volumes.unplug(&e.key);
+    e.core.refresh_roots().unwrap();
+    assert_eq!(e.core.roots_list().unwrap()[0].state, RootStateDto::Offline);
+    e.volumes.plug(&e.key, &[&path_string(&e.mount)]);
+    e.core.refresh_roots().unwrap();
+    assert_eq!(e.core.roots_list().unwrap()[0].state, RootStateDto::Online);
+
+    e.core.root_remove(root).unwrap();
+    assert!(e.core.roots_list().unwrap().is_empty());
+    assert_eq!(
+        library_changes(&e.host),
+        vec![LibraryChange::RootAdded, LibraryChange::RootRemoved]
+    );
+    assert!(matches!(
+        e.core.root_remove(root),
+        Err(AppError::NotFound { .. })
+    ));
+}
+
+#[test]
+fn missing_root_is_only_removed_after_it_is_really_missing() {
+    let e = env();
+    let root = e.add_root();
+    let (_, _) = e.loose_track(root, "a.wav", b"RIFFaaaa", 0);
+    assert!(matches!(
+        e.core.root_confirm_missing(root),
+        Err(AppError::InvalidArgument { .. })
+    ));
+    assert_eq!(e.core.roots_list().unwrap().len(), 1);
+
+    // Offline is not missing either.
+    e.volumes.unplug(&e.key);
+    assert!(matches!(
+        e.core.root_confirm_missing(root),
+        Err(AppError::InvalidArgument { .. })
+    ));
+    e.volumes.plug(&e.key, &[&path_string(&e.mount)]);
+
+    e.volumes.remove_dir(&e.key, "Music");
+    e.core.refresh_roots().unwrap();
+    assert_eq!(e.core.roots_list().unwrap()[0].state, RootStateDto::Missing);
+    e.core.root_confirm_missing(root).unwrap();
+    assert!(e.core.roots_list().unwrap().is_empty());
+    // The track went with its only root.
+    assert_eq!(lock(&e.core.store).count_audio().unwrap(), 0);
+}
+
+#[test]
+fn look_alike_drive_is_proposed_then_rebound_on_confirmation() {
+    let e = env();
+    let root = e.add_root();
+    // The OS gave the disk a new volume id: same serial and label.
+    let new_key = e
+        .volumes
+        .rekey(&e.key, "99999999-8888-7777-6666-555555555555");
+    e.core.refresh_roots().unwrap();
+    let roots = e.core.roots_list().unwrap();
+    assert_eq!(roots[0].id, root);
+    assert_eq!(roots[0].state, RootStateDto::Unconfirmed);
+    let rebind = roots[0].rebind.clone().unwrap();
+    assert_eq!(rebind.key, new_key);
+    assert_eq!(rebind.label, "Samples");
+
+    e.core
+        .rebind_confirm(rebind.volume_id, &rebind.key, None)
+        .unwrap();
+    assert_eq!(e.core.roots_list().unwrap()[0].state, RootStateDto::Online);
+    assert!(library_changes(&e.host).contains(&LibraryChange::VolumeRebound));
+}
+
+#[test]
+fn watcher_events_refresh_state_and_reach_the_ui() {
+    let e = env();
+    let root = e.add_root();
+    e.volumes.unplug(&e.key);
+    e.core.on_root_event(RootEvent::RootOffline {
+        root_id: RootId(root),
+        volume_label: "Samples".into(),
+    });
+    assert_eq!(e.core.roots_list().unwrap()[0].state, RootStateDto::Offline);
+    assert!(e.host.events().iter().any(|ev| matches!(
+        ev,
+        AppEvent::RootOffline(o) if o.root_id == root && o.volume_label == "Samples"
+    )));
+    e.volumes.plug(&e.key, &[&path_string(&e.mount)]);
+    e.core.on_root_event(RootEvent::RootOnline {
+        root_id: RootId(root),
+        path: e.mount.join("Music"),
+    });
+    assert_eq!(e.core.roots_list().unwrap()[0].state, RootStateDto::Online);
+    assert!(
+        e.host
+            .events()
+            .iter()
+            .any(|ev| matches!(ev, AppEvent::RootOnline(o) if o.root_id == root))
+    );
+}
+
+// ---- library: stars, packs ----------------------------------------------------------------------------------------
+
+#[test]
+fn stars_and_shortlist_survive_offline_and_flag_it() {
+    let e = env();
+    let root = e.add_root();
+    let (audio, group) = e.loose_track(root, "a.wav", b"RIFFaaaa", 0);
+    assert!(matches!(
+        e.core.star(group + 100),
+        Err(AppError::NotFound { .. })
+    ));
+    e.core.star(group).unwrap();
+    e.core.star(group).unwrap();
+    let list = e.core.shortlist_list().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].group_id, group);
+    assert_eq!(list[0].audio_id, audio);
+    assert_eq!(list[0].pack, "Pack One");
+    assert!(list[0].online);
+
+    e.volumes.unplug(&e.key);
+    e.core.refresh_roots().unwrap();
+    let list = e.core.shortlist_list().unwrap();
+    assert_eq!(list.len(), 1);
+    assert!(!list[0].online);
+
+    e.core.unstar(group).unwrap();
+    assert!(e.core.shortlist_list().unwrap().is_empty());
+}
+
+#[test]
+fn packs_list_and_kind_override_reach_the_index() {
+    let e = env();
+    let root = e.add_root();
+    let (_, group) = e.loose_track(root, "a.wav", b"RIFFaaaa", 0);
+    e.load_index();
+    let packs = e.core.packs_list().unwrap();
+    assert_eq!(packs.len(), 1);
+    assert_eq!(packs[0].pack, "Pack One");
+    assert_eq!(packs[0].kind, TrackKindDto::Music);
+    assert!(!packs[0].overridden);
+    assert_eq!(packs[0].group_count, 1);
+
+    let sfx_only = FiltersDto {
+        kind: KindFilterDto::Sfx,
+        ..FiltersDto::default()
+    };
+    let hits = |e: &Env| {
+        e.core
+            .search_vector(&query(0), &sfx_only, None, None)
+            .unwrap()
+            .rows
+            .len()
+    };
+    assert_eq!(hits(&e), 0);
+    e.core
+        .pack_kind_override("Pack One", Some(TrackKindDto::Sfx))
+        .unwrap();
+    assert_eq!(e.core.packs_list().unwrap()[0].kind, TrackKindDto::Sfx);
+    assert!(e.core.packs_list().unwrap()[0].overridden);
+    assert_eq!(hits(&e), 1, "the override must reach the loaded index");
+    e.core.pack_kind_override("Pack One", None).unwrap();
+    assert_eq!(hits(&e), 0);
+    let _ = group;
+    assert!(library_changes(&e.host).contains(&LibraryChange::PackOverride));
+}
+
+#[test]
+fn scan_errors_are_listed_per_root() {
+    let e = env();
+    let root = e.add_root();
+    lock(&e.core.store)
+        .add_scan_error(RootId(root), "E:\\Music\\bad.wav", "cannot decode", 5)
+        .unwrap();
+    let errors = e.core.scan_errors_list(root).unwrap();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].location, "E:\\Music\\bad.wav");
+    assert!(e.core.scan_errors_list(root + 1).unwrap().is_empty());
+}
+
+// ---- search -----------------------------------------------------------------------------------------------------
+
+#[test]
+fn search_ranks_filters_flags_stars_and_keeps_the_query_for_window_scores() {
+    let e = env();
+    let root = e.add_root();
+    let (a, ga) = e.loose_track(root, "alpha.wav", b"RIFFalpha", 0);
+    let (_, gb) = e.loose_track(root, "bravo.wav", b"RIFFbravo!", 1);
+    let (_, _) = e.loose_track(root, "charlie.wav", b"RIFFcharlie", 2);
+    e.core.star(ga).unwrap();
+    e.load_index();
+
+    let found = e
+        .core
+        .search_vector(&query(0), &FiltersDto::default(), None, None)
+        .unwrap();
+    assert_eq!(found.rows.len(), 3);
+    assert_eq!(found.rows[0].group_id, ga);
+    assert_eq!(found.rows[0].audio_id, a);
+    assert_eq!(found.rows[0].rank, 1);
+    assert!((found.rows[0].match_percent - 100.0).abs() < 1e-3);
+    assert!(found.rows[0].starred);
+    assert!(found.rows[0].online);
+    assert!(!found.rows[1].starred);
+    assert!(found.scale.is_some());
+
+    // Tag text is a filter (title tag "Title of bravo.wav"), not a boost.
+    let only_bravo = e
+        .core
+        .search_vector(&query(0), &FiltersDto::default(), Some(" BRAVO "), None)
+        .unwrap();
+    assert_eq!(only_bravo.rows.len(), 1);
+    assert_eq!(only_bravo.rows[0].group_id, gb);
+
+    // Empty id / pack lists mean "no filter".
+    let empty_lists = FiltersDto {
+        root_ids: Some(Vec::new()),
+        packs: Some(Vec::new()),
+        ..FiltersDto::default()
+    };
+    assert_eq!(
+        e.core
+            .search_vector(&query(0), &empty_lists, None, Some(2))
+            .unwrap()
+            .rows
+            .len(),
+        2
+    );
+
+    // Offline rows stay listed, flagged; "online only" drops them.
+    e.volumes.unplug(&e.key);
+    e.core.refresh_roots().unwrap();
+    let offline = e
+        .core
+        .search_vector(&query(0), &FiltersDto::default(), None, None)
+        .unwrap();
+    assert!(offline.rows.iter().all(|r| !r.online));
+    let online_only = FiltersDto {
+        online_only: true,
+        ..FiltersDto::default()
+    };
+    assert!(
+        e.core
+            .search_vector(&query(0), &online_only, None, None)
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+
+    // The per-window strip of the playing track comes from the stored query and scale.
+    let scores = e.core.window_scores(found.search_id, a).unwrap().unwrap();
+    assert_eq!(scores.len(), 1);
+    assert!((scores[0].cosine - 1.0).abs() < 1e-3);
+    assert!(matches!(
+        e.core.window_scores(found.search_id + 1000, a),
+        Err(AppError::StaleSearch)
+    ));
+}
+
+#[test]
+fn recent_searches_are_bounded() {
+    let e = env();
+    let root = e.add_root();
+    e.loose_track(root, "alpha.wav", b"RIFFalpha", 0);
+    e.load_index();
+    let first = e
+        .core
+        .search_vector(&query(0), &FiltersDto::default(), None, None)
+        .unwrap();
+    for _ in 0..RECENT_SEARCHES {
+        e.core
+            .search_vector(&query(0), &FiltersDto::default(), None, None)
+            .unwrap();
+    }
+    assert!(matches!(
+        e.core.window_scores(first.search_id, 1),
+        Err(AppError::StaleSearch)
+    ));
+}
+
+#[test]
+fn more_like_this_excludes_the_row_itself() {
+    let e = env();
+    let root = e.add_root();
+    let (_, ga) = e.loose_track(root, "alpha.wav", b"RIFFalpha", 0);
+    e.loose_track(root, "bravo.wav", b"RIFFbravo!", 1);
+    e.load_index();
+    let found = e
+        .core
+        .more_like_this(&MoreLikeThisRequestDto {
+            group_id: ga,
+            ..MoreLikeThisRequestDto::default()
+        })
+        .unwrap();
+    assert_eq!(found.rows.len(), 1);
+    assert!(found.rows.iter().all(|r| r.group_id != ga));
+    assert!(matches!(
+        e.core.more_like_this(&MoreLikeThisRequestDto {
+            group_id: ga + 1000,
+            ..MoreLikeThisRequestDto::default()
+        }),
+        Err(AppError::NotFound { .. })
+    ));
+}
+
+#[test]
+fn a_newer_search_supersedes_one_still_waiting_for_the_encoder() {
+    let e = env();
+    let held = lock(&e.core.engine);
+    let first = {
+        let core = Arc::clone(&e.core);
+        std::thread::spawn(move || core.search(&request("first")))
+    };
+    // Wait until the first search has taken its number and queued on the encoder.
+    while e.core.search_seq.load(Ordering::SeqCst) < 1 {
+        std::thread::yield_now();
+    }
+    let second = {
+        let core = Arc::clone(&e.core);
+        std::thread::spawn(move || core.search(&request("second")))
+    };
+    while e.core.search_seq.load(Ordering::SeqCst) < 2 {
+        std::thread::yield_now();
+    }
+    drop(held);
+    assert!(matches!(first.join().unwrap(), Err(AppError::Superseded)));
+    // The newest one is not superseded; here it just finds no model.
+    assert!(matches!(second.join().unwrap(), Err(AppError::NoModel)));
+}
+
+#[test]
+fn background_index_load_reads_vectors_and_catalog() {
+    let e = env();
+    let root = e.add_root();
+    e.loose_track(root, "alpha.wav", b"RIFFalpha", 0);
+    e.loose_track(root, "bravo.wav", b"RIFFbravo!", 1);
+    assert!(read(&e.core.index).is_none());
+    e.core.load_index().unwrap();
+    let guard = read(&e.core.index);
+    let index = guard.as_ref().unwrap();
+    assert_eq!((index.audio_count(), index.window_count()), (2, 2));
+    drop(guard);
+    let found = e
+        .core
+        .search_vector(&query(1), &FiltersDto::default(), None, None)
+        .unwrap();
+    assert_eq!(found.rows[0].name, "bravo.wav");
+}
+
+// ---- playback ---------------------------------------------------------------------------------------------------
+
+#[test]
+fn prepare_returns_the_loose_file_and_reports_offline_and_missing() {
+    let e = env();
+    let root = e.add_root();
+    let (audio, _) = e.loose_track(root, "sub/a.wav", b"RIFFaaaa", 0);
+
+    let ready = e.core.prepare_audio("r1", audio).unwrap();
+    assert_eq!(ready.source, PreparedSourceDto::Loose);
+    assert_eq!(
+        PathBuf::from(&ready.path),
+        e.mount.join("Music").join("sub").join("a.wav")
+    );
+    assert!(e.core.check_location_online(audio).unwrap().online);
+
+    // File gone from a connected drive: not "offline".
+    fs::remove_file(&ready.path).unwrap();
+    assert!(matches!(
+        e.core.prepare_audio("r2", audio),
+        Err(AppError::FileMissing { .. })
+    ));
+    assert!(e.core.check_location_online(audio).unwrap().online);
+
+    // Drive unplugged: "Connect Samples to play".
+    e.volumes.unplug(&e.key);
+    e.core.refresh_roots().unwrap();
+    let offline = e.core.prepare_audio("r3", audio).unwrap_err();
+    assert_eq!(offline.to_string(), "Connect Samples to play");
+    let check = e.core.check_location_online(audio).unwrap();
+    assert!(!check.online);
+    assert_eq!(check.volume_label.as_deref(), Some("Samples"));
+    assert!(matches!(
+        e.core.prepare_audio("r4", 9999),
+        Err(AppError::NotFound { .. })
+    ));
+}
+
+fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
+    let mut zip = zip::ZipWriter::new(fs::File::create(path).unwrap());
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, bytes) in entries {
+        zip.start_file(*name, options).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap();
+}
+
+#[test]
+fn zip_entries_play_from_the_extract_cache_and_reveal_and_extract_work() {
+    let e = env();
+    let root = e.add_root();
+    let content: &[u8] = b"RIFF-zipped-audio";
+    write_zip(
+        &e.mount.join("Music").join("pack.zip"),
+        &[("Song/Main.wav", content)],
+    );
+    let container = {
+        let store = lock(&e.core.store);
+        let generation = store.begin_generation().unwrap();
+        store
+            .ensure_container(
+                RootId(root),
+                &ContainerSource::OnDisk {
+                    rel_path: "pack.zip".into(),
+                },
+                generation,
+            )
+            .unwrap()
+    };
+    let (audio, _) = e.record(
+        root,
+        content,
+        LocationSource::Entry {
+            container_id: container.id,
+            entry_path: "Song/Main.wav".into(),
+        },
+        "Main",
+        0,
+    );
+
+    let prepared = e.core.prepare_audio("req-zip", audio).unwrap();
+    assert_eq!(prepared.source, PreparedSourceDto::ExtractCache);
+    let cached = PathBuf::from(&prepared.path);
+    assert!(cached.starts_with(AppPaths::under(e.tmp.path()).extracted()));
+    assert_eq!(fs::read(&cached).unwrap(), content);
+    assert!(e.host.events().iter().any(|ev| matches!(
+        ev,
+        AppEvent::PreparePack(p) if p.request_id == "req-zip" && p.audio_id == audio && p.stage == PrepareStage::Extracting
+    )));
+    // Second play is the same cached file.
+    assert_eq!(
+        e.core.prepare_audio("req-zip-2", audio).unwrap().path,
+        prepared.path
+    );
+
+    e.core.reveal_audio("req-reveal", audio).unwrap();
+    assert_eq!(
+        e.host.revealed.lock().unwrap().clone(),
+        vec![cached.clone()]
+    );
+
+    let out = e.tmp.path().join("out");
+    let copy = PathBuf::from(
+        e.core
+            .extract_audio_to("req-x", audio, &path_string(&out))
+            .unwrap(),
+    );
+    assert_eq!(copy.file_name().unwrap(), "Main.wav");
+    assert_eq!(fs::read(&copy).unwrap(), content);
+    let again = PathBuf::from(
+        e.core
+            .extract_audio_to("req-x", audio, &path_string(&out))
+            .unwrap(),
+    );
+    assert_ne!(copy, again, "never overwrites");
+
+    let info = e.core.extract_cache_info().unwrap();
+    assert!(info.bytes >= content.len() as u64);
+    let cleared = e.core.extract_cache_clear().unwrap();
+    assert!(cleared.removed >= 1);
+    assert_eq!(e.core.extract_cache_info().unwrap().bytes, 0);
+}
+
+#[test]
+fn extract_to_refuses_library_folders_and_copies_loose_files() {
+    let e = env();
+    let root = e.add_root();
+    let (audio, _) = e.loose_track(root, "a.wav", b"RIFFaaaa", 0);
+    let inside = e.mount.join("Music").join("copies");
+    assert!(matches!(
+        e.core.extract_audio_to("r", audio, &path_string(&inside)),
+        Err(AppError::DestinationInLibrary { .. })
+    ));
+    assert!(!inside.exists(), "nothing is created in the library");
+    assert!(matches!(
+        e.core.extract_audio_to("r", audio, "  "),
+        Err(AppError::InvalidArgument { .. })
+    ));
+
+    let out = e.tmp.path().join("exports");
+    let copy = PathBuf::from(
+        e.core
+            .extract_audio_to("r", audio, &path_string(&out))
+            .unwrap(),
+    );
+    assert_eq!(fs::read(copy).unwrap(), b"RIFFaaaa");
+    // The original is untouched.
+    assert!(e.mount.join("Music").join("a.wav").is_file());
+}

@@ -99,7 +99,30 @@ fn cpu_session(path: &Path) -> Result<Session, ModelError> {
         .map_err(ModelError::runtime)
 }
 
+/// Whether `DirectML.dll` can be found where the delay-loaded import will look: next to the executable (the installer
+/// puts it there), else in System32 (Windows 10 1903+ ships one). The app is linked with `/DELAYLOAD:DirectML.dll`, so
+/// without this check a missing DLL would raise a loader exception instead of an error that falls back to the CPU.
+fn directml_dll_present() -> bool {
+    if !cfg!(windows) {
+        return true;
+    }
+    let beside_exe = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("DirectML.dll")));
+    let system32 = std::env::var_os("SystemRoot")
+        .map(|root| Path::new(&root).join("System32").join("DirectML.dll"));
+    [beside_exe, system32]
+        .into_iter()
+        .flatten()
+        .any(|p| p.is_file())
+}
+
 fn directml_session(path: &Path) -> Result<Session, ModelError> {
+    if !directml_dll_present() {
+        return Err(ModelError::Runtime(
+            "DirectML.dll was not found next to the app".into(),
+        ));
+    }
     let dml = ep::DirectML::default()
         .with_device_filter(ep::directml::DeviceFilter::Gpu)
         .with_performance_preference(ep::directml::PerformancePreference::HighPerformance)

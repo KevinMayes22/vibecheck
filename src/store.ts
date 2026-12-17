@@ -63,6 +63,7 @@ interface AppState {
   saveSettings: (settings: Settings) => Promise<void>;
   openModelPage: (modelId: string) => Promise<void>;
   openModelsFolder: () => Promise<void>;
+  openNotices: () => Promise<void>;
 }
 
 function isAppError(error: unknown): error is AppError {
@@ -241,6 +242,14 @@ export const useAppStore = create<AppState>((set, get) => {
     openModelPage: async (modelId) => {
       try {
         await commands.openModelPage(modelId);
+      } catch (error) {
+        set({ error: describe(error) });
+      }
+    },
+
+    openNotices: async () => {
+      try {
+        await commands.openNotices();
       } catch (error) {
         set({ error: describe(error) });
       }

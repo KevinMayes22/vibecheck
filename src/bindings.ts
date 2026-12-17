@@ -119,6 +119,8 @@ export const commands = {
 	openModelPage: (modelId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_model_page", { modelId }, options),
 	/** Opens the models folder in Explorer. */
 	openModelsFolder: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_models_folder", undefined, options),
+	/** Opens the third-party notices installed next to the executable (Settings → About). */
+	openNotices: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_notices", undefined, options),
 	/** Native folder picker (add folder, extract to...). `None` when cancelled. */
 	pickFolder: (title: string | null, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("pick_folder", { title }, options),
 	/** Native multi-file picker (model import). `None` when cancelled. */

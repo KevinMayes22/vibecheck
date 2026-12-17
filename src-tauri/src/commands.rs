@@ -153,6 +153,15 @@ pub async fn open_logs_folder(core: CoreState<'_>) -> Result<(), AppError> {
     blocking(&core, |c| c.open_logs_folder()).await
 }
 
+/// Opens the third-party notices installed next to the executable (Settings → About).
+#[tauri::command]
+pub async fn open_notices(app: AppHandle) -> Result<(), AppError> {
+    let notices = crate::notices::notices_path().map_err(AppError::other)?;
+    tauri_plugin_opener::OpenerExt::opener(&app)
+        .open_path(notices.to_string_lossy(), None::<&str>)
+        .map_err(|e| AppError::other(format!("cannot open the notices: {e}")))
+}
+
 // ---- library ----------------------------------------------------------------------------------------------------
 
 /// Every root with its state, drive label and track count.

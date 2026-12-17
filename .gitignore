@@ -10,3 +10,4 @@ tools/.venv/
 .DS_Store
 __pycache__/
 *.pyc
+src-tauri/release-stage/

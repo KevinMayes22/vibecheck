@@ -51,3 +51,4 @@ Effort follows risk: `xhigh` only for the go/no-go parity ticket; `high` for tri
 
 **Parallelism:** after VC-01, VC-02→03→04 (model track), VC-05/06 then VC-25 + VC-07 (engine track) and VC-14 (design) can run at once.
 VC-12 can start as soon as VC-04 lands.
+| VC-26 | Post-release follow-ups from the VC-23 review | todo |

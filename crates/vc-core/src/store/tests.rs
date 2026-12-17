@@ -307,7 +307,14 @@ fn removing_a_location_keeps_audio_until_the_last_one() {
     s.star_group(gid, 5).unwrap();
 
     let report = s.remove_location(l1).unwrap();
-    assert_eq!(report, GcReport::default());
+    assert_eq!(
+        report,
+        GcReport {
+            touched_audio_ids: vec![a],
+            ..GcReport::default()
+        },
+        "the surviving audio lost a location"
+    );
     assert!(s.get_audio(a).unwrap().is_some());
     assert!(s.has_embeddings(a, MODEL).unwrap());
     assert!(s.get_group(gid).unwrap().is_some());
@@ -2047,4 +2054,48 @@ fn rebind_volume_keeps_the_row_and_refuses_a_taken_guid() {
         s.rebind_volume(VolumeId(99), "guid-z", None, "", 1),
         Err(StoreError::NotFound(_))
     ));
+}
+
+#[test]
+fn gc_reports_audio_that_lost_a_location_but_survived() {
+    let s = store();
+    let v1 = volume(&s, "g1");
+    let v2 = volume(&s, "g2");
+    let r1 = root(&s, v1, "Music");
+    let r2 = root(&s, v2, "Other");
+    let g1 = s.begin_generation().unwrap();
+    let z = zip(&s, r1, "p.zip", g1);
+    let both = audio(&s, 1, 1); // loose in r1 and r2
+    let zipped = audio(&s, 2, 2); // in the zip (r1) and loose in r2
+    let only = audio(&s, 3, 3); // r1 only
+    s.upsert_location(both, r1, &loose("a.wav"), 1, 1, g1)
+        .unwrap();
+    s.upsert_location(both, r2, &loose("a.wav"), 1, 1, g1)
+        .unwrap();
+    s.upsert_location(zipped, r1, &entry(z, "b.wav"), 2, 1, g1)
+        .unwrap();
+    s.upsert_location(zipped, r2, &loose("b.wav"), 2, 1, g1)
+        .unwrap();
+    let only_loc = s
+        .upsert_location(only, r1, &loose("c.wav"), 3, 1, g1)
+        .unwrap();
+    let facts = s.list_audio_facts().unwrap();
+    assert_eq!(facts.len(), 3);
+    assert_eq!(facts[0].id, both);
+    assert_eq!(facts[0].roots, [r1, r2]);
+    assert_eq!(s.audio_facts(&[only, AudioId(999)]).unwrap()[0].roots, [r1]);
+
+    // Prune r1 after a scan that saw nothing: `both` survives in r2.
+    let g2 = s.begin_generation().unwrap();
+    s.mark_locations_seen(&[only_loc], g2).unwrap();
+    s.finish_root_scan(r1, g2).unwrap();
+    let report = s.prune_unseen(r1, g2, RootAvailability::Available).unwrap();
+    assert!(report.gc.audio_ids.is_empty());
+    assert_eq!(report.gc.touched_audio_ids, [both, zipped]);
+    assert_eq!(s.audio_facts(&[both]).unwrap()[0].roots, [r2]);
+
+    // Removing the root: `only` goes, nothing else is touched.
+    let report = s.remove_root(r1).unwrap();
+    assert_eq!(report.audio_ids, [only]);
+    assert!(report.touched_audio_ids.is_empty());
 }

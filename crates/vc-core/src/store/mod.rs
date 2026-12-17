@@ -71,7 +71,7 @@ use rusqlite::Connection;
 use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ToSql, ValueRef};
 
 pub use content::{
-    Audio, AudioSpec, Container, ContainerSource, GcReport, Location, LocationSource,
+    Audio, AudioFacts, AudioSpec, Container, ContainerSource, GcReport, Location, LocationSource,
 };
 pub use embeddings::{EMBEDDING_DIM, EmbeddingMatrix, WindowEmbedding};
 pub use groups::{Group, GroupMember, GroupMemberSpec, GroupSpec};

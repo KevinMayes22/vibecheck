@@ -1,5 +1,7 @@
 import type { ReactNode } from "react";
 import { ChevronRight, CircleAlert, LoaderCircle, Search, Settings as SettingsIcon, Star } from "lucide-react";
+import { LibraryRail, LibrarySection } from "../library/LibrarySection";
+import { ScanPanel } from "../library/ScanPanel";
 import { PlayerBar } from "../player/PlayerBar";
 import { SearchPane } from "../search/SearchPane";
 import { useSearchStore } from "../search-store";
@@ -46,7 +48,10 @@ export function Shell({ current, children }: { current: View; children: ReactNod
             <NavItem view="workspace" current={current} icon={<Search aria-hidden size={16} strokeWidth={1.75} />} label="Search" />
             <NavItem view="shortlist" current={current} icon={<Star aria-hidden size={16} strokeWidth={1.75} />} label={`Shortlist (${shortlisted})`} />
           </nav>
-          <nav aria-label="Settings" className="mt-auto grid border-t border-rule p-2">
+          <LibrarySection />
+          <ScanPanel />
+          <LibraryRail />
+          <nav aria-label="Settings" className="grid border-t border-rule p-2">
             <NavItem view="settings" current={current} icon={<SettingsIcon aria-hidden size={16} strokeWidth={1.75} />} label="Settings" />
           </nav>
         </aside>
@@ -115,7 +120,7 @@ export function ModelBanner() {
   );
 }
 
-/** The workspace: the banner and the search pane (VC-17). VC-16 fills the sidebar in `Shell`. */
+/** The workspace: the banner and the search pane (VC-17); the library sidebar lives in `Shell` (VC-16). */
 export function Workspace() {
   return (
     <Shell current="workspace">

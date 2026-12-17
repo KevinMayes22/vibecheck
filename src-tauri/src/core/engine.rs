@@ -1,6 +1,6 @@
 //! Engine loading (text encoder + vector index, in the background) and the search commands.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -9,15 +9,13 @@ use std::time::Instant;
 use vc_core::audio::WindowConfig;
 use vc_core::model::{DEFAULT_QUERY_TEMPLATE, ModelFiles, TextEncoder, list_devices};
 use vc_core::models::CancelToken;
-use vc_core::search::{
-    Filters, QueryVector, SearchIndex, SearchOptions, SearchResults, encode_text_query,
-};
+use vc_core::search::{Filters, QueryVector, SearchOptions, SearchResults, encode_text_query};
 use vc_core::store::{AudioId, GroupId, RootId};
 
-use super::{Core, RECENT_SEARCHES, RecentSearch, lock, read, write};
+use super::{Core, RECENT_SEARCHES, RecentSearch, lock, read};
 use crate::dto::{
     ActiveDeviceDto, AppError, DeviceInfoDto, EnginePhase, EngineStage, FiltersDto,
-    MoreLikeThisRequestDto, SearchRequestDto, SearchResponseDto, WindowScoreDto,
+    MoreLikeThisRequestDto, SearchRequestDto, SearchResponseDto, WindowStripDto,
 };
 use crate::events::{AppEvent, ModelStatusChanged};
 
@@ -25,6 +23,8 @@ use crate::events::{AppEvent, ModelStatusChanged};
 const DEFAULT_TOP_K: u32 = 100;
 /// Most rows one search returns.
 const MAX_TOP_K: u32 = 1000;
+/// A song version borrows the Main's splice strip only when it is within this many seconds of the Main's length.
+const STRIP_LENGTH_TOLERANCE_SEC: f64 = 1.5;
 
 impl Core {
     /// Startup: hash any model file that was placed by hand (so `Verifying` settles), then load the engine.
@@ -41,6 +41,7 @@ impl Core {
             Err(e) => tracing::warn!(model = %id, error = %e, "startup verification failed"),
         }
         self.load_engine(true);
+        self.auto_rescan();
     }
 
     /// Loads the text encoder and (when `reload_index` or none is loaded) the index, publishing the state as it goes.
@@ -53,7 +54,7 @@ impl Core {
             Ok(None) => {
                 tracing::info!(model = %self.model_id, "model is not installed; search is disabled");
                 lock(&self.engine).text = None;
-                *write(&self.index) = None;
+                self.index_loaded.store(false, Ordering::SeqCst);
                 self.set_engine_state(|s| {
                     s.phase = EnginePhase::NoModel;
                     s.stage = None;
@@ -84,7 +85,7 @@ impl Core {
         );
         self.set_engine_state(|s| s.device = Some(device));
 
-        if reload_index || read(&self.index).is_none() {
+        if reload_index || !self.index_loaded.load(Ordering::SeqCst) {
             self.set_engine_state(|s| s.stage = Some(EngineStage::Index));
             let index_started = Instant::now();
             if let Err(e) = self.load_index() {
@@ -96,9 +97,10 @@ impl Core {
             );
         }
 
-        let (audio, windows) = read(&self.index)
-            .as_ref()
-            .map_or((0, 0), |ix| (ix.audio_count(), ix.window_count()));
+        let (audio, windows) = {
+            let index = self.index.read();
+            (index.audio_count(), index.window_count())
+        };
         self.set_engine_state(|s| {
             s.phase = EnginePhase::Ready;
             s.stage = None;
@@ -139,17 +141,14 @@ impl Core {
         Ok(device)
     }
 
-    pub(super) fn load_index(&self) -> Result<(), AppError> {
-        let version = self.catalog_version.load(Ordering::SeqCst);
-        // Its own connection: the load reads every vector (2-4 s for a big library) and must not hold the main one.
+    /// Reads the whole library into the shared index. The read (2-4 s for a big library, on its own connection)
+    /// happens under the index's updater but not under its write lock, so searches keep using the old index, and a
+    /// scan commit or root change lands either in the loaded snapshot or after it, never in between.
+    pub(crate) fn load_index(&self) -> Result<(), AppError> {
         let side = self.side_store()?;
-        let mut index = SearchIndex::load(&side, &self.model_id, WindowConfig::default())?;
-        let mut slot = write(&self.index);
-        if self.catalog_version.load(Ordering::SeqCst) != version {
-            // A root, group or override changed while the vectors were loading: the catalog read is stale.
-            index.reload_catalog(&side)?;
-        }
-        *slot = Some(index);
+        self.index
+            .reload(&side, &self.model_id, WindowConfig::default())?;
+        self.index_loaded.store(true, Ordering::SeqCst);
         Ok(())
     }
 
@@ -162,12 +161,12 @@ impl Core {
             };
             encode_text_query(encoder, "warm up", Some(DEFAULT_QUERY_TEMPLATE))
         };
-        if let (Ok(query), Some(index)) = (query, read(&self.index).as_ref()) {
+        if let Ok(query) = query {
             let opts = SearchOptions {
                 top_k: 1,
                 ..SearchOptions::default()
             };
-            let _ = index.search(&query, &opts);
+            let _ = self.index.read().search(&query, &opts);
         }
     }
 
@@ -200,7 +199,7 @@ impl Core {
         }
     }
 
-    /// Vibe search: embeds the query (wrapped in the caption template unless "exact query" is set), ranks, and keeps
+    /// Vibe search: embeds the query (as typed, or wrapped in the caption template when that setting is on), ranks, and keeps
     /// the query vector for `window_scores`. A newer search arriving while this one waits for the encoder or runs it
     /// supersedes it (`AppError::Superseded`).
     pub fn search(&self, req: &SearchRequestDto) -> Result<SearchResponseDto, AppError> {
@@ -209,8 +208,12 @@ impl Core {
             return Err(AppError::EmptyQuery);
         }
         let seq = self.search_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let exact = lock(&self.settings).exact_query;
-        let template = (!exact).then_some(DEFAULT_QUERY_TEMPLATE);
+        let template = {
+            let settings = lock(&self.settings);
+            settings
+                .caption_template
+                .then(|| settings.query_template.clone())
+        };
         let vector = {
             let mut engine = lock(&self.engine);
             if self.search_seq.load(Ordering::SeqCst) != seq {
@@ -220,7 +223,7 @@ impl Core {
                 drop(engine);
                 return Err(self.not_ready());
             };
-            encode_text_query(encoder, query, template)?
+            encode_text_query(encoder, query, template.as_deref())?
         };
         if self.search_seq.load(Ordering::SeqCst) != seq {
             return Err(AppError::Superseded);
@@ -237,14 +240,10 @@ impl Core {
         top_k: Option<u32>,
     ) -> Result<SearchResponseDto, AppError> {
         let opts = self.search_options(filters, tag_text, top_k)?;
-        let results = {
-            let guard = read(&self.index);
-            let Some(index) = guard.as_ref() else {
-                drop(guard);
-                return Err(self.not_ready());
-            };
-            index.search(vector, &opts)
-        };
+        if !self.index_loaded.load(Ordering::SeqCst) {
+            return Err(self.not_ready());
+        }
+        let results = self.index.read().search(vector, &opts);
         Ok(self.finish_results(results))
     }
 
@@ -254,24 +253,27 @@ impl Core {
         req: &MoreLikeThisRequestDto,
     ) -> Result<SearchResponseDto, AppError> {
         let opts = self.search_options(&req.filters, req.tag_text.as_deref(), req.top_k)?;
-        let results = {
-            let guard = read(&self.index);
-            let Some(index) = guard.as_ref() else {
-                drop(guard);
-                return Err(self.not_ready());
-            };
-            index.more_like_this(GroupId(req.group_id), req.audio_id.map(AudioId), &opts)?
-        };
+        if !self.index_loaded.load(Ordering::SeqCst) {
+            return Err(self.not_ready());
+        }
+        let results = self.index.read().more_like_this(
+            GroupId(req.group_id),
+            req.audio_id.map(AudioId),
+            &opts,
+        )?;
         Ok(self.finish_results(results))
     }
 
-    /// Every stored window of `audio_id` scored against the query of `search_id` (the splice strip of the playing
-    /// track). `None` when the audio has no vectors (a song version).
+    /// The splice strip of the playing track: every stored window of `audio_id` scored against the query of
+    /// `search_id`, plus where the best one starts. A song version has no windows of its own: with `main_audio_id`
+    /// (the row's own audio) it borrows the Main's strip (`borrowed_from_main`) when it is about as long as the Main
+    /// (within [`STRIP_LENGTH_TOLERANCE_SEC`]; an unknown length counts as fitting). `None` = show a plain scrubber.
     pub fn window_scores(
         &self,
         search_id: u32,
         audio_id: i64,
-    ) -> Result<Option<Vec<WindowScoreDto>>, AppError> {
+        main_audio_id: Option<i64>,
+    ) -> Result<Option<WindowStripDto>, AppError> {
         let (query, scale) = {
             let recent = lock(&self.recent);
             let found = recent
@@ -280,14 +282,39 @@ impl Core {
                 .ok_or(AppError::StaleSearch)?;
             (found.query.clone(), found.scale)
         };
-        let guard = read(&self.index);
-        let Some(index) = guard.as_ref() else {
-            drop(guard);
+        if !self.index_loaded.load(Ordering::SeqCst) {
             return Err(self.not_ready());
+        }
+        let scores = |id: i64| {
+            self.index
+                .read()
+                .window_scores(AudioId(id), &query, scale)
+                .map(|scores| scores.into_iter().map(Into::into).collect::<Vec<_>>())
         };
-        Ok(index
-            .window_scores(AudioId(audio_id), &query, scale)
-            .map(|scores| scores.into_iter().map(Into::into).collect()))
+        if let Some(own) = scores(audio_id) {
+            return Ok(Some(WindowStripDto::new(own, false)));
+        }
+        let Some(main) = main_audio_id.filter(|&m| m != audio_id) else {
+            return Ok(None);
+        };
+        if !self.similar_length(audio_id, main)? {
+            return Ok(None);
+        }
+        Ok(scores(main).map(|windows| WindowStripDto::new(windows, true)))
+    }
+
+    /// Whether two audios are within [`STRIP_LENGTH_TOLERANCE_SEC`] of each other (true if either length is unknown).
+    fn similar_length(&self, a: i64, b: i64) -> Result<bool, AppError> {
+        let store = lock(&self.store);
+        let duration = |id: i64| -> Result<Option<f64>, AppError> {
+            Ok(store
+                .get_audio(AudioId(id))?
+                .and_then(|audio| audio.spec.duration_sec))
+        };
+        Ok(match (duration(a)?, duration(b)?) {
+            (Some(a), Some(b)) => (a - b).abs() <= STRIP_LENGTH_TOLERANCE_SEC,
+            _ => true,
+        })
     }
 
     fn search_options(
@@ -325,8 +352,51 @@ impl Core {
         })
     }
 
+    /// The drive name of every audio in `results` that is not online (one query for all of them, so the UI never
+    /// asks per row): the label of the first root that holds a location of it.
+    fn drive_labels(&self, results: &SearchResults) -> HashMap<i64, String> {
+        let offline: Vec<AudioId> = results
+            .rows
+            .iter()
+            .flat_map(|r| {
+                std::iter::once((r.audio_id, r.online))
+                    .chain(r.members.iter().map(|m| (m.audio_id, m.online)))
+            })
+            .filter(|(_, online)| !online)
+            .map(|(id, _)| id)
+            .collect();
+        if offline.is_empty() {
+            return HashMap::new();
+        }
+        let facts = match lock(&self.store).audio_facts(&offline) {
+            Ok(facts) => facts,
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot look up the drives of offline results");
+                return HashMap::new();
+            }
+        };
+        let cache = read(&self.roots);
+        let label_of = |root: &RootId| {
+            cache
+                .statuses
+                .iter()
+                .find(|s| s.root.id == *root)
+                .map(|s| s.volume_label.clone())
+        };
+        facts
+            .iter()
+            .filter_map(|f| {
+                f.roots
+                    .iter()
+                    .find_map(label_of)
+                    .map(|label| (f.id.0, label))
+            })
+            .collect()
+    }
+
     /// Turns engine results into the response and remembers query + scale for `window_scores`.
     fn finish_results(&self, results: SearchResults) -> SearchResponseDto {
+        let drives = self.drive_labels(&results);
         let starred: HashSet<i64> = lock(&self.store)
             .list_starred()
             .map(|list| list.into_iter().map(|(g, _)| g.0).collect())
@@ -343,6 +413,8 @@ impl Core {
                 recent.pop_front();
             }
         }
-        SearchResponseDto::new(id, results, &|group| starred.contains(&group))
+        SearchResponseDto::new(id, results, &|group| starred.contains(&group), &|audio| {
+            drives.get(&audio).cloned()
+        })
     }
 }

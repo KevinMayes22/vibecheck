@@ -10,8 +10,9 @@
 //! * **Pack** (vendor pack): the parent of the song folder for songs; otherwise the nearest folder or zip above the
 //!   file named like a pack (`... Pack`, `... Pack Vol. N`, or an SFX name), never a category sub-folder; vendor
 //!   timestamp suffixes (`-1705714678028`) are stripped. See [`pack_of`].
-//! * **Kind**: SFX if any folder or zip above the file says `SFX`, `Sound FX` or `VO` (as words, any case), else
-//!   Music if the duration is at least 30 s, else SFX. See [`kind_for`].
+//! * **Kind**: SFX if any folder or zip above the file says `SFX`, `Sound FX` or `VO` (as words, any case); else Music
+//!   if any of them says `Music` (so short stingers and logos inside a music pack stay Music); else Music if the
+//!   duration is at least 30 s, else SFX. See [`kind_for`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -510,17 +511,33 @@ pub fn pack_is_sfx(pack: &str) -> bool {
         || words.windows(2).any(|w| w[0] == "sound" && w[1] == "fx")
 }
 
-/// Kind of a group (PLAN section 4): SFX if any folder or zip above the file says SFX ([`pack_is_sfx`]; the name
-/// rule wins), else Music if `duration_secs` is at least 30 s, else SFX. Pass the lead file's [`ancestors`] and, for
-/// a song, Main's duration; for a take group the lead take's.
-pub fn kind_for(ancestors: &[Ancestor<'_>], duration_secs: f64) -> TrackKind {
+/// True if a pack, folder or zip name contains the word `Music` (any case; `Musical` and `bigactionmusicbundle` do
+/// not count).
+pub fn name_says_music(name: &str) -> bool {
+    name_words(name).iter().any(|w| w == "music")
+}
+
+/// The kind the names above a file decide, if they do (PLAN section 4): SFX if any says SFX ([`pack_is_sfx`]; wins),
+/// else Music if any says `Music` ([`name_says_music`]), else `None` and the duration decides ([`kind_for`]).
+pub fn kind_by_name(ancestors: &[Ancestor<'_>]) -> Option<TrackKind> {
     if ancestors.iter().any(|a| pack_is_sfx(a.name())) {
-        TrackKind::Sfx
-    } else if duration_secs >= MUSIC_MIN_SECS {
+        Some(TrackKind::Sfx)
+    } else if ancestors.iter().any(|a| name_says_music(a.name())) {
+        Some(TrackKind::Music)
+    } else {
+        None
+    }
+}
+
+/// Kind of a group (PLAN section 4): the name rules ([`kind_by_name`]) win, else Music if `duration_secs` is at
+/// least 30 s, else SFX. Pass the lead file's [`ancestors`] and, for a song, Main's duration; for a take group the
+/// lead take's.
+pub fn kind_for(ancestors: &[Ancestor<'_>], duration_secs: f64) -> TrackKind {
+    kind_by_name(ancestors).unwrap_or(if duration_secs >= MUSIC_MIN_SECS {
         TrackKind::Music
     } else {
         TrackKind::Sfx
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1006,10 +1023,47 @@ mod tests {
             "80s Music Pack Vol. 2/Neon Mall (RT 4.142)/X Main.wav",
         ];
         assert_eq!(kind(&song, 150.0), TrackKind::Music);
-        assert_eq!(kind(&song, 30.0), TrackKind::Music);
-        assert_eq!(kind(&song, 29.9), TrackKind::Sfx);
+        // The `Music` in the pack name decides, whatever the duration.
+        assert_eq!(kind(&song, 29.9), TrackKind::Music);
+        let loop_ = ["Loops/a.wav"];
+        assert_eq!(kind(&loop_, 30.0), TrackKind::Music);
+        assert_eq!(kind(&loop_, 29.9), TrackKind::Sfx);
         assert_eq!(kind(&["Loops/a.wav"], 12.0), TrackKind::Sfx);
         assert_eq!(kind(&["Voices of the Void/a.wav"], 45.0), TrackKind::Music);
+        // A `Music` ancestor makes short files Music (the real Ovani layout: `Game Music/<bundle>/<pack>/<file>`).
+        assert!(name_says_music("Game Music"));
+        assert!(name_says_music(
+            "Ambient MUSIC Pack Vol. 4-1705714678028.zip"
+        ));
+        assert!(!name_says_music("Musical Boxes"));
+        assert!(!name_says_music(
+            "bigactionmusicbundle2_powerfuldynamicenergetic"
+        ));
+        let logo = [
+            "Game Music/bigactionmusicbundle2_powerfuldynamicenergetic/Logos Pack - Action Games/Logo 1.wav",
+        ];
+        assert_eq!(kind(&logo, 4.0), TrackKind::Music);
+        assert_eq!(
+            kind(
+                &["Game Music/musicloopsminiset/Cinematic Heroical Loops/Hope.wav"],
+                20.0
+            ),
+            TrackKind::Music
+        );
+        assert_eq!(
+            kind(&["Action Flick Music Pack.zip", "Loops/Stinger.wav"], 3.0),
+            TrackKind::Music
+        );
+        // Without a `Music` name the duration still decides; SFX names beat `Music` names.
+        assert_eq!(
+            kind(&["Logos Pack - Action Games/Logo 1.wav"], 4.0),
+            TrackKind::Sfx
+        );
+        assert_eq!(
+            kind(&["Music/Fire SFX/Big Fire/Loop.wav"], 300.0),
+            TrackKind::Sfx
+        );
+        assert_eq!(kind(&["Music/Voice VO/Line.wav"], 300.0), TrackKind::Sfx);
     }
 
     #[test]

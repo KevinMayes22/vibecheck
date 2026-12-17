@@ -2,7 +2,7 @@
 //! RAM as float16, returning one render-ready row per song / take group / single.
 //!
 //! # Scoring
-//! * Query: a text query is wrapped in the caption template (or used raw for the "exact query" toggle) and embedded
+//! * Query: a text query is embedded as typed (raw, the default) or wrapped in the opt-in caption template
 //!   ([`encode_text_query`]); more-like-this uses the mean window vector of the row's representative audio
 //!   ([`SearchIndex::more_like_this`]). Queries are L2-normalised ([`QueryVector`]); stored rows already are, so a
 //!   dot product is the cosine.
@@ -67,8 +67,8 @@ use half::slice::HalfFloatSliceExt;
 use crate::audio::WindowConfig;
 use crate::model::{ModelError, TextEncoder, apply_template};
 use crate::store::{
-    AudioId, EMBEDDING_DIM, GcReport, GroupId, GroupType, RootId, Store, StoreError, TrackKind,
-    WindowEmbedding,
+    AudioId, EMBEDDING_DIM, EmbeddingMatrix, GcReport, GroupId, GroupType, RootId, Store,
+    StoreError, TrackKind, WindowEmbedding,
 };
 
 pub use catalog::CatalogDelta;
@@ -150,7 +150,7 @@ impl QueryVector {
 }
 
 /// Embeds a text query. `template` is the caption template with `{query}` (e.g.
-/// [`crate::model::DEFAULT_QUERY_TEMPLATE`]); `None` uses the query as typed (the "exact query" setting).
+/// [`crate::model::DEFAULT_QUERY_TEMPLATE`]); `None` uses the query as typed, which is the app's default; the template is opt-in.
 pub fn encode_text_query(
     encoder: &mut TextEncoder,
     query: &str,
@@ -416,6 +416,20 @@ impl SearchIndex {
             catalog,
             generation: 0,
         })
+    }
+
+    /// An index with no vectors and no catalog (the app starts with one while the real one loads in the background).
+    pub fn empty(model_id: &str, windows: WindowConfig) -> Self {
+        Self {
+            model_id: model_id.to_owned(),
+            windows,
+            matrix: Matrix::from_embedding_matrix(EmbeddingMatrix {
+                dim: EMBEDDING_DIM,
+                ..EmbeddingMatrix::default()
+            }),
+            catalog: Catalog::default(),
+            generation: 0,
+        }
     }
 
     /// Update counter: every `&mut` method increments it.

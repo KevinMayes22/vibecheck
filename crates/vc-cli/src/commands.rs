@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use vc_core::model::{DEFAULT_QUERY_TEMPLATE, ModelFiles, TextEncoder};
+use vc_core::model::{ModelFiles, TextEncoder};
 use vc_core::models::Manifest;
 use vc_core::search::{
     Filters, KindFilter, ResultRow, SearchIndex, SearchOptions, encode_text_query,
@@ -13,8 +13,8 @@ use vc_core::volumes::{RootState, SystemVolumes, root_statuses};
 
 use crate::cli::{Cli, Command, KindArg, ModelArgs, ModelsCommand, QueryArgs};
 use crate::env::{
-    Result, ScanSetup, check_windowing, default_db, ensure_root, fail, models_root, open_store,
-    preference, resolve_model, scan_roots,
+    Result, ScanSetup, check_db_outside, check_windowing, default_db, ensure_root, fail,
+    models_root, open_store, preference, resolve_model, scan_roots,
 };
 
 pub fn run(cli: Cli) -> Result {
@@ -25,7 +25,7 @@ pub fn run(cli: Cli) -> Result {
     };
     match cli.command {
         Command::Models(cmd) => models(cmd, &models_dir),
-        Command::AddFolder { path } => add_folder(&open_store(&db)?, &db, &path),
+        Command::AddFolder { path } => add_folder(&db, &path),
         Command::Roots => roots(&open_store(&db)?),
         Command::Scan {
             root,
@@ -111,25 +111,9 @@ fn completeness(dir: &Path) -> String {
     }
 }
 
-/// Refuses a database that lives inside the folder being read: a scan would then index its own files.
-fn check_db_outside(db: &Path, folder: &Path) -> Result {
-    let (Ok(db), Ok(folder)) = (
-        std::fs::canonicalize(db.parent().unwrap_or(Path::new("."))),
-        std::fs::canonicalize(folder),
-    ) else {
-        return Ok(());
-    };
-    if db.starts_with(&folder) {
-        return fail(
-            "the database must not live inside the library folder (the library is read-only)",
-        );
-    }
-    Ok(())
-}
-
-fn add_folder(store: &Store, db: &Path, path: &Path) -> Result {
+fn add_folder(db: &Path, path: &Path) -> Result {
     check_db_outside(db, path)?;
-    let id = ensure_root(store, path)?;
+    let id = ensure_root(&open_store(db)?, path)?;
     println!("root {} added: {}", id.0, path.display());
     println!("run `vc-cli scan` to index it");
     Ok(())
@@ -178,6 +162,12 @@ fn scan(
     model: &ModelArgs,
     windows: &vc_core::audio::WindowConfig,
 ) -> Result {
+    if !db.exists() {
+        return fail(format!(
+            "no database at {}; add a folder first with `vc-cli add-folder <path>`",
+            db.display()
+        ));
+    }
     let store = open_store(db)?;
     let model_ref = resolve_model(model.model.as_deref(), models_dir)?;
     let ids: Vec<RootId> = match root {
@@ -264,11 +254,7 @@ fn search(
         ));
     }
     let mut text = TextEncoder::load(&files.text, &files.tokenizer, preference(model.device))?;
-    let template = if q.raw {
-        None
-    } else {
-        Some(q.template.as_deref().unwrap_or(DEFAULT_QUERY_TEMPLATE))
-    };
+    let template = if q.raw { None } else { q.template.as_deref() };
     let qv = encode_text_query(&mut text, query, template)?;
     let opts = SearchOptions {
         top_k: q.top_k,

@@ -77,6 +77,7 @@ export function shortlistRow(e: ShortlistEntryDto): ResultRowDto {
     match_percent: null,
     best_start_sec: null,
     online: e.online,
+    volume_label: e.volume_label,
     starred: true,
     members: [],
   };
@@ -104,8 +105,6 @@ interface SearchState {
   roots: RootDto[];
   /** The shortlist, most recently starred first (the sidebar count is its length). */
   shortlist: ShortlistEntryDto[];
-  /** Drive names of offline audio, by audio id (from `check_location_online`). */
-  driveLabels: Record<number, string>;
 
   /** Audio the player is playing or about to play (null when paused or stopped). The player keeps it true. */
   playing: { audioId: number; groupId: number } | null;
@@ -180,10 +179,10 @@ export const useSearchStore = create<SearchState>((set, get) => {
     if (hasActiveSearch(get())) schedule(FILTER_DEBOUNCE_MS);
   };
 
-  const fetchDriveLabel = async (audioId: number): Promise<{ online: boolean; label: string | null; error: string | null }> => {
+  /** One check at click time (the drive may have come back since the search): never one per row. */
+  const checkPlayable = async (audioId: number): Promise<{ online: boolean; label: string | null; error: string | null }> => {
     try {
       const r = await commands.checkLocationOnline(audioId);
-      if (!r.online && r.volume_label) set((s) => ({ driveLabels: { ...s.driveLabels, [audioId]: r.volume_label as string } }));
       return { online: r.online, label: r.volume_label ?? null, error: null };
     } catch (error) {
       return { online: false, label: null, error: describe(error) };
@@ -208,9 +207,6 @@ export const useSearchStore = create<SearchState>((set, get) => {
       const response = await call;
       if (mine !== requestSeq) return;
       set({ response, loading: false, activeIndex: response.rows.length > 0 ? 0 : -1 });
-      for (const row of response.rows) {
-        if (!row.online && get().driveLabels[row.audio_id] === undefined) void fetchDriveLabel(row.audio_id);
-      }
     } catch (error) {
       if (isSuperseded(error) || mine !== requestSeq) return;
       set({ loading: false, error: describe(error) });
@@ -221,9 +217,6 @@ export const useSearchStore = create<SearchState>((set, get) => {
     try {
       const shortlist = await commands.shortlistList();
       set({ shortlist });
-      for (const e of shortlist) {
-        if (!e.online && get().driveLabels[e.audio_id] === undefined) void fetchDriveLabel(e.audio_id);
-      }
     } catch (error) {
       useToastStore.getState().show(describe(error), "error");
     }
@@ -250,7 +243,6 @@ export const useSearchStore = create<SearchState>((set, get) => {
     packs: [],
     roots: [],
     shortlist: [],
-    driveLabels: {},
     playing: null,
     intent: null,
 
@@ -354,10 +346,11 @@ export const useSearchStore = create<SearchState>((set, get) => {
         emit("play", row, audioId, startSec);
       };
       if (row.online) return go();
-      void fetchDriveLabel(audioId).then(({ online, label, error }) => {
-        if (online) go();
-        else if (error !== null) useToastStore.getState().show(error, "error");
-        else useToastStore.getState().show(`Connect ${label ?? get().driveLabels[audioId] ?? "the drive"} to play`, "offline");
+      void checkPlayable(audioId).then(({ online, label, error }) => {
+        if (online) return go();
+        if (error !== null) return useToastStore.getState().show(error, "error");
+        const member = row.members.find((m) => m.audio_id === audioId);
+        useToastStore.getState().show(`Connect ${label ?? member?.volume_label ?? row.volume_label ?? "the drive"} to play`, "offline");
       });
     },
     reveal: (row, audioId) => emit("reveal", row, audioId, null),

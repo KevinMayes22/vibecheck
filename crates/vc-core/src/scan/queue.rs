@@ -212,6 +212,29 @@ impl ScanQueue {
         self.shared.emit_queue();
     }
 
+    /// Records that a root's folder is missing from an online drive (found by the drive watcher or a fresh check, not
+    /// by a scan), so the user's decision goes through [`ScanQueue::resolve_missing_root`] like any other. Does
+    /// nothing (returns `false`) when the root is queued, being scanned, or already awaiting a decision.
+    pub fn note_missing_root(&self, root: RootId, path: PathBuf) -> bool {
+        let added = {
+            let mut s = self.shared.lock();
+            let busy = s.pending.contains(&root)
+                || s.running.as_ref().is_some_and(|(r, _)| *r == root)
+                || s.awaiting.iter().any(|m| m.root_id == root);
+            if !busy {
+                s.awaiting.push(MissingRoot {
+                    root_id: root,
+                    path,
+                });
+            }
+            !busy
+        };
+        if added {
+            self.shared.emit_queue();
+        }
+        added
+    }
+
     /// The current state.
     pub fn snapshot(&self) -> QueueSnapshot {
         self.shared.snapshot()

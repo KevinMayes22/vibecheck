@@ -9,8 +9,6 @@ import { useToastStore } from "./toast";
 
 /** Seconds the Left / Right keys (and the slider arrows) move. */
 export const SEEK_STEP_SEC = 5;
-/** A version whose length differs from the Main's by more than this cannot borrow the Main's splice strip. */
-export const STRIP_LENGTH_TOLERANCE_SEC = 1.5;
 const VOLUME_KEY = "vibecheck.volume";
 const DEFAULT_VOLUME = 0.8;
 
@@ -30,7 +28,7 @@ export interface PlayerTrack {
   kind: TrackKindDto;
   /** The row's own audio's duration (a version may be shorter). */
   rowDurationSec: number | null;
-  /** Where the best window starts, only when `audioId` is the row's own audio (a version has no windows). */
+  /** Where the row's best window starts (from the search), only when `audioId` is the row's own audio. */
   bestStartSec: number | null;
   starred: boolean;
 }
@@ -55,14 +53,6 @@ export function trackFromRow(row: ResultRowDto, audioId: number, searchId: numbe
   };
 }
 
-/** Where "Best" jumps to: the row's best window, else the strongest window of the strip. */
-export function bestStartSec(track: PlayerTrack, windows: WindowScoreDto[] | null): number | null {
-  if (track.bestStartSec !== null) return track.bestStartSec;
-  let best: WindowScoreDto | null = null;
-  for (const w of windows ?? []) if (w.start_sec !== null && (best === null || (w.s ?? 0) > (best.s ?? 0))) best = w;
-  return best?.start_sec ?? null;
-}
-
 export type Phase = "idle" | "preparing" | "ready";
 
 interface PlayerState {
@@ -76,9 +66,10 @@ interface PlayerState {
   durationSec: number | null;
   volume: number;
   muted: boolean;
-  /** Match of each window of the playing track (or of its Main, see `windowsFromMain`); null = none to show. */
+  /** Match of each window of the playing track (or of its Main when the backend lent it); null = a plain scrubber. */
   windows: WindowScoreDto[] | null;
-  windowsFromMain: boolean;
+  /** Where the best window starts: the backend's pick for the strip, else the row's own best from the search. */
+  bestStartSec: number | null;
   /** Bumped by "Best" so the strip glides the playhead there. */
   glide: number;
   /** "Extract to…" is running. */
@@ -99,7 +90,7 @@ interface PlayerState {
   toggleStar: () => void;
   reveal: (audioId?: number) => void;
   extract: () => Promise<void>;
-  /** Stops waiting for a file that is still being prepared. */
+  /** Stops preparing the file (the backend stops copying the pack). */
   cancelPrepare: () => void;
 }
 
@@ -167,14 +158,9 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
 
   const loadWindows = async (track: PlayerTrack, request: string) => {
     if (track.searchId === null) return;
-    const ask = (audioId: number) => commands.windowScores(track.searchId as number, audioId).catch(() => null);
-    let windows = await ask(track.audioId);
-    let fromMain = false;
-    if (windows === null && track.audioId !== track.rowAudioId) {
-      windows = await ask(track.rowAudioId);
-      fromMain = windows !== null;
-    }
-    if (current === request) set({ windows, windowsFromMain: fromMain });
+    // The backend decides: the track's own windows, or the Main's when a version is as long as the Main.
+    const strip = await commands.windowScores(track.searchId, track.audioId, track.rowAudioId).catch(() => null);
+    if (current === request && strip) set({ windows: strip.windows, bestStartSec: strip.best_start_sec ?? track.bestStartSec });
   };
 
   const begin = (track: PlayerTrack, startSec: number | null) => {
@@ -182,7 +168,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     current = request;
     pendingStart = startSec;
     audio.pause();
-    set({ track, phase: "preparing", pack: null, paused: true, currentSec: 0, durationSec: track.rowDurationSec, windows: null, windowsFromMain: false });
+    set({ track, phase: "preparing", pack: null, paused: true, currentSec: 0, durationSec: track.rowDurationSec, windows: null, bestStartSec: track.bestStartSec });
     setSearchPlaying(track);
     void loadWindows(track, request);
     commands.prepareAudio(request, track.audioId).then(
@@ -254,7 +240,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     volume,
     muted: false,
     windows: null,
-    windowsFromMain: false,
+    bestStartSec: null,
     glide: 0,
     extracting: false,
 
@@ -289,10 +275,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     seekBy: (delta) => get().seek(audio.currentTime + delta),
 
     jumpToBest: () => {
-      const { track, windows, phase } = get();
-      if (!track || phase !== "ready") return;
-      const best = bestStartSec(track, windows);
-      if (best === null) return;
+      const { track, bestStartSec: best, phase } = get();
+      if (!track || phase !== "ready" || best === null) return;
       set((s) => ({ glide: s.glide + 1 }));
       get().seek(best);
       if (audio.paused) startPlayback();
@@ -393,6 +377,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
 
     cancelPrepare: () => {
       if (get().phase !== "preparing") return;
+      // The request the backend is still working on: it stops copying and cleans up; its late result is ignored.
+      if (current !== null) void commands.cancelPrepare(current).catch(() => undefined);
       current = null;
       set({ track: null, phase: "idle", pack: null, windows: null });
       setSearchPlaying(null);

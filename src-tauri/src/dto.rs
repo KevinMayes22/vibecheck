@@ -13,6 +13,10 @@ use vc_core::models::{
     FileRole, FileState, FileStatus, ImportRejection, ImportReport, ModelStatus, ModelsError,
     Phase, Progress,
 };
+use vc_core::scan::{
+    Enqueued, MissingRoot, PruneOutcome, QueueSnapshot, ScanOutcome, ScanPhase, ScanProgress,
+    ScanReport,
+};
 use vc_core::search::{
     KindFilter, MatchScale, ResultRow, RowMember, SearchError, SearchResults, WindowScore,
 };
@@ -200,6 +204,9 @@ impl From<ModelError> for AppError {
 
 impl From<ArchiveError> for AppError {
     fn from(e: ArchiveError) -> Self {
+        if matches!(e, ArchiveError::Cancelled) {
+            return Self::Cancelled;
+        }
         Self::other(e.to_string())
     }
 }
@@ -587,6 +594,8 @@ pub struct RootDto {
     pub volume_id: i64,
     /// Name to show for the drive ("Connect {volume_label} to play").
     pub volume_label: String,
+    /// The folder's own name (or the drive, for a drive root), for the sidebar.
+    pub name: String,
     /// Path as it was when the root was added.
     pub display_path: String,
     /// Where the folder is now (drive letters change); `None` when it cannot be reached.
@@ -626,6 +635,10 @@ pub enum RootAddDto {
         absorbed: Vec<i64>,
         /// Its current path.
         path: String,
+        /// Whether a scan of it was queued.
+        scan_queued: bool,
+        /// Why no scan was queued (no model, drive not readable), when `scan_queued` is false.
+        scan_error: Option<String>,
     },
     /// The same folder is already a root.
     AlreadyAdded {
@@ -799,11 +812,56 @@ pub struct RowMemberDto {
     pub is_best: bool,
     /// Its raw cosine for this query.
     pub cosine: Option<f32>,
+    /// What the member is to its group (the UI's caption: "Version", "Loop of Main", "Best take").
+    pub role: MemberRoleDto,
+    /// The drive to name in "Connect {volume_label} to play", set when the member is not online.
+    pub volume_label: Option<String>,
 }
 
-impl From<RowMember> for RowMemberDto {
-    fn from(m: RowMember) -> Self {
-        Self {
+/// What a row member is to its group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberRoleDto {
+    /// The searched track of a song, or a single.
+    Main,
+    /// A less intense build of a song's Main (Intensity N, Version N).
+    Version,
+    /// A loop cut of a song's Main (Cut 30, Cut 60).
+    LoopOfMain,
+    /// One take of a take group.
+    Take,
+}
+
+impl MemberRoleDto {
+    /// The role of `member` in a group of `group_type`. Song versions are the members that are not embedded; those
+    /// named `Cut N` are loops of Main.
+    pub(crate) fn of(group_type: GroupTypeDto, member: &RowMember) -> Self {
+        match group_type {
+            GroupTypeDto::Takes => Self::Take,
+            GroupTypeDto::Single => Self::Main,
+            GroupTypeDto::Song if member.embedded => Self::Main,
+            GroupTypeDto::Song => {
+                let label = member.label.trim_start();
+                let is_cut = label
+                    .get(..3)
+                    .is_some_and(|w| w.eq_ignore_ascii_case("cut"))
+                    && !label[3..].starts_with(|c: char| c.is_alphanumeric() || c == '_');
+                if is_cut {
+                    Self::LoopOfMain
+                } else {
+                    Self::Version
+                }
+            }
+        }
+    }
+
+    fn member(
+        group_type: GroupTypeDto,
+        m: RowMember,
+        volume_label: Option<String>,
+    ) -> RowMemberDto {
+        RowMemberDto {
+            role: Self::of(group_type, &m),
             audio_id: m.audio_id.0,
             label: m.label,
             duration_sec: m.duration_sec,
@@ -811,6 +869,7 @@ impl From<RowMember> for RowMemberDto {
             online: m.online,
             is_best: m.is_best,
             cosine: m.cosine,
+            volume_label: if m.online { None } else { volume_label },
         }
     }
 }
@@ -852,6 +911,8 @@ pub struct ResultRowDto {
     pub best_start_sec: f32,
     /// On a connected drive (otherwise greyed out).
     pub online: bool,
+    /// The drive to name in "Connect {volume_label} to play", set when the row is not online.
+    pub volume_label: Option<String>,
     /// In the shortlist.
     pub starred: bool,
     /// All members, in order (`members.len() - 1` = "+N versions").
@@ -859,8 +920,19 @@ pub struct ResultRowDto {
 }
 
 impl ResultRowDto {
-    pub(crate) fn new(row: ResultRow, starred: bool) -> Self {
+    /// `drive_of` names the drive of an audio that is not online (by audio id).
+    pub(crate) fn new(
+        row: ResultRow,
+        starred: bool,
+        drive_of: &dyn Fn(i64) -> Option<String>,
+    ) -> Self {
+        let group_type: GroupTypeDto = row.group_type.into();
         Self {
+            volume_label: if row.online {
+                None
+            } else {
+                drive_of(row.audio_id.0)
+            },
             rank: u32::try_from(row.rank).unwrap_or(u32::MAX),
             group_id: row.group_id.0,
             group_type: row.group_type.into(),
@@ -879,7 +951,14 @@ impl ResultRowDto {
             best_start_sec: row.best_start_sec,
             online: row.online,
             starred,
-            members: row.members.into_iter().map(Into::into).collect(),
+            members: row
+                .members
+                .into_iter()
+                .map(|m| {
+                    let label = drive_of(m.audio_id.0);
+                    MemberRoleDto::member(group_type, m, label)
+                })
+                .collect(),
         }
     }
 }
@@ -900,6 +979,7 @@ impl SearchResponseDto {
         search_id: u32,
         results: SearchResults,
         starred: &dyn Fn(i64) -> bool,
+        drive_of: &dyn Fn(i64) -> Option<String>,
     ) -> Self {
         Self {
             search_id,
@@ -909,7 +989,7 @@ impl SearchResponseDto {
                 .into_iter()
                 .map(|r| {
                     let starred = starred(r.group_id.0);
-                    ResultRowDto::new(r, starred)
+                    ResultRowDto::new(r, starred, drive_of)
                 })
                 .collect(),
         }
@@ -936,6 +1016,34 @@ impl From<WindowScore> for WindowScoreDto {
             len_sec: w.len_sec,
             s: w.s,
             cosine: w.cosine,
+        }
+    }
+}
+
+/// The splice strip of the playing track: its windows scored against the search, and where the best one starts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+pub struct WindowStripDto {
+    /// One entry per stored window, in time order.
+    pub windows: Vec<WindowScoreDto>,
+    /// The windows are the Main's (a version has none of its own and is about as long as the Main).
+    pub borrowed_from_main: bool,
+    /// Start of the best-matching window (the "Best" jump and the strip's tick).
+    pub best_start_sec: Option<f32>,
+}
+
+impl WindowStripDto {
+    /// Wraps `windows`, picking the best (highest raw cosine, the earliest on a tie).
+    pub fn new(windows: Vec<WindowScoreDto>, borrowed_from_main: bool) -> Self {
+        let mut best: Option<&WindowScoreDto> = None;
+        for w in &windows {
+            if best.is_none_or(|b| w.cosine > b.cosine) {
+                best = Some(w);
+            }
+        }
+        Self {
+            best_start_sec: best.map(|w| w.start_sec),
+            windows,
+            borrowed_from_main,
         }
     }
 }
@@ -971,6 +1079,8 @@ pub struct ShortlistEntryDto {
     pub bpm: Option<f64>,
     /// On a connected drive.
     pub online: bool,
+    /// The drive to name in "Connect {volume_label} to play", set when the entry is not online.
+    pub volume_label: Option<String>,
     /// Members of the group.
     pub member_count: u32,
     /// When it was starred (unix seconds).
@@ -1057,4 +1167,308 @@ pub struct EvictReportDto {
     pub freed: u64,
     /// Bytes left.
     pub remaining: u64,
+}
+
+// ---- scans ------------------------------------------------------------------------------------------------------
+
+/// What a scan is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanPhaseDto {
+    /// Checking the folder.
+    Starting,
+    /// Listing folders and archives (nothing is read yet).
+    Walking,
+    /// Reading, decoding and embedding.
+    Scanning,
+    /// Waiting for the last tracks to be embedded and saved.
+    Finishing,
+    /// Removing what the scan did not see.
+    Pruning,
+    /// Over.
+    Done,
+}
+
+impl From<ScanPhase> for ScanPhaseDto {
+    fn from(p: ScanPhase) -> Self {
+        match p {
+            ScanPhase::Starting => Self::Starting,
+            ScanPhase::Walking => Self::Walking,
+            ScanPhase::Scanning => Self::Scanning,
+            ScanPhase::Finishing => Self::Finishing,
+            ScanPhase::Pruning => Self::Pruning,
+            ScanPhase::Done => Self::Done,
+        }
+    }
+}
+
+/// Counters of one scan. `files_found` grows while zips are opened, so base a progress bar on `zips_done` /
+/// `zips_found` plus `files_done` / `files_found`, never on a fixed total.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ScanProgressDto {
+    /// The root being scanned.
+    pub root_id: i64,
+    /// What it is doing.
+    pub phase: ScanPhaseDto,
+    /// Audio files found so far (on disk plus entries of the zips opened so far).
+    pub files_found: u64,
+    /// Files dealt with (saved, skipped as unchanged, or failed).
+    pub files_done: u64,
+    /// Files skipped because they had not changed.
+    pub skipped: u64,
+    /// Files whose audio was already indexed elsewhere.
+    pub duplicates: u64,
+    /// Tracks embedded in this scan.
+    pub embedded: u64,
+    /// Files that failed (see `scan_errors_list`).
+    pub errors: u64,
+    /// Zip archives found by the walk.
+    pub zips_found: u64,
+    /// Zip archives dealt with.
+    pub zips_done: u64,
+    /// The file being worked on (relative to the root; `zip > entry` inside archives).
+    pub current: Option<String>,
+    /// Where the encoder runs.
+    pub device: Option<String>,
+    /// How far along the scan is, 0..=100; `None` while the folder is still being listed. Not exact: the number of
+    /// files grows as zips are opened, so it can move back a little.
+    pub percent: Option<u8>,
+}
+
+/// Percent done from files plus archives (an archive counts as one unit besides its entries).
+fn scan_percent(p: &ScanProgress) -> Option<u8> {
+    match p.phase {
+        ScanPhase::Starting | ScanPhase::Walking => None,
+        ScanPhase::Done => Some(100),
+        ScanPhase::Scanning | ScanPhase::Finishing | ScanPhase::Pruning => {
+            let total = p.files_found + p.zips_found;
+            let done = p.files_done + p.zips_done;
+            (total > 0).then(|| u8::try_from((done * 100 / total).min(99)).unwrap_or(99))
+        }
+    }
+}
+
+impl From<&ScanProgress> for ScanProgressDto {
+    fn from(p: &ScanProgress) -> Self {
+        Self {
+            percent: scan_percent(p),
+            root_id: p.root_id.0,
+            phase: p.phase.into(),
+            files_found: p.files_found,
+            files_done: p.files_done,
+            skipped: p.skipped,
+            duplicates: p.duplicates,
+            embedded: p.embedded,
+            errors: p.errors,
+            zips_found: p.zips_found,
+            zips_done: p.zips_done,
+            current: p.current.clone(),
+            device: p.device.clone(),
+        }
+    }
+}
+
+/// A root whose folder vanished from a connected drive and awaits the user's decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct MissingRootDto {
+    /// The root.
+    pub root_id: i64,
+    /// Where the folder was expected.
+    pub path: String,
+}
+
+impl From<&MissingRoot> for MissingRootDto {
+    fn from(m: &MissingRoot) -> Self {
+        Self {
+            root_id: m.root_id.0,
+            path: path_string(&m.path),
+        }
+    }
+}
+
+/// The scan queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ScanQueueDto {
+    /// The root being scanned.
+    pub running: Option<i64>,
+    /// Roots waiting, in order.
+    pub pending: Vec<i64>,
+    /// Roots awaiting "remove it or keep it".
+    pub awaiting_confirmation: Vec<MissingRootDto>,
+    /// Latest progress of the running scan.
+    pub progress: Option<ScanProgressDto>,
+}
+
+impl From<&QueueSnapshot> for ScanQueueDto {
+    fn from(q: &QueueSnapshot) -> Self {
+        Self {
+            running: q.running.map(|r| r.0),
+            pending: q.pending.iter().map(|r| r.0).collect(),
+            awaiting_confirmation: q.awaiting_confirmation.iter().map(Into::into).collect(),
+            progress: q.progress.as_ref().map(Into::into),
+        }
+    }
+}
+
+/// How a scan ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScanOutcomeDto {
+    /// The whole folder was scanned.
+    Completed {
+        /// Whether files that vanished from the folder were removed from the library (not done while the drive is
+        /// offline or unconfirmed).
+        pruned: bool,
+        /// Locations removed.
+        locations_removed: u32,
+        /// Audio removed with its vectors.
+        audio_deleted: u32,
+    },
+    /// Stopped by the user; what was saved stays.
+    Cancelled,
+    /// The drive is connected but the folder is gone: ask the user.
+    RootMissing {
+        /// Where the folder was expected.
+        path: String,
+    },
+    /// The drive is not connected.
+    Offline,
+    /// The scan could not run.
+    Failed {
+        /// What went wrong.
+        error: String,
+    },
+}
+
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+impl From<&ScanOutcome> for ScanOutcomeDto {
+    fn from(o: &ScanOutcome) -> Self {
+        match o {
+            ScanOutcome::Completed {
+                prune:
+                    PruneOutcome::Pruned {
+                        locations_removed,
+                        audio_deleted,
+                        ..
+                    },
+            } => Self::Completed {
+                pruned: true,
+                locations_removed: count(*locations_removed),
+                audio_deleted: count(*audio_deleted),
+            },
+            ScanOutcome::Completed {
+                prune: PruneOutcome::Skipped(_),
+            } => Self::Completed {
+                pruned: false,
+                locations_removed: 0,
+                audio_deleted: 0,
+            },
+            ScanOutcome::Cancelled => Self::Cancelled,
+            ScanOutcome::RootMissing { path } => Self::RootMissing {
+                path: path_string(path),
+            },
+            ScanOutcome::Offline => Self::Offline,
+            ScanOutcome::Failed { error } => Self::Failed {
+                error: error.clone(),
+            },
+        }
+    }
+}
+
+/// The result of one scan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ScanFinishedDto {
+    /// The root.
+    pub root_id: i64,
+    /// How it ended.
+    pub outcome: ScanOutcomeDto,
+    /// Final counters.
+    pub progress: ScanProgressDto,
+    /// Wall time in milliseconds.
+    pub elapsed_ms: u64,
+}
+
+impl From<&ScanReport> for ScanFinishedDto {
+    fn from(r: &ScanReport) -> Self {
+        Self {
+            root_id: r.root_id.0,
+            outcome: (&r.outcome).into(),
+            progress: (&r.progress).into(),
+            elapsed_ms: u64::try_from(r.elapsed.as_millis()).unwrap_or(u64::MAX),
+        }
+    }
+}
+
+/// What `scan_root` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum EnqueuedDto {
+    /// Added to the queue.
+    Queued,
+    /// Already waiting.
+    AlreadyQueued,
+    /// Being scanned right now.
+    Running,
+}
+
+impl From<Enqueued> for EnqueuedDto {
+    fn from(e: Enqueued) -> Self {
+        match e {
+            Enqueued::Queued => Self::Queued,
+            Enqueued::AlreadyQueued => Self::AlreadyQueued,
+            Enqueued::Running => Self::Running,
+        }
+    }
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+    use vc_core::store::AudioId;
+
+    fn member(label: &str, embedded: bool) -> RowMember {
+        RowMember {
+            audio_id: AudioId(1),
+            label: label.to_owned(),
+            duration_sec: None,
+            embedded,
+            online: true,
+            is_best: false,
+            cosine: None,
+        }
+    }
+
+    #[test]
+    fn song_members_are_main_version_or_loop() {
+        let song = GroupTypeDto::Song;
+        assert_eq!(
+            MemberRoleDto::of(song, &member("Main", true)),
+            MemberRoleDto::Main
+        );
+        for label in ["Cut 30", "cut 60", "CUT 15", "Cut"] {
+            assert_eq!(
+                MemberRoleDto::of(song, &member(label, false)),
+                MemberRoleDto::LoopOfMain,
+                "{label}"
+            );
+        }
+        for label in ["Intensity 1", "Version 2", "Cutscene 1", "Cute"] {
+            assert_eq!(
+                MemberRoleDto::of(song, &member(label, false)),
+                MemberRoleDto::Version,
+                "{label}"
+            );
+        }
+        assert_eq!(
+            MemberRoleDto::of(GroupTypeDto::Takes, &member("A", true)),
+            MemberRoleDto::Take
+        );
+        assert_eq!(
+            MemberRoleDto::of(GroupTypeDto::Single, &member("", true)),
+            MemberRoleDto::Main
+        );
+    }
 }

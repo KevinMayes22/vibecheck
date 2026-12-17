@@ -27,3 +27,4 @@ Move a library to a new model revision without ever mixing vectors or losing sea
 - 2026-12-16 created.
 - 2026-12-17 coordinator (VC-12 review): ModelManager has no API to delete an old model dir — add one behind the per-model Busy guard; a new revision = new manifest entry with a new dir/id.
 - 2026-12-17 coordinator (VC-09 review): grouping/pack rule changes never reach unchanged zips/groups (skip-unchanged) — add a rules version in meta that forces a re-plan when grouping rules change (same mechanism as a model change re-index).
+- 2026-12-17 coordinator (VC-13b+16 review): startup auto-rescan loads the audio encoder even when every file is unchanged and keeps that GPU memory for the session — load lazily only when something needs embedding, unload after the scan.

@@ -2,11 +2,13 @@ import { vi } from "vitest";
 
 /** Mocked `./bindings`: every command is a spy; tests set return values. Used through `vi.mock("./bindings", ...)`. */
 export function mockBindings() {
-  const listeners = new Map<string, (e: { payload: unknown }) => void>();
+  const listeners = new Map<string, Set<(e: { payload: unknown }) => void>>();
   const event = (name: string) => ({
     listen: (cb: (e: { payload: unknown }) => void) => {
-      listeners.set(name, cb);
-      return Promise.resolve(() => listeners.delete(name));
+      const set = listeners.get(name) ?? new Set();
+      set.add(cb);
+      listeners.set(name, set);
+      return Promise.resolve(() => void set.delete(cb));
     },
   });
   const commands = {
@@ -14,6 +16,8 @@ export function mockBindings() {
     engineState: vi.fn(),
     deviceGet: vi.fn(),
     deviceSet: vi.fn(),
+    settingsGet: vi.fn((): Promise<unknown> => Promise.resolve(null)),
+    settingsSet: vi.fn((s: unknown): Promise<unknown> => Promise.resolve(s)),
     modelDownload: vi.fn(),
     modelCancel: vi.fn(() => Promise.resolve(null)),
     modelImport: vi.fn(),
@@ -30,7 +34,19 @@ export function mockBindings() {
     packsList: vi.fn((): Promise<unknown> => Promise.resolve([])),
     rootsList: vi.fn((): Promise<unknown> => Promise.resolve([])),
     packKindOverride: vi.fn(() => Promise.resolve(null)),
-    windowScores: vi.fn((_search: number, _audio: number): Promise<unknown> => Promise.resolve(null)),
+    rootAdd: vi.fn(),
+    rebindConfirm: vi.fn(() => Promise.resolve(null)),
+    rootRemove: vi.fn(() => Promise.resolve(null)),
+    rootConfirmMissing: vi.fn(() => Promise.resolve(null)),
+    rootKeepMissing: vi.fn(() => Promise.resolve(null)),
+    scanRoot: vi.fn((_id: number) => Promise.resolve("queued")),
+    scanAll: vi.fn(() => Promise.resolve(0)),
+    scanCancel: vi.fn((_id: number) => Promise.resolve(true)),
+    scanCancelAll: vi.fn(() => Promise.resolve(null)),
+    scanQueue: vi.fn((): Promise<unknown> => Promise.resolve({ running: null, pending: [], awaiting_confirmation: [], progress: null })),
+    scanErrorsList: vi.fn((_id: number): Promise<unknown[]> => Promise.resolve([])),
+    windowScores: vi.fn((_search: number, _audio: number, _main: number | null): Promise<unknown> => Promise.resolve(null)),
+    cancelPrepare: vi.fn((_request: string): Promise<unknown> => Promise.resolve(null)),
     prepareAudio: vi.fn((_request: string, audio: number): Promise<unknown> => Promise.resolve({ audio_id: audio, path: `C:\Lib\${audio}.wav`, source: "loose" })),
     revealAudio: vi.fn((_request: string, _audio: number): Promise<unknown> => Promise.resolve(null)),
     extractAudioTo: vi.fn((_request: string, _audio: number, dir: string): Promise<unknown> => Promise.resolve(`${dir}\a.wav`)),
@@ -44,6 +60,13 @@ export function mockBindings() {
     libraryChanged: event("library-changed"),
     modelDownloadProgress: event("model-download-progress"),
     engineStateChanged: event("engine-state-changed"),
+    scanQueue: event("scan-queue"),
+    scanProgress: event("scan-progress"),
+    scanFinished: event("scan-finished"),
+    rootOnline: event("root-online"),
+    rootOffline: event("root-offline"),
+    rootMissing: event("root-missing"),
+    rootUnconfirmed: event("root-unconfirmed"),
     preparePackProgress: event("prepare-pack-progress"),
   };
   return { commands, events, listeners };
@@ -54,5 +77,5 @@ export const bindings = mockBindings();
 
 /** Emits a backend event to whoever subscribed. */
 export function emit(name: string, payload: unknown) {
-  bindings.listeners.get(name)?.({ payload });
+  bindings.listeners.get(name)?.forEach((cb) => cb({ payload }));
 }

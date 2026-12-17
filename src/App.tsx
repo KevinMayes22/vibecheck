@@ -1,5 +1,8 @@
 import { useEffect } from "react";
 import { Toaster } from "./components/Toaster";
+import { LibraryPrompts } from "./library/Prompts";
+import { ScanErrorsDrawer } from "./library/ScanErrorsDrawer";
+import { useLibraryStore } from "./library-store";
 import { connectPlayer } from "./player-store";
 import { useSearchStore } from "./search-store";
 import { useAppStore } from "./store";
@@ -12,13 +15,16 @@ import { Workspace } from "./screens/Shell";
 export function App() {
   const view = useAppStore((s) => s.view);
   const connect = useAppStore((s) => s.connect);
+  const connectLibrary = useLibraryStore((s) => s.connect);
 
   useEffect(() => {
     const done = connect();
+    const libraryDone = connectLibrary();
     return () => {
       void done.then((unlisten) => unlisten());
+      void libraryDone.then((unlisten) => unlisten());
     };
-  }, [connect]);
+  }, [connect, connectLibrary]);
 
   // Row intents, "Preparing pack…" progress and the player's keys live as long as the app does.
   useEffect(() => connectPlayer(), []);
@@ -32,6 +38,8 @@ export function App() {
   return (
     <>
       {screen(view)}
+      <ScanErrorsDrawer />
+      <LibraryPrompts />
       <Toaster />
     </>
   );

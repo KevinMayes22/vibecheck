@@ -59,6 +59,9 @@ impl<R: Runtime> Host for TauriHost<R> {
             AppEvent::RootUnconfirmed(e) => log_emit("root_unconfirmed", e.emit(app)),
             AppEvent::LibraryChanged(e) => log_emit("library_changed", e.emit(app)),
             AppEvent::PreparePack(e) => log_emit("prepare_pack", e.emit(app)),
+            AppEvent::ScanQueue(e) => log_emit("scan_queue", e.emit(app)),
+            AppEvent::ScanProgress(e) => log_emit("scan_progress", e.emit(app)),
+            AppEvent::ScanFinished(e) => log_emit("scan_finished", e.emit(app)),
         }
     }
 
@@ -134,6 +137,9 @@ pub(crate) mod testing {
         pub opened: Mutex<Vec<PathBuf>>,
         pub urls: Mutex<Vec<String>>,
         pub dragged: Mutex<Vec<PathBuf>>,
+        /// Called with every emitted event (before it is recorded), e.g. to cancel from inside a progress report.
+        #[allow(clippy::type_complexity)]
+        pub on_event: Mutex<Option<Box<dyn Fn(&AppEvent) + Send + Sync>>>,
     }
 
     impl TestHost {
@@ -144,6 +150,11 @@ pub(crate) mod testing {
 
     impl Host for TestHost {
         fn emit(&self, event: AppEvent) {
+            if let Ok(hook) = self.on_event.lock()
+                && let Some(hook) = hook.as_ref()
+            {
+                hook(&event);
+            }
             if let Ok(mut e) = self.events.lock() {
                 e.push(event);
             }

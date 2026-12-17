@@ -39,4 +39,5 @@ crc32fast = "1.5.6"
 tempfile = "3.27.0"
 # Stored-only zips for the playback tests.
 zip = { version = "9.9.0", default-features = false }
+hound = "3.5.1"
 vc-core = { path = "../crates/vc-core", features = ["test-util"] }

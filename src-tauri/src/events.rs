@@ -1,12 +1,13 @@
 //! Typed events the backend pushes to the UI (generated into `src/bindings.ts` as `events.*`).
-//!
-//! Scan progress / state events are VC-13b's.
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri_specta::Event;
 
-use crate::dto::{EngineStateDto, ModelProgressDto, ModelStatusDto, RebindProposalDto};
+use crate::dto::{
+    EngineStateDto, ModelProgressDto, ModelStatusDto, RebindProposalDto, ScanFinishedDto,
+    ScanProgressDto, ScanQueueDto,
+};
 
 /// Progress of a model download, verification or import (at most about 10 per second, plus one per file).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, Event)]
@@ -80,7 +81,7 @@ pub enum LibraryChange {
     VolumeRebound,
     /// A pack's Music / SFX override changed.
     PackOverride,
-    /// A scan changed the tracks (VC-13b).
+    /// A scan finished (tracks were added, updated or removed; track counts and last-scanned times changed).
     Scan,
 }
 
@@ -116,6 +117,27 @@ pub struct PreparePackProgress {
     pub total: u64,
 }
 
+/// The scan queue changed (a scan was queued, started, finished or cancelled; a missing root awaits a decision).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, Event)]
+pub struct ScanQueue {
+    /// The queue now.
+    pub queue: ScanQueueDto,
+}
+
+/// Progress of the running scan (at most 10 per second).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, Event)]
+pub struct ScanProgress {
+    /// The counters.
+    pub progress: ScanProgressDto,
+}
+
+/// A scan ended (any outcome).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, Event)]
+pub struct ScanFinished {
+    /// How it ended.
+    pub result: ScanFinishedDto,
+}
+
 /// Every event, for [`crate::host::Host::emit`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum AppEvent {
@@ -137,4 +159,10 @@ pub enum AppEvent {
     LibraryChanged(LibraryChanged),
     /// See [`PreparePackProgress`].
     PreparePack(PreparePackProgress),
+    /// See [`ScanQueue`].
+    ScanQueue(ScanQueue),
+    /// See [`ScanProgress`].
+    ScanProgress(ScanProgress),
+    /// See [`ScanFinished`].
+    ScanFinished(ScanFinished),
 }

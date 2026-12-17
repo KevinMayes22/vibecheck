@@ -7,9 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use tempfile::TempDir;
-use vc_core::audio::WindowConfig;
 use vc_core::models::MemoryTokenStore;
-use vc_core::search::{QueryVector, SearchIndex};
+use vc_core::search::QueryVector;
 use vc_core::store::{
     AudioSpec, ContainerSource, EMBEDDING_DIM, GroupMemberSpec, GroupSpec, GroupType,
     LocationSource, RootId, TrackKind, WindowEmbedding,
@@ -160,10 +159,7 @@ impl Env {
 
     /// Loads the index from the store, as the background load would.
     fn load_index(&self) {
-        let store = lock(&self.core.store);
-        let index =
-            SearchIndex::load(&store, &self.core.model_id, WindowConfig::default()).unwrap();
-        *write(&self.core.index) = Some(index);
+        self.core.load_index().unwrap();
     }
 }
 
@@ -277,7 +273,8 @@ fn settings_persist_clamp_and_drive_the_cache_limit() {
         .core
         .settings_set(Settings {
             device: DeviceSetting::Cpu,
-            exact_query: true,
+            caption_template: true,
+            query_template: "Music like {query}".to_owned(),
             auto_rescan: false,
             extract_cache_limit_mb: 1,
         })
@@ -469,12 +466,14 @@ fn stars_and_shortlist_survive_offline_and_flag_it() {
     assert_eq!(list[0].audio_id, audio);
     assert_eq!(list[0].pack, "Pack One");
     assert!(list[0].online);
+    assert_eq!(list[0].volume_label, None);
 
     e.volumes.unplug(&e.key);
     e.core.refresh_roots().unwrap();
     let list = e.core.shortlist_list().unwrap();
     assert_eq!(list.len(), 1);
     assert!(!list[0].online);
+    assert_eq!(list[0].volume_label.as_deref(), Some("Samples"));
 
     e.core.unstar(group).unwrap();
     assert!(e.core.shortlist_list().unwrap().is_empty());
@@ -600,11 +599,17 @@ fn search_ranks_filters_flags_stars_and_keeps_the_query_for_window_scores() {
     );
 
     // The per-window strip of the playing track comes from the stored query and scale.
-    let scores = e.core.window_scores(found.search_id, a).unwrap().unwrap();
-    assert_eq!(scores.len(), 1);
-    assert!((scores[0].cosine - 1.0).abs() < 1e-3);
+    let strip = e
+        .core
+        .window_scores(found.search_id, a, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(strip.windows.len(), 1);
+    assert!(!strip.borrowed_from_main);
+    assert_eq!(strip.best_start_sec, Some(strip.windows[0].start_sec));
+    assert!((strip.windows[0].cosine - 1.0).abs() < 1e-3);
     assert!(matches!(
-        e.core.window_scores(found.search_id + 1000, a),
+        e.core.window_scores(found.search_id + 1000, a, None),
         Err(AppError::StaleSearch)
     ));
 }
@@ -625,7 +630,7 @@ fn recent_searches_are_bounded() {
             .unwrap();
     }
     assert!(matches!(
-        e.core.window_scores(first.search_id, 1),
+        e.core.window_scores(first.search_id, 1, None),
         Err(AppError::StaleSearch)
     ));
 }
@@ -686,12 +691,12 @@ fn background_index_load_reads_vectors_and_catalog() {
     let root = e.add_root();
     e.loose_track(root, "alpha.wav", b"RIFFalpha", 0);
     e.loose_track(root, "bravo.wav", b"RIFFbravo!", 1);
-    assert!(read(&e.core.index).is_none());
+    assert!(!e.core.index_loaded.load(Ordering::SeqCst));
     e.core.load_index().unwrap();
-    let guard = read(&e.core.index);
-    let index = guard.as_ref().unwrap();
-    assert_eq!((index.audio_count(), index.window_count()), (2, 2));
-    drop(guard);
+    {
+        let index = e.core.index.read();
+        assert_eq!((index.audio_count(), index.window_count()), (2, 2));
+    }
     let found = e
         .core
         .search_vector(&query(1), &FiltersDto::default(), None, None)
@@ -967,6 +972,214 @@ fn extract_to_refuses_library_folders_and_copies_loose_files() {
     assert!(e.mount.join("Music").join("a.wav").is_file());
 }
 
+// ---- scans ----------------------------------------------------------------------------------------------------
+
+#[test]
+fn scanning_without_the_model_is_a_typed_error_and_adding_a_root_still_works() {
+    let e = env();
+    let added = e
+        .core
+        .root_add(&e.music(), SerialMatchDto::Propose)
+        .unwrap();
+    let RootAddDto::Added {
+        root_id,
+        scan_queued,
+        scan_error,
+        ..
+    } = added
+    else {
+        panic!("not added: {added:?}");
+    };
+    assert!(!scan_queued);
+    assert!(scan_error.is_some());
+    assert!(matches!(e.core.scan_root(root_id), Err(AppError::NoModel)));
+    assert!(matches!(e.core.scan_all(), Err(AppError::NoModel)));
+    assert!(matches!(
+        e.core.scan_root(root_id + 99),
+        Err(AppError::NotFound { .. })
+    ));
+    let queue = e.core.scan_queue().unwrap();
+    assert_eq!(queue.running, None);
+    assert!(queue.pending.is_empty());
+}
+
+#[test]
+fn confirming_a_missing_root_goes_through_the_queue_and_leaves_it_empty() {
+    let e = env();
+    let root = e.add_root();
+    e.loose_track(root, "a.wav", b"RIFFaaaa", 0);
+    e.core.load_index().unwrap();
+    e.volumes.remove_dir(&e.key, "Music");
+    e.core.refresh_roots().unwrap();
+    e.core.root_confirm_missing(root).unwrap();
+    let queue = e.core.scan_queue().unwrap();
+    assert!(queue.awaiting_confirmation.is_empty());
+    assert!(e.core.roots_list().unwrap().is_empty());
+    // The index lost the track with its root.
+    assert_eq!(e.core.index.read().audio_count(), 0);
+    assert!(
+        e.host
+            .events()
+            .iter()
+            .any(|ev| matches!(ev, AppEvent::ScanQueue(_)))
+    );
+}
+
+#[test]
+fn keeping_a_missing_root_only_clears_a_pending_decision() {
+    let e = env();
+    let root = e.add_root();
+    // Not awaiting anything: fine.
+    e.core.root_keep_missing(root).unwrap();
+    assert_eq!(e.core.roots_list().unwrap().len(), 1);
+}
+
+#[test]
+fn offline_rows_and_members_name_their_drive() {
+    let e = env();
+    let root = e.add_root();
+    e.loose_track(root, "alpha.wav", b"RIFFalpha", 0);
+    e.core.load_index().unwrap();
+    let online = e
+        .core
+        .search_vector(&query(0), &FiltersDto::default(), None, None)
+        .unwrap();
+    assert_eq!(online.rows[0].volume_label, None);
+
+    e.volumes.unplug(&e.key);
+    e.core.refresh_roots().unwrap();
+    let offline = e
+        .core
+        .search_vector(&query(0), &FiltersDto::default(), None, None)
+        .unwrap();
+    let row = &offline.rows[0];
+    assert!(!row.online);
+    assert_eq!(row.volume_label.as_deref(), Some("Samples"));
+    assert_eq!(row.members[0].volume_label.as_deref(), Some("Samples"));
+}
+
+/// The models folder of the main checkout (or `VC_MODELS_DIR`), when it holds the default model.
+fn real_model_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("VC_MODELS_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let main = manifest
+                .ancestors()
+                .find(|p| p.file_name().is_some_and(|n| n == ".worktrees"))
+                .and_then(Path::parent)
+                .or_else(|| manifest.parent())?;
+            Some(main.join("models"))
+        })?;
+    let dir = base.join("xenova-clap-htsat-unfused");
+    dir.join("onnx").is_dir().then_some(dir)
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn wait_for_scan_finished(host: &TestHost, what: &str) -> crate::dto::ScanFinishedDto {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    loop {
+        let found = host.events().into_iter().find_map(|ev| match ev {
+            AppEvent::ScanFinished(f) => Some(f.result),
+            _ => None,
+        });
+        if let Some(f) = found {
+            return f;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what} did not finish"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// End to end with the real model: adding a root scans it (audio encoder loaded on demand), progress and finish
+/// events reach the host, the search index is updated live and a search finds the files.
+#[test]
+fn adding_a_root_scans_it_and_search_finds_the_tracks() {
+    let Some(model) = real_model_dir() else {
+        assert!(
+            std::env::var("VC_REQUIRE_MODELS").map_or(true, |v| v.trim() != "1"),
+            "VC_REQUIRE_MODELS=1 but the model is not available"
+        );
+        eprintln!("SKIP: no model (set VC_MODELS_DIR)");
+        return;
+    };
+    let e = env();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/audio");
+    for f in fs::read_dir(fixtures).unwrap() {
+        let f = f.unwrap();
+        if f.path().extension().is_some_and(|x| x != "md") {
+            fs::copy(f.path(), e.mount.join("Music").join(f.file_name())).unwrap();
+        }
+    }
+    copy_dir(
+        &model,
+        &e.core.paths.models().join("xenova-clap-htsat-unfused"),
+    );
+    e.core
+        .models
+        .verify(
+            &e.core.model_id,
+            false,
+            &vc_core::models::CancelToken::new(),
+            &mut |_| {},
+        )
+        .unwrap();
+    e.core.load_engine(true);
+    assert_eq!(e.core.engine_state().phase, EnginePhase::Ready);
+
+    let root = e.add_root();
+    let finished = wait_for_scan_finished(&e.host, "the scan");
+    assert_eq!(finished.root_id, root);
+    assert!(
+        matches!(
+            finished.outcome,
+            crate::dto::ScanOutcomeDto::Completed { .. }
+        ),
+        "{:?}",
+        finished.outcome
+    );
+    assert!(finished.progress.embedded >= 8, "{:?}", finished.progress);
+    // The corrupt mp3 and the empty wav become recorded errors, not crashes.
+    assert!(finished.progress.errors >= 2, "{:?}", finished.progress);
+    assert!(e.core.scan_errors_list(root).unwrap().len() >= 2);
+    assert!(library_changes(&e.host).contains(&LibraryChange::Scan));
+    assert!(
+        e.host
+            .events()
+            .iter()
+            .any(|ev| matches!(ev, AppEvent::ScanProgress(_)))
+    );
+    assert!(e.core.index.read().audio_count() >= 8, "the index is live");
+
+    let found = e.core.search(&request("synth hip hop beat")).unwrap();
+    assert!(!found.rows.is_empty());
+    let listed = e.core.roots_list().unwrap();
+    assert!(listed[0].track_count >= 8);
+    assert!(listed[0].last_scanned_at.is_some());
+
+    // Re-scan: everything is unchanged, nothing is embedded again.
+    e.host.events.lock().unwrap().clear();
+    e.core.scan_root(root).unwrap();
+    let again = wait_for_scan_finished(&e.host, "the re-scan");
+    assert_eq!(again.progress.embedded, 0, "{:?}", again.progress);
+    assert!(again.progress.skipped >= 8);
+}
+
 #[test]
 fn older_prepare_finishing_later_does_not_displace_the_newer_pin() {
     let e = env();
@@ -1000,4 +1213,377 @@ fn older_prepare_finishing_later_does_not_displace_the_newer_pin() {
     e.core.extract_cache_clear().unwrap();
     assert!(path_b.exists(), "the playing file survives eviction");
     assert!(!path_a.exists());
+}
+
+fn aiff_fixture() -> Vec<u8> {
+    fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../fixtures/audio/synth_hiphop_6s_mono_44k1_16bit.aiff"),
+    )
+    .unwrap()
+}
+
+fn wav_spec(path: &Path) -> (u32, u16, u32) {
+    let reader = hound::WavReader::open(path).unwrap();
+    let spec = reader.spec();
+    (spec.sample_rate, spec.channels, reader.duration())
+}
+
+#[test]
+fn aiff_plays_from_a_wav_but_reveal_drag_and_extract_keep_the_original() {
+    let e = env();
+    let root = e.add_root();
+    let aiff = aiff_fixture();
+    // Loose AIFF in the library.
+    let (loose, _) = e.loose_track(root, "kick.aiff", &aiff, 0);
+    let original = e.mount.join("Music").join("kick.aiff");
+    let before = fs::read(&original).unwrap();
+
+    let played = e.core.prepare_audio("p1", loose).unwrap();
+    assert_eq!(played.source, PreparedSourceDto::ExtractCache);
+    let wav = PathBuf::from(&played.path);
+    assert!(wav.starts_with(AppPaths::under(e.tmp.path()).extracted()));
+    assert_eq!(wav.extension().unwrap(), "wav");
+    let (rate, channels, frames) = wav_spec(&wav);
+    assert_eq!((rate, channels), (44_100, 1));
+    assert!((f64::from(frames) / 44_100.0 - 6.0).abs() < 0.1);
+    // The same content is not transcoded twice, and the WAV is pinned while it plays.
+    assert_eq!(e.core.prepare_audio("p2", loose).unwrap().path, played.path);
+    assert!(e.core.extract.is_pinned(&wav));
+    assert_eq!(e.core.extract_cache_clear().unwrap().removed, 0);
+
+    // Reveal, drag-out and Extract to... keep the AIFF.
+    e.core.reveal_audio("rv", loose).unwrap();
+    assert_eq!(
+        e.host.revealed.lock().unwrap().clone(),
+        vec![original.clone()]
+    );
+    e.core.drag_out_prepare("d", loose).unwrap();
+    e.core.start_drag_out(loose).unwrap();
+    assert_eq!(
+        e.host.dragged.lock().unwrap().clone(),
+        vec![original.clone()]
+    );
+    let out = e.tmp.path().join("out");
+    let copy = PathBuf::from(
+        e.core
+            .extract_audio_to("x", loose, &path_string(&out))
+            .unwrap(),
+    );
+    assert_eq!(copy.file_name().unwrap(), "kick.aiff");
+    assert_eq!(fs::read(&copy).unwrap(), aiff);
+    assert_eq!(
+        fs::read(&original).unwrap(),
+        before,
+        "library file untouched"
+    );
+
+    // A WAV is still played as is.
+    let (plain, _) = e.loose_track(root, "plain.wav", b"RIFFplain", 2);
+    assert_eq!(
+        e.core.prepare_audio("w", plain).unwrap().source,
+        PreparedSourceDto::Loose
+    );
+    assert!(
+        !e.core.extract.is_pinned(&wav),
+        "a play of another track released the AIFF's WAV"
+    );
+}
+
+#[test]
+fn an_aiff_inside_a_zip_plays_from_a_wav_and_drags_as_the_aiff() {
+    let e = env();
+    let root = e.add_root();
+    let aiff = aiff_fixture();
+    write_zip(
+        &e.mount.join("Music").join("aiffs.zip"),
+        &[("Pack/hit.aif", &aiff)],
+    );
+    let container = {
+        let store = lock(&e.core.store);
+        let generation = store.begin_generation().unwrap();
+        store
+            .ensure_container(
+                RootId(root),
+                &ContainerSource::OnDisk {
+                    rel_path: "aiffs.zip".into(),
+                },
+                generation,
+            )
+            .unwrap()
+    };
+    let (zipped, _) = e.record(
+        root,
+        &aiff,
+        LocationSource::Entry {
+            container_id: container.id,
+            entry_path: "Pack/hit.aif".into(),
+        },
+        "hit",
+        1,
+    );
+    let zplayed = e.core.prepare_audio("z1", zipped).unwrap();
+    let zwav = PathBuf::from(&zplayed.path);
+    assert_eq!(zwav.extension().unwrap(), "wav");
+    assert_eq!(wav_spec(&zwav).0, 44_100);
+    assert!(e.core.extract.is_pinned(&zwav));
+    // The original (pinned only while it was being transcoded) is released: only the WAV is held.
+    let original = e.core.extract.cached(&aiff_location(&e, zipped)).unwrap();
+    assert!(!e.core.extract.is_pinned(&original));
+    e.core.drag_out_prepare("zd", zipped).unwrap();
+    e.core.start_drag_out(zipped).unwrap();
+    let dragged = e.host.dragged.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(dragged.extension().unwrap(), "aif");
+    assert_eq!(fs::read(&dragged).unwrap(), aiff);
+    let out = e.tmp.path().join("out");
+    let copy = PathBuf::from(
+        e.core
+            .extract_audio_to("zx", zipped, &path_string(&out))
+            .unwrap(),
+    );
+    assert_eq!(copy.file_name().unwrap(), "hit.aif");
+    assert_eq!(fs::read(&copy).unwrap(), aiff);
+    // A second play is a hit.
+    assert_eq!(
+        e.core.prepare_audio("z2", zipped).unwrap().path,
+        zplayed.path
+    );
+}
+
+#[test]
+fn an_undecodable_aiff_fails_the_play_cleanly() {
+    let e = env();
+    let root = e.add_root();
+    let (bad, _) = e.loose_track(root, "bad.aiff", b"FORM\0\0\0\x04AIFFnot audio", 0);
+    assert!(e.core.prepare_audio("b", bad).is_err());
+    assert_eq!(e.core.extract_cache_info().unwrap().bytes, 0);
+}
+
+/// `pack.zip` holding `Inner Pack.zip` holding `Song/Main.wav`; returns the audio id of the entry.
+fn nested_track(e: &Env, root: i64, content: &[u8]) -> i64 {
+    let mut inner = Vec::new();
+    {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut inner));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("Song/Main.wav", options).unwrap();
+        zip.write_all(content).unwrap();
+        zip.finish().unwrap();
+    }
+    write_zip(
+        &e.mount.join("Music").join("pack.zip"),
+        &[("Inner Pack.zip", &inner)],
+    );
+    let inner_id = {
+        let store = lock(&e.core.store);
+        let generation = store.begin_generation().unwrap();
+        let outer = store
+            .ensure_container(
+                RootId(root),
+                &ContainerSource::OnDisk {
+                    rel_path: "pack.zip".into(),
+                },
+                generation,
+            )
+            .unwrap();
+        store
+            .ensure_container(
+                RootId(root),
+                &ContainerSource::Inner {
+                    parent: outer.id,
+                    entry_path: "Inner Pack.zip".into(),
+                },
+                generation,
+            )
+            .unwrap()
+            .id
+    };
+    e.record(
+        root,
+        content,
+        LocationSource::Entry {
+            container_id: inner_id,
+            entry_path: "Song/Main.wav".into(),
+        },
+        "Main",
+        0,
+    )
+    .0
+}
+
+#[test]
+fn cancel_prepare_stops_the_pack_copy_and_keeps_the_pin_state_right() {
+    let e = env();
+    let root = e.add_root();
+    let content = vec![7u8; 3 << 20];
+    let nested = nested_track(&e, root, &content);
+    let extracted = AppPaths::under(e.tmp.path()).extracted();
+    let files = |sub: &str| fs::read_dir(extracted.join(sub)).map_or(0, Iterator::count);
+
+    // Something is playing and pinned.
+    let playing = zipped_track_in(&e, root, "other.zip", b"RIFF-playing");
+    let playing_path = PathBuf::from(e.core.prepare_audio("first", playing).unwrap().path);
+    assert!(e.core.extract.is_pinned(&playing_path));
+
+    // The user cancels as soon as "Preparing pack..." starts.
+    let weak = Arc::downgrade(&e.core);
+    *e.host.on_event.lock().unwrap() = Some(Box::new(move |ev| {
+        if let AppEvent::PreparePack(p) = ev
+            && p.stage == PrepareStage::PreparingPack
+            && let Some(core) = weak.upgrade()
+        {
+            core.cancel_prepare(&p.request_id);
+        }
+    }));
+    let result = e.core.prepare_audio("nest", nested);
+    assert!(matches!(result, Err(AppError::Cancelled)), "{result:?}");
+    *e.host.on_event.lock().unwrap() = None;
+    assert_eq!((files("packs"), files("tmp")), (0, 0), "no partial file");
+    assert_eq!(files("audio"), 1, "only the audio that was already there");
+    assert!(
+        !e.core.extract.is_pinned(&playing_path),
+        "the cancelled play left the player with nothing playing"
+    );
+    assert!(lock(&e.core.prepares).is_empty(), "the token is forgotten");
+    // Cancelling an unknown or finished request is harmless.
+    e.core.cancel_prepare("nest");
+    e.core.cancel_prepare("nobody");
+
+    // Playing it again works and is pinned.
+    let again = PathBuf::from(e.core.prepare_audio("nest2", nested).unwrap().path);
+    assert_eq!(fs::read(&again).unwrap(), content);
+    assert!(e.core.extract.is_pinned(&again));
+    assert_eq!(files("packs"), 1);
+}
+
+#[test]
+fn a_cancel_of_an_older_play_leaves_the_newer_pin_alone() {
+    let e = env();
+    let root = e.add_root();
+    let b = zipped_track_in(&e, root, "b.zip", b"RIFF-track-b-longer");
+    let seq_a = e.core.play_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let path_b = PathBuf::from(e.core.prepare_audio("rb", b).unwrap().path);
+    // The older play is cancelled after B took the pin: its "release" is stale and changes nothing.
+    e.core.set_playing_pin(seq_a, None);
+    assert!(e.core.extract.is_pinned(&path_b));
+}
+
+fn aiff_location(e: &Env, audio: i64) -> vc_core::archive::ArchiveLocation {
+    let (_, source) = e
+        .core
+        .resolve(vc_core::store::AudioId(audio), &e.core.statuses().unwrap())
+        .unwrap();
+    let playback::Source::Archive(location) = source else {
+        panic!("a zip entry resolves to an archive location");
+    };
+    location
+}
+
+fn age(path: &Path, days: u64) {
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(days * 24 * 3600),
+        )
+        .unwrap();
+}
+
+#[test]
+fn drag_out_prunes_old_copies_but_never_the_one_being_dragged() {
+    let e = env();
+    let root = e.add_root();
+    let dragout = AppPaths::under(e.tmp.path()).dragout();
+    // A stale copy of some other audio, last used long ago.
+    let stale = dragout.join("999").join("old.wav");
+    fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    fs::write(&stale, b"RIFFold").unwrap();
+    age(&stale, 40);
+
+    let zipped = zipped_track(&e, root, b"RIFF-zipped-audio");
+    e.core.drag_out_prepare("d", zipped).unwrap();
+    assert!(!stale.exists(), "expired copy pruned");
+    assert!(!dragout.join("999").exists());
+    e.core.start_drag_out(zipped).unwrap();
+    let dragged = e.host.dragged.lock().unwrap().last().cloned().unwrap();
+    assert!(dragged.is_file());
+
+    // Re-dragging a copy that had expired keeps it (it was just used).
+    age(&dragged, 40);
+    e.core.drag_out_prepare("d2", zipped).unwrap();
+    assert!(dragged.is_file());
+
+    // The startup pass uses the same rules.
+    let stale2 = dragout.join("998").join("old.wav");
+    fs::create_dir_all(stale2.parent().unwrap()).unwrap();
+    fs::write(&stale2, b"RIFFold").unwrap();
+    age(&stale2, 40);
+    e.core.prune_dragout(None);
+    assert!(!stale2.exists() && dragged.is_file());
+}
+
+fn set_duration(e: &Env, audio: i64, secs: f64) {
+    let store = lock(&e.core.store);
+    let id = vc_core::store::AudioId(audio);
+    let mut spec = store.get_audio(id).unwrap().unwrap().spec;
+    spec.duration_sec = Some(secs);
+    store.upsert_audio(&spec).unwrap();
+}
+
+#[test]
+fn a_version_borrows_the_mains_strip_only_when_about_as_long() {
+    let e = env();
+    let root = e.add_root();
+    let (main, _) = e.loose_track(root, "song main.wav", b"RIFFmain-audio", 0);
+    // A version: its own audio with no windows.
+    let (version, _) = e.loose_track(root, "song alt.wav", b"RIFFalt-audio!", 1);
+    lock(&e.core.store)
+        .replace_embeddings(vc_core::store::AudioId(version), &e.core.model_id, &[])
+        .unwrap();
+    e.load_index();
+    let found = e
+        .core
+        .search_vector(&query(0), &FiltersDto::default(), None, None)
+        .unwrap();
+
+    // Own windows: not borrowed.
+    let own = e
+        .core
+        .window_scores(found.search_id, main, Some(main))
+        .unwrap()
+        .unwrap();
+    assert!(!own.borrowed_from_main);
+    // No Main given: nothing for a track without windows.
+    assert!(
+        e.core
+            .window_scores(found.search_id, version, None)
+            .unwrap()
+            .is_none()
+    );
+    // Both 12 s: the Main's strip is borrowed, with its best start.
+    let borrowed = e
+        .core
+        .window_scores(found.search_id, version, Some(main))
+        .unwrap()
+        .unwrap();
+    assert!(borrowed.borrowed_from_main);
+    assert_eq!(borrowed.windows, own.windows);
+    assert_eq!(borrowed.best_start_sec, Some(0.0));
+    // 3 s shorter than the Main: a plain scrubber.
+    set_duration(&e, version, 9.0);
+    assert!(
+        e.core
+            .window_scores(found.search_id, version, Some(main))
+            .unwrap()
+            .is_none()
+    );
+    // Within the tolerance it still borrows.
+    set_duration(&e, version, 13.4);
+    assert!(
+        e.core
+            .window_scores(found.search_id, version, Some(main))
+            .unwrap()
+            .is_some()
+    );
 }

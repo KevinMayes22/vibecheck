@@ -54,6 +54,12 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::packs_list,
             commands::pack_kind_override,
             commands::scan_errors_list,
+            commands::scan_root,
+            commands::scan_all,
+            commands::scan_cancel,
+            commands::scan_cancel_all,
+            commands::scan_queue,
+            commands::root_keep_missing,
             commands::star,
             commands::unstar,
             commands::shortlist_list,
@@ -61,6 +67,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::more_like_this,
             commands::window_scores,
             commands::prepare_audio,
+            commands::cancel_prepare,
             commands::reveal_audio,
             commands::extract_audio_to,
             commands::drag_out_prepare,
@@ -83,6 +90,9 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             events::RootUnconfirmed,
             events::LibraryChanged,
             events::PreparePackProgress,
+            events::ScanQueue,
+            events::ScanProgress,
+            events::ScanFinished,
         ])
         // Byte counts and row ids stay far below 2^53.
         .dangerously_cast_bigints_to_number()

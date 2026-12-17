@@ -7,7 +7,7 @@
 //! Typical use:
 //! * scan pipeline: [`MelExtractor::features`] on decode threads (it is `Send + Sync`), then batches of features
 //!   through [`AudioEncoder::embed_features`] on the inference thread (or [`AudioEncoder::embed_windows`]);
-//! * search: [`TextEncoder::embed`] on the templated query ([`DEFAULT_QUERY_TEMPLATE`], [`apply_template`]).
+//! * search: [`TextEncoder::embed`] on the query (raw by default, or templated) ([`DEFAULT_QUERY_TEMPLATE`], [`apply_template`]).
 //!
 //! A model directory holds `onnx/audio_model.onnx`, `onnx/text_model.onnx`, `tokenizer.json` and
 //! `preprocessor_config.json` (the Xenova layout; our own exports use the same). See [`ModelFiles`].
@@ -30,7 +30,8 @@ pub use mel::{FEATURE_LEN, MelExtractor, N_FRAMES, N_MELS};
 pub use runtime::{ActiveDevice, Device, DevicePreference, list_devices, onnxruntime_version};
 pub use text::{MAX_TEXT_CHARS, MAX_TEXT_TOKENS, TextTokenizer};
 
-/// Caption template wrapped around a query by default (PLAN section 4; tuned in VC-11).
+/// The default caption template, used only when the opt-in "caption template" is on (the query is embedded as typed
+/// by default; PLAN section 4, VC-11 decision).
 pub const DEFAULT_QUERY_TEMPLATE: &str = "This is a piece of music that sounds like: {query}";
 
 /// `template` with `{query}` replaced by `query`.

@@ -1132,3 +1132,25 @@ fn matrix_growth_is_bounded_by_one_segment_and_reuses_space_after_compaction() {
         assert_eq!(mx.start_sec(span.first), i as f32);
     }
 }
+
+#[test]
+fn an_empty_index_is_searchable_and_a_failed_update_is_remembered_until_taken() {
+    let lib = Lib::new();
+    let shared = SharedIndex::new(SearchIndex::empty(MODEL, WindowConfig::default()));
+    assert_eq!(shared.read().audio_count(), 0);
+    assert!(
+        shared
+            .read()
+            .search(&e0(), &SearchOptions::default())
+            .rows
+            .is_empty()
+    );
+    assert!(shared.take_failure().is_none());
+
+    // A vector of the wrong length is refused: the update reports it and the owner is told to reload.
+    let bad = [crate::store::WindowEmbedding::from_f32(0.0, &[1.0, 0.0])];
+    let result = shared.commit_tracks(&lib.store, MODEL, &[(AudioId(1), &bad[..])], &[]);
+    assert!(result.is_err());
+    assert!(shared.take_failure().is_some());
+    assert!(shared.take_failure().is_none(), "taking clears it");
+}

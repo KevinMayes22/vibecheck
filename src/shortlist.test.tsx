@@ -58,6 +58,7 @@ function entryOf(r: ResultRowDto): ShortlistEntryDto {
     duration_sec: r.duration_sec,
     bpm: r.bpm,
     online: r.online,
+    volume_label: r.online ? null : "SFX Archive",
     member_count: 1,
     starred_at: 0,
   };
@@ -144,6 +145,7 @@ describe("shortlist view", () => {
 
     expect(within(list).getByRole("row", { name: "Crow Calls Distant" }).getAttribute("data-offline")).toBe("true");
     expect(within(list).getByRole("button", { name: "Reveal Crow Calls Distant in Explorer" }).hasAttribute("disabled")).toBe(true);
+    expect(within(within(list).getByRole("row", { name: "Crow Calls Distant" })).getByText("SFX Archive")).toBeTruthy();
 
     fireEvent.click(within(list).getByRole("button", { name: "Play Rain on Tombstones" }));
     expect(useSearchStore.getState().intent).toMatchObject({ action: "play", audioId: 10, groupId: 1, searchId: null });

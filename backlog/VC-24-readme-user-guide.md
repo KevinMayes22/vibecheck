@@ -1,7 +1,7 @@
 ---
 id: VC-24
 title: README + user guide
-status: review
+status: done
 milestone: M4
 model: claude-haiku-5-5
 effort: medium
@@ -34,3 +34,4 @@ Friends can install and use it without asking.
 - 2026-12-17 builder (Haiku 5.5), review fix round 1: applied the reviewer's must-fix and follow-up items. README: owner's sentence restored verbatim at The Solution (dropped the model-download sentence), window count (up to 24) corrected, external drives mention automatic rescan on reconnect, Releases link pointed at `https://github.com/KevinMayes22/vibecheck/releases`, windowing meta-key note added under Develop it. USER-GUIDE: Releases link; "Audio preprocessor settings" label; download size ≈ 621 MB (manifest sizes sum to 621,151,500 bytes); Settings → Models buttons; sidebar icon button "Add Music Folder"; reconnect/start auto-rescan documented (VC-20 branch: `auto_rescan` setting, 5 s settle, 120 s cooldown, Settings → Library toggle) and removed from "Not in this build yet"; Settings list rewritten to the real captions (Inference, Search, Library, Models, Hugging Face, About) and the non-existent "Open logs folder" button removed; logs path given as text; pack-kind override via the pack half of the badge (ResultsTable.tsx); "Best" button (PlayerBar.tsx); Automatic device labels and "Active:" line (Settings.tsx Inference); upgrade re-check wording (VC-21); `%APPDATA%\uk.co.kmayes.vibecheck` added to the manual delete list; drag-out troubleshooting wording.
   - Verified against: `agent/vc-20-auto-rescan` (f73bd6f) for the rescan claims, since VC-20 is not on main yet. Not verified on a fresh machine: SmartScreen wording, drag-out, model-download size on the user's network.
   - Still open (product code, not this ticket): NSIS "Delete app data" removes only the `uk.co.kmayes.vibecheck` folders (VC-22 follow-up); the known-issue note stays until that is fixed.
+- 2026-12-17 coordinator: one Opus review (medium), fix round 1 verified (owner sections verbatim, labels, Releases link). Merged after VC-20.

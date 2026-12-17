@@ -125,6 +125,18 @@ export const commands = {
 	pickFolder: (title: string | null, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("pick_folder", { title }, options),
 	/** Native multi-file picker (model import). `None` when cancelled. */
 	pickFiles: (title: string | null, options?: InvokeOptions) => __TAURI_INVOKE<string[] | null>("pick_files", { title }, options),
+	/** The model update prompt and its progress (VC-21). */
+	modelUpdateState: (options?: InvokeOptions) => __TAURI_INVOKE<ModelUpdateDto>("model_update_state", undefined, options),
+	/**
+	 * "Update" (or resume): downloads the new model (the user's consent is the click), then re-indexes the library in
+	 * the background while search keeps the current model. Resolves when the download ends; `model-update-changed`
+	 * events report the rest.
+	 */
+	modelUpdateStart: (options?: InvokeOptions) => __TAURI_INVOKE<ModelUpdateDto>("model_update_start", undefined, options),
+	/** "Later": hides the prompt until the next start. */
+	modelUpdateLater: (options?: InvokeOptions) => __TAURI_INVOKE<ModelUpdateDto>("model_update_later", undefined, options),
+	/** "Switch now, re-index offline drives later": swaps in the new model once every online folder is done. */
+	modelUpdateSwitchNow: (options?: InvokeOptions) => __TAURI_INVOKE<ModelUpdateDto>("model_update_switch_now", undefined, options),
 };
 
 /** Events */
@@ -133,6 +145,7 @@ export const events = {
 	libraryChanged: makeEvent<LibraryChanged, LibraryChanged>("library-changed"),
 	modelDownloadProgress: makeEvent<ModelDownloadProgress, ModelDownloadProgress>("model-download-progress"),
 	modelStatusChanged: makeEvent<ModelStatusChanged, ModelStatusChanged>("model-status-changed"),
+	modelUpdateChanged: makeEvent<ModelUpdateChanged, ModelUpdateChanged>("model-update-changed"),
 	preparePackProgress: makeEvent<PreparePackProgress, PreparePackProgress>("prepare-pack-progress"),
 	rootMissing: makeEvent<RootMissing, RootMissing>("root-missing"),
 	rootOffline: makeEvent<RootOffline, RootOffline>("root-offline"),
@@ -456,7 +469,9 @@ export type LibraryChange =
 /**  A pack's Music / SFX override changed. */
 "pack_override" | 
 /**  A scan finished (tracks were added, updated or removed; track counts and last-scanned times changed). */
-"scan";
+"scan" | 
+/**  The library switched to a new model (VC-21): results and scores of earlier searches are stale. */
+"model_swapped";
 
 /**  Roots, tracks or groups changed: refresh lists (roots, packs, shortlist, current results). */
 export type LibraryChanged = {
@@ -547,9 +562,61 @@ export type ModelStatusDto = {
 	files: FileStatusDto[],
 };
 
+/**  The model update prompt or its progress changed (VC-21). */
+export type ModelUpdateChanged = {
+	/**  The new state. */
+	update: ModelUpdateDto,
+};
+
+/**  The model update prompt and its progress. */
+export type ModelUpdateDto = {
+	/**  What to show. */
+	phase: ModelUpdatePhase,
+	/**  The user chose "Later" this session (hide the prompt; it returns at the next start). */
+	dismissed: boolean,
+	/**  The model search uses now. */
+	active_model_id: string,
+	/**  Its display name. */
+	active_display_name: string,
+	/**  The model offered or being moved to. */
+	to_model_id?: string | null,
+	/**  Its display name. */
+	to_display_name?: string | null,
+	/**  Bytes still to download for it. */
+	download_bytes: number,
+	/**  Library folders. */
+	roots_total: number,
+	/**  Folders re-indexed with the new model. */
+	roots_done: number,
+	/**  Tracks that still need the new model's vectors (known tracks only). */
+	tracks_left: number,
+	/**  Drives holding folders that wait for a reconnect, by name. */
+	offline_drives: string[],
+};
+
+/**  Where a model update stands (VC-21). The banner renders exactly this; the backend decides every transition. */
+export type ModelUpdatePhase = 
+/**  Nothing to update (or only a grouping-rules re-plan, which needs no prompt). */
+"none" | 
+/**  A newer model is pinned: ask "Update / Later". */
+"available" | 
+/**  Accepted, but its download is not running (cancelled, failed or the app restarted): offer to resume. */
+"paused" | 
+/**  Its files are downloading. */
+"downloading" | 
+/**  The library is being re-indexed in the background; search uses the current model meanwhile. */
+"reindexing" | 
+/**
+ *  Every online folder is re-indexed; folders on offline drives may not be (listed in `offline_drives`). Offer
+ *  "switch now" (also the retry when an automatic switch failed).
+ */
+"waiting_for_drives" | 
+/**  The new model is being switched in. */
+"switching";
+
 /**  Everything the Setup screen and the Models panel need in one call. */
 export type ModelsOverviewDto = {
-	/**  The model the app searches with. */
+	/**  The model the app searches with (the library's active model; a model update switches it, VC-21). */
 	default_model_id: string,
 	/**  Where model files live (shown in Settings). */
 	models_dir: string,

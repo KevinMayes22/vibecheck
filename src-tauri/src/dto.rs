@@ -186,6 +186,8 @@ impl From<SearchError> for AppError {
             SearchError::EmptyQuery => Self::EmptyQuery,
             SearchError::UnknownGroup(_) => Self::not_found("group"),
             SearchError::NoVectors(_) => Self::invalid("this track has no searchable audio yet"),
+            // The instant of a model swap: the new engine is being installed.
+            SearchError::ModelMismatch { .. } => Self::EngineLoading,
             SearchError::Store(inner) => inner.into(),
             other => Self::other(other.to_string()),
         }
@@ -335,7 +337,7 @@ impl From<ModelStatus> for ModelStatusDto {
 /// Everything the Setup screen and the Models panel need in one call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct ModelsOverviewDto {
-    /// The model the app searches with.
+    /// The model the app searches with (the library's active model; a model update switches it, VC-21).
     pub default_model_id: String,
     /// Where model files live (shown in Settings).
     pub models_dir: String,
@@ -343,6 +345,54 @@ pub struct ModelsOverviewDto {
     pub token_set: bool,
     /// Status of every model in the manifest.
     pub models: Vec<ModelStatusDto>,
+}
+
+/// Where a model update stands (VC-21). The banner renders exactly this; the backend decides every transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelUpdatePhase {
+    /// Nothing to update (or only a grouping-rules re-plan, which needs no prompt).
+    None,
+    /// A newer model is pinned: ask "Update / Later".
+    Available,
+    /// Accepted, but its download is not running (cancelled, failed or the app restarted): offer to resume.
+    Paused,
+    /// Its files are downloading.
+    Downloading,
+    /// The library is being re-indexed in the background; search uses the current model meanwhile.
+    Reindexing,
+    /// Every online folder is re-indexed; folders on offline drives may not be (listed in `offline_drives`). Offer
+    /// "switch now" (also the retry when an automatic switch failed).
+    WaitingForDrives,
+    /// The new model is being switched in.
+    Switching,
+}
+
+/// The model update prompt and its progress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ModelUpdateDto {
+    /// What to show.
+    pub phase: ModelUpdatePhase,
+    /// The user chose "Later" this session (hide the prompt; it returns at the next start).
+    pub dismissed: bool,
+    /// The model search uses now.
+    pub active_model_id: String,
+    /// Its display name.
+    pub active_display_name: String,
+    /// The model offered or being moved to.
+    pub to_model_id: Option<String>,
+    /// Its display name.
+    pub to_display_name: Option<String>,
+    /// Bytes still to download for it.
+    pub download_bytes: u64,
+    /// Library folders.
+    pub roots_total: u32,
+    /// Folders re-indexed with the new model.
+    pub roots_done: u32,
+    /// Tracks that still need the new model's vectors (known tracks only).
+    pub tracks_left: u64,
+    /// Drives holding folders that wait for a reconnect, by name.
+    pub offline_drives: Vec<String>,
 }
 
 /// What a progress report is about.

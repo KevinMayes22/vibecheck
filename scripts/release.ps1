@@ -36,9 +36,11 @@ Copy-Item $dml $stage
 
 # App-local VC++ runtime: a per-user install cannot run the VC++ redistributable. Prefer the Visual Studio redist copy.
 $crt = @('msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
-$vsRedist = Get-ChildItem "${env:ProgramFiles}\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT" -ErrorAction SilentlyContinue |
+$vsRoots = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ }
+$vsRedist = $vsRoots | ForEach-Object { Get-ChildItem "$_\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT" -ErrorAction SilentlyContinue } |
   Sort-Object FullName | Select-Object -Last 1
-$crtDir = if ($vsRedist) { $vsRedist.FullName } else { "$env:SystemRoot\System32" }
+if (-not $vsRedist) { throw 'VC++ redist folder (VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT) not found under Program Files; install the Visual Studio C++ workload' }
+$crtDir = $vsRedist.FullName
 Write-Host "VC++ runtime from $crtDir"
 foreach ($f in $crt) { Copy-Item (Join-Path $crtDir $f) $stage }
 
@@ -48,19 +50,18 @@ Step 'pnpm tauri build' { pnpm tauri build --config src-tauri/tauri.release.conf
 
 # Every non-system DLL the real exe imports must be bundled.
 $exe = Join-Path $root 'target\release\vibecheck.exe'
-$dumpbin = Get-ChildItem "${env:ProgramFiles}\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" -ErrorAction SilentlyContinue |
+$dumpbin = $vsRoots | ForEach-Object { Get-ChildItem "$_\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" -ErrorAction SilentlyContinue } |
   Sort-Object FullName | Select-Object -Last 1
-if ($dumpbin) {
-  Write-Host "`n== dependents of vibecheck.exe" -ForegroundColor Cyan
-  $deps = & $dumpbin.FullName /dependents $exe | Where-Object { $_ -match '^\s+\S+\.dll\s*$' } | ForEach-Object { $_.Trim() }
-  foreach ($d in $deps) {
-    $where = if (Test-Path (Join-Path $stage $d)) { 'bundled' }
-             elseif ($d -like 'api-ms-win-*' -or (Test-Path "$env:SystemRoot\System32\$d")) { 'system' }
-             else { 'MISSING' }
-    Write-Host ("{0,-28} {1}" -f $d, $where)
-    if ($where -eq 'MISSING') { throw "$d is imported by vibecheck.exe but not bundled" }
-  }
-} else { Write-Warning 'dumpbin not found: dependents not checked' }
+if (-not $dumpbin) { throw 'dumpbin.exe not found: cannot verify the bundled DLLs' }
+Write-Host "`n== dependents of vibecheck.exe" -ForegroundColor Cyan
+$deps = & $dumpbin.FullName /dependents $exe | Where-Object { $_ -match '^\s+\S+\.dll\s*$' } | ForEach-Object { $_.Trim() }
+foreach ($d in $deps) {
+  $where = if (Test-Path (Join-Path $stage $d)) { 'bundled' }
+           elseif ($d -like 'api-ms-win-*' -or (Test-Path "$env:SystemRoot\System32\$d")) { 'system' }
+           else { 'MISSING' }
+  Write-Host ("{0,-28} {1}" -f $d, $where)
+  if ($where -eq 'MISSING') { throw "$d is imported by vibecheck.exe but not bundled" }
+}
 
 $installer = Get-ChildItem (Join-Path $root 'target\release\bundle\nsis\*-setup.exe') | Sort-Object LastWriteTime | Select-Object -Last 1
 $hash = (Get-FileHash $installer.FullName -Algorithm SHA256).Hash.ToLower()

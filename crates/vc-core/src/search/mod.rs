@@ -101,6 +101,15 @@ pub enum SearchError {
         /// Current generation of the index.
         index: u64,
     },
+    /// A query embedded by one model was put to an index of another (VC-21: vectors of different models are never
+    /// compared). Happens only in the instant of a model swap; search again.
+    #[error("the query was embedded by {query} but the index holds {index}")]
+    ModelMismatch {
+        /// Model of the query.
+        query: String,
+        /// Model of the index.
+        index: String,
+    },
     /// Text encoding failed (e.g. the query is too long).
     #[error(transparent)]
     Model(#[from] ModelError),
@@ -447,6 +456,19 @@ impl SearchIndex {
     /// The model whose vectors this index holds.
     pub fn model_id(&self) -> &str {
         &self.model_id
+    }
+
+    /// [`SearchError::ModelMismatch`] unless this index holds `query_model`'s vectors. Call it under the same read
+    /// guard as the search, with the model of the encoder that embedded the query.
+    pub fn ensure_model(&self, query_model: &str) -> Result<()> {
+        if self.model_id == query_model {
+            Ok(())
+        } else {
+            Err(SearchError::ModelMismatch {
+                query: query_model.to_owned(),
+                index: self.model_id.clone(),
+            })
+        }
     }
 
     /// Live window vectors.

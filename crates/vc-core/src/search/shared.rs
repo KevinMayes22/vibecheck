@@ -99,6 +99,25 @@ impl SharedIndex {
         Ok(())
     }
 
+    /// The model swap (VC-21): loads an index of `model_id` under the updater (searches keep using the old one), then
+    /// calls `install` and, only if it succeeds, replaces the index **before releasing the updater**. `install` runs
+    /// after the load, so it can commit the swap to the store and take whatever lock pairs the new index with its
+    /// text encoder (its result, e.g. that guard, is handed back still held). A failed load or `install` leaves the
+    /// old index in place. Lock order: updater, then what `install` takes, then the index write lock.
+    pub fn reload_with<T>(
+        &self,
+        store: &Store,
+        model_id: &str,
+        windows: WindowConfig,
+        install: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let _updater = self.lock_updater();
+        let index = SearchIndex::load(store, model_id, windows)?;
+        let installed = install()?;
+        *self.write() = index;
+        Ok(installed)
+    }
+
     /// After tracks were committed: sets the vectors of `vectors` (ignored unless `model_id` is the index's model),
     /// then refreshes the catalog of `audio` (pass every member of each upserted group, and any audio a re-pointed
     /// location held before) and of the groups they belong or belonged to. Vectors refused by the index (wrong

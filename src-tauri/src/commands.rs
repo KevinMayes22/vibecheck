@@ -10,10 +10,10 @@ use tauri_plugin_dialog::DialogExt;
 use crate::core::Core;
 use crate::dto::{
     AppError, DeviceInfoDto, EngineStateDto, EnqueuedDto, EvictReportDto, ExtractCacheInfoDto,
-    ImportOutcomeDto, LocationOnlineDto, ModelStatusDto, ModelsOverviewDto, MoreLikeThisRequestDto,
-    PackDto, PreparedAudioDto, RootAddDto, RootDto, ScanErrorDto, ScanQueueDto, SearchRequestDto,
-    SearchResponseDto, SerialMatchDto, ShortlistEntryDto, TrackKindDto, WindowStripDto,
-    path_string,
+    ImportOutcomeDto, LocationOnlineDto, ModelStatusDto, ModelUpdateDto, ModelsOverviewDto,
+    MoreLikeThisRequestDto, PackDto, PreparedAudioDto, RootAddDto, RootDto, ScanErrorDto,
+    ScanQueueDto, SearchRequestDto, SearchResponseDto, SerialMatchDto, ShortlistEntryDto,
+    TrackKindDto, WindowStripDto, path_string,
 };
 use crate::settings::{DeviceSetting, Settings};
 
@@ -56,6 +56,32 @@ pub async fn model_download(
     model_id: String,
 ) -> Result<ModelStatusDto, AppError> {
     blocking(&core, move |c| c.model_download(&model_id)).await
+}
+
+/// The model update prompt and its progress (VC-21).
+#[tauri::command]
+pub async fn model_update_state(core: CoreState<'_>) -> Result<ModelUpdateDto, AppError> {
+    blocking(&core, |c| c.model_update_state()).await
+}
+
+/// "Update" (or resume): downloads the new model (the user's consent is the click), then re-indexes the library in
+/// the background while search keeps the current model. Resolves when the download ends; `model-update-changed`
+/// events report the rest.
+#[tauri::command]
+pub async fn model_update_start(core: CoreState<'_>) -> Result<ModelUpdateDto, AppError> {
+    blocking(&core, |c| c.model_update_start()).await
+}
+
+/// "Later": hides the prompt until the next start.
+#[tauri::command]
+pub async fn model_update_later(core: CoreState<'_>) -> Result<ModelUpdateDto, AppError> {
+    blocking(&core, |c| c.model_update_later()).await
+}
+
+/// "Switch now, re-index offline drives later": swaps in the new model once every online folder is done.
+#[tauri::command]
+pub async fn model_update_switch_now(core: CoreState<'_>) -> Result<ModelUpdateDto, AppError> {
+    blocking(&core, |c| c.model_update_switch_now()).await
 }
 
 /// Cancels the running download, verification or import of a model; a partial download resumes next time.

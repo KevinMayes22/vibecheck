@@ -22,11 +22,15 @@ use crate::volumes::{self, FakeVolumes, RootAdded};
 
 const MODEL: &str = "fake-model";
 
+mod reindex;
+
 // ---- fake encoder ----------------------------------------------------------------------------------------------
 
 /// Deterministic encoder: each output value sums a slice of the features, so different audio gives different
 /// vectors. Counts windows; can cancel a scan after a number of runs.
+/// Any model other than [`MODEL`] rotates its rows by one dimension, so two models give different vectors (VC-21).
 struct FakeEmbedder {
+    model: String,
     windows: Arc<AtomicUsize>,
     runs: usize,
     cancel_after: Option<(usize, Arc<AtomicBool>)>,
@@ -34,7 +38,7 @@ struct FakeEmbedder {
 
 impl AudioEmbedder for FakeEmbedder {
     fn model_id(&self) -> &str {
-        MODEL
+        &self.model
     }
 
     fn device(&self) -> String {
@@ -56,6 +60,9 @@ impl AudioEmbedder for FakeEmbedder {
                     .map(|j| f[j * step..(j + 1) * step].iter().sum::<f32>() + j as f32 * 1e-3)
                     .collect();
                 crate::model::l2_normalize(&mut v);
+                if self.model != MODEL {
+                    v.rotate_right(1);
+                }
                 v
             })
             .collect();
@@ -165,6 +172,7 @@ impl Lib {
         let index = SearchIndex::load(&store, MODEL, WindowConfig::default()).unwrap();
         let windows = Arc::new(AtomicUsize::new(0));
         let embedder: Box<dyn AudioEmbedder> = Box::new(FakeEmbedder {
+            model: MODEL.to_owned(),
             windows: Arc::clone(&windows),
             runs: 0,
             cancel_after,
@@ -216,6 +224,17 @@ impl Lib {
             .unwrap();
         f.set_modified(SystemTime::now() + Duration::from_secs(120))
             .unwrap();
+    }
+
+    /// Replaces the encoder with a fake of `model` (sharing the window counter), optionally cancelling the next scan
+    /// through `cancel_after = (runs, flag)`.
+    fn use_model(&self, model: &str, cancel_after: Option<(usize, Arc<AtomicBool>)>) {
+        *self.ctx.embedder.lock().unwrap() = Box::new(FakeEmbedder {
+            model: model.to_owned(),
+            windows: Arc::clone(&self.windows),
+            runs: 0,
+            cancel_after,
+        });
     }
 
     fn store(&self) -> Store {

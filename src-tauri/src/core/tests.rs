@@ -37,18 +37,41 @@ struct Env {
 }
 
 fn core_in(tmp: &Path, host: &Arc<TestHost>, volumes: &Arc<FakeVolumes>) -> Arc<Core> {
+    core_with(tmp, host, volumes, None)
+}
+
+fn core_with(
+    tmp: &Path,
+    host: &Arc<TestHost>,
+    volumes: &Arc<FakeVolumes>,
+    manifest: Option<vc_core::models::Manifest>,
+) -> Arc<Core> {
     Core::new(CoreConfig {
         paths: AppPaths::under(tmp),
         host: host.clone(),
         token: Arc::new(MemoryTokenStore::default()),
         volumes: volumes.clone(),
+        manifest,
     })
     .unwrap()
 }
 
 /// A core with one connected drive "Samples" mounted at a real folder that holds an empty `Music` folder.
 fn env() -> Env {
+    env_with(None, |_| {})
+}
+
+/// [`env`] with another manifest, and `prepare` run on the library before the core opens it.
+fn env_with(
+    manifest: Option<vc_core::models::Manifest>,
+    prepare: impl FnOnce(&vc_core::store::Store),
+) -> Env {
     let tmp = tempfile::tempdir().unwrap();
+    {
+        let paths = AppPaths::under(tmp.path());
+        paths.create_all().unwrap();
+        prepare(&vc_core::store::Store::open(&paths.database()).unwrap());
+    }
     let host = Arc::new(TestHost::default());
     let volumes = Arc::new(FakeVolumes::new());
     let mount = tmp.path().join("drive");
@@ -60,7 +83,7 @@ fn env() -> Env {
     );
     volumes.plug(&key, &[&path_string(&mount)]);
     volumes.mkdir(&key, "Music");
-    let core = core_in(tmp.path(), &host, &volumes);
+    let core = core_with(tmp.path(), &host, &volumes, manifest);
     Env {
         tmp,
         core,
@@ -150,7 +173,7 @@ impl Env {
         store
             .replace_embeddings(
                 audio,
-                &self.core.model_id,
+                &self.core.active_model_id(),
                 &[WindowEmbedding::from_f32(0.0, &unit(axis))],
             )
             .unwrap();
@@ -162,6 +185,8 @@ impl Env {
         self.core.load_index().unwrap();
     }
 }
+
+mod update;
 
 fn unit(axis: usize) -> Vec<f32> {
     let mut v = vec![0.0; EMBEDDING_DIM];
@@ -1133,7 +1158,7 @@ fn adding_a_root_scans_it_and_search_finds_the_tracks() {
     e.core
         .models
         .verify(
-            &e.core.model_id,
+            &e.core.active_model_id(),
             false,
             &vc_core::models::CancelToken::new(),
             &mut |_| {},
@@ -1539,7 +1564,11 @@ fn a_version_borrows_the_mains_strip_only_when_about_as_long() {
     // A version: its own audio with no windows.
     let (version, _) = e.loose_track(root, "song alt.wav", b"RIFFalt-audio!", 1);
     lock(&e.core.store)
-        .replace_embeddings(vc_core::store::AudioId(version), &e.core.model_id, &[])
+        .replace_embeddings(
+            vc_core::store::AudioId(version),
+            &e.core.active_model_id(),
+            &[],
+        )
         .unwrap();
     e.load_index();
     let found = e

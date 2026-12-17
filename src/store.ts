@@ -8,6 +8,7 @@ import type {
   ImportOutcomeDto,
   ModelProgressDto,
   ModelStatusDto,
+  ModelUpdateDto,
   ModelsOverviewDto,
   Settings,
 } from "./bindings";
@@ -46,6 +47,8 @@ interface AppState {
   progress: TransferProgress | null;
   access: AccessPrompt | null;
   importOutcome: ImportOutcomeDto | null;
+  /** The model update prompt and its progress (VC-21), as the backend reports it. */
+  update: ModelUpdateDto | null;
   error: string | null;
   /** Reads the backend state once and keeps mirroring its events. Returns the unsubscribe function. */
   connect: () => Promise<() => void>;
@@ -64,6 +67,12 @@ interface AppState {
   openModelPage: (modelId: string) => Promise<void>;
   openModelsFolder: () => Promise<void>;
   openNotices: () => Promise<void>;
+  /** "Update" / "Resume": the backend downloads the new model, then re-indexes in the background. */
+  startUpdate: () => Promise<void>;
+  /** "Later": the backend hides the prompt for this session. */
+  updateLater: () => Promise<void>;
+  /** "Switch now, re-index offline drives later". */
+  switchNow: () => Promise<void>;
 }
 
 function isAppError(error: unknown): error is AppError {
@@ -97,6 +106,29 @@ export const useAppStore = create<AppState>((set, get) => {
       set({ error: describe(error) });
     }
   };
+  const refreshUpdate = async () => {
+    try {
+      set({ update: (await commands.modelUpdateState()) ?? null });
+    } catch (error) {
+      set({ error: describe(error) });
+    }
+  };
+  /** Routes the error of an update action: terms/token prompt, silent for cancel/busy, else shown. */
+  const updateAction = async (op: () => Promise<ModelUpdateDto>) => {
+    set({ error: null, access: null });
+    try {
+      set({ update: await op() });
+    } catch (error) {
+      if (isAppError(error) && error.kind === "needs_terms_or_token") {
+        set({ access: { modelId: error.model_id, pageUrl: error.model_page_url, tokenSent: error.token_sent } });
+      } else if (!isAppError(error) || (error.kind !== "cancelled" && error.kind !== "busy")) {
+        set({ error: describe(error) });
+      }
+      await refreshUpdate();
+    } finally {
+      await refreshOverview();
+    }
+  };
   /** Runs one model operation; the backend decides the outcome, this only routes the error kinds. */
   const run = async (modelId: string, kind: Running["kind"], op: () => Promise<unknown>) => {
     if (get().running) return;
@@ -126,6 +158,7 @@ export const useAppStore = create<AppState>((set, get) => {
     progress: null,
     access: null,
     importOutcome: null,
+    update: null,
     error: null,
 
     connect: async () => {
@@ -143,7 +176,9 @@ export const useAppStore = create<AppState>((set, get) => {
           set({ engine: e.payload.state });
           void refreshDevice();
         }),
+        events.modelUpdateChanged.listen((e) => set({ update: e.payload.update })),
       ]);
+      void refreshUpdate();
       try {
         const [overview, engine, device, settings] = await Promise.all([
           commands.modelsOverview(),
@@ -262,5 +297,9 @@ export const useAppStore = create<AppState>((set, get) => {
         set({ error: describe(error) });
       }
     },
+
+    startUpdate: () => updateAction(() => commands.modelUpdateStart()),
+    updateLater: () => updateAction(() => commands.modelUpdateLater()),
+    switchNow: () => updateAction(() => commands.modelUpdateSwitchNow()),
   };
 });

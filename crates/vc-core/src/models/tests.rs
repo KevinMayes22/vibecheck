@@ -1303,3 +1303,35 @@ fn single_files_are_matched_by_size_and_hash_when_the_name_differs() {
     assert_eq!(report.rejected.len(), 1);
     assert!(!mgr.model_dir(ID).unwrap().join(TOKENIZER).exists());
 }
+
+// --- deleting an old model (VC-21) ----------------------------------------------------------------------------------
+
+#[test]
+fn delete_model_removes_its_folder_and_waits_for_a_running_operation() {
+    let server = TestServer::start(plain);
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = manager(tmp.path(), &server.base());
+    assert!(download(&mgr, None).unwrap().is_ready());
+    let dir = mgr.model_dir(ID).unwrap();
+    assert!(dir.is_dir());
+
+    // Busy while another operation on the model holds its slot; nothing is removed.
+    let op = mgr.begin(ID).unwrap();
+    assert!(matches!(
+        mgr.delete_model(ID),
+        Err(ModelsError::Busy { .. })
+    ));
+    assert!(dir.is_dir());
+    drop(op);
+
+    mgr.delete_model(ID).unwrap();
+    assert!(!dir.exists());
+    assert_eq!(mgr.status(ID).unwrap().state, FileState::Missing);
+    // Gone already: fine. Unknown ids are refused.
+    mgr.delete_model(ID).unwrap();
+    assert!(matches!(
+        mgr.delete_model("no-such-model"),
+        Err(ModelsError::UnknownModel(_))
+    ));
+    assert!(tmp.path().is_dir(), "the models root itself stays");
+}

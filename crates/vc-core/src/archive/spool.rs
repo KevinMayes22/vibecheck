@@ -9,8 +9,10 @@ use std::io::{self, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::models::CancelToken;
+
 use super::entry::{FileZipReader, ZipEntry, ZipReader};
-use super::error::ArchiveError;
+use super::error::{ArchiveError, CancelledIo};
 
 /// Free space kept in reserve on the internal drive beyond the bytes being written: 256 MiB.
 pub const DEFAULT_HEADROOM: u64 = 256 << 20;
@@ -66,6 +68,11 @@ pub(crate) fn temp_path(dir: &Path, tag: &str) -> PathBuf {
 pub(crate) struct TempFile(Option<PathBuf>);
 
 impl TempFile {
+    /// Guards `path`: it is deleted when the guard drops unless [`TempFile::keep`] was called.
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
     pub(crate) fn path(&self) -> &Path {
         self.0.as_deref().unwrap_or(Path::new(""))
     }
@@ -84,20 +91,44 @@ impl Drop for TempFile {
     }
 }
 
+/// Fails every write with a [`CancelledIo`] marker once `cancel` is set, so a long `io::copy` stops within one chunk.
+struct CancelWriter<'a, W> {
+    inner: W,
+    cancel: Option<&'a CancelToken>,
+}
+
+impl<W: Write> Write for CancelWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(io::Error::other(CancelledIo));
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// Copies `entry` of `source` into a new file at `dest` (which must not exist), verifying size and CRC32. The file
 /// is guarded from the moment it is created: on any failure, or a panic mid-copy, it is removed. On success the
-/// returned guard owns it.
+/// returned guard owns it. When `cancel` is set the copy stops with [`ArchiveError::Cancelled`] and the file is
+/// removed.
 pub(crate) fn copy_entry_to_new_file<R: Read + Seek>(
     source: &mut ZipReader<R>,
     entry: &ZipEntry,
     dest: &Path,
+    cancel: Option<&CancelToken>,
     progress: &mut dyn FnMut(u64),
 ) -> Result<TempFile, ArchiveError> {
     let file = OpenOptions::new().write(true).create_new(true).open(dest)?;
     // Declared before the writer so the handle is closed before the guard deletes the file (Windows cannot delete an
     // open file).
     let guard = TempFile(Some(dest.to_path_buf()));
-    let mut out = BufWriter::with_capacity(1 << 20, file);
+    let mut out = CancelWriter {
+        inner: BufWriter::with_capacity(1 << 20, file),
+        cancel,
+    };
     source.copy_entry(entry, &mut out, progress)?;
     out.flush()?;
     drop(out);
@@ -165,7 +196,7 @@ impl Spool {
         ensure_free_space(&self.dir, entry.size, self.headroom)?;
         let path = temp_path(&self.dir, &format!("{:08x}", entry.crc32));
         // The guard owns the file from its creation and deletes it on every path out.
-        let file = copy_entry_to_new_file(outer, entry, &path, progress)?;
+        let file = copy_entry_to_new_file(outer, entry, &path, None, progress)?;
         let reader = ZipReader::open_with(file.path(), true)?;
         Ok(SpooledZip {
             reader,

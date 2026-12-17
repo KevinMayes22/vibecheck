@@ -35,16 +35,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
+use crate::audio;
+use crate::models::CancelToken;
+
 use super::entry::{EntryIdentity, EntryKind, ZipEntry, ZipReader};
 use super::error::ArchiveError;
 use super::names::{numbered, safe_file_name};
 use super::spool::{
-    DEFAULT_HEADROOM, check_free_space, copy_entry_to_new_file, default_app_dir, ensure_free_space,
-    temp_path,
+    DEFAULT_HEADROOM, TempFile, check_free_space, copy_entry_to_new_file, default_app_dir,
+    ensure_free_space, temp_path,
 };
 
 /// Default size limit of the extract cache: 10 GiB.
 pub const DEFAULT_CACHE_LIMIT: u64 = 10 << 30;
+
+/// Longest audio transcoded to a playback WAV (a memory guard): 30 minutes.
+const MAX_PLAYABLE_SECS: f64 = 1800.0;
 
 /// Progress callbacks fire at most once per this many bytes (plus once at the start and once at the end).
 const PROGRESS_STEP: u64 = 1 << 20;
@@ -220,7 +226,7 @@ impl ExtractCache {
         loc: &ArchiveLocation,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<PathBuf, ArchiveError> {
-        self.get_inner(loc, progress, false)
+        self.get_inner(loc, progress, false, None)
     }
 
     /// Like [`ExtractCache::get`], and the returned file is pinned (never evicted) from before the call returns
@@ -230,7 +236,20 @@ impl ExtractCache {
         loc: &ArchiveLocation,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<PathBuf, ArchiveError> {
-        self.get_inner(loc, progress, true)
+        self.get_inner(loc, progress, true, None)
+    }
+
+    /// [`ExtractCache::get`] / [`ExtractCache::get_pinned`] (`pin`) that stops with [`ArchiveError::Cancelled`] soon
+    /// after `cancel` is set. A cancelled copy leaves no partial file behind and nothing pinned; a nested pack that
+    /// finished copying before the cancel stays cached.
+    pub fn get_cancellable(
+        &self,
+        loc: &ArchiveLocation,
+        progress: &mut dyn FnMut(Progress),
+        pin: bool,
+        cancel: &CancelToken,
+    ) -> Result<PathBuf, ArchiveError> {
+        self.get_inner(loc, progress, pin, Some(cancel))
     }
 
     /// Releases one pin on `path` (no effect if it is not pinned).
@@ -263,6 +282,7 @@ impl ExtractCache {
         loc: &ArchiveLocation,
         progress: &mut dyn FnMut(Progress),
         pin: bool,
+        cancel: Option<&CancelToken>,
     ) -> Result<PathBuf, ArchiveError> {
         let name = safe_file_name(&loc.entry);
         if let Some(id) = loc.expected {
@@ -281,7 +301,7 @@ impl ExtractCache {
         let Some(inner_path) = &loc.inner_zip else {
             let entry = outer.find(&loc.entry)?;
             check_expected(loc, &entry)?;
-            let path = self.materialize(&mut outer, &entry, &name, pin, progress)?;
+            let path = self.materialize(&mut outer, &entry, &name, pin, cancel, progress)?;
             self.evict_protecting(&[&path]);
             return Ok(path);
         };
@@ -298,6 +318,7 @@ impl ExtractCache {
                     &inner_entry,
                     &pack,
                     ProgressStage::PreparingPack,
+                    cancel,
                     progress,
                 )?;
             }
@@ -305,7 +326,7 @@ impl ExtractCache {
             let mut inner = ZipReader::open_with(&pack, true)?;
             let entry = inner.find(&loc.entry)?;
             check_expected(loc, &entry)?;
-            self.materialize(&mut inner, &entry, &name, pin, progress)?
+            self.materialize(&mut inner, &entry, &name, pin, cancel, progress)?
         };
         self.evict_protecting(&[&path, &pack]);
         Ok(path)
@@ -316,6 +337,101 @@ impl ExtractCache {
         let id = loc.expected?;
         let path = self.audio_path(id, &safe_file_name(&loc.entry));
         is_cached(&path, id.size).then_some(path)
+    }
+
+    /// A playback WAV for a file the player cannot read (AIFF: WebView2 fails with `MediaError` 4): `source` is
+    /// decoded at its native rate and channel count and written as 16-bit PCM next to the cached originals, keyed by
+    /// the content `(size, crc32)`, so the same content is transcoded once. `id` is the identity the library recorded
+    /// (a hit then never reads `source`); if `source` no longer has it, the copy is keyed by what was read. With
+    /// `pin` the file is pinned like [`ExtractCache::get_pinned`]. `source` is only read.
+    pub fn playable_wav(
+        &self,
+        source: &Path,
+        id: Option<EntryIdentity>,
+        name: &str,
+        pin: bool,
+    ) -> Result<PathBuf, ArchiveError> {
+        let wav_name = format!("{}.wav", safe_file_name(name));
+        if let Some(id) = id
+            && let Some(hit) = self.playable_hit(id, &wav_name, pin)
+        {
+            return Ok(hit);
+        }
+        let loaded = audio::load_file(source, audio::DEFAULT_MAX_INPUT_BYTES)?;
+        let actual = EntryIdentity {
+            size: loaded.size(),
+            crc32: loaded.crc32,
+        };
+        let path = self.audio_path(actual, &wav_name);
+        let _busy = self.acquire(&path);
+        if wav_ready(&path) {
+            touch(&path);
+            if pin {
+                self.pin(&path);
+            }
+            return Ok(path);
+        }
+        let pcm =
+            audio::decode_pcm_bytes(&loaded.bytes, audio::extension_of(name), MAX_PLAYABLE_SECS)?;
+        drop(loaded);
+        let tmp_dir = self.tmp_dir();
+        fs::create_dir_all(&tmp_dir)?;
+        let estimate =
+            pcm.interleaved.len() as u64 * 2 + audio::wav_header_len(pcm.channels) as u64;
+        self.make_room(&tmp_dir, estimate)?;
+        let tmp = temp_path(&tmp_dir, "wav");
+        let file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        // Guarded from creation; the handle (inside the writer) is closed before the guard can delete it.
+        let guard = TempFile::new(tmp);
+        let mut out = BufWriter::with_capacity(1 << 20, file);
+        audio::write_wav_pcm16(&mut out, &pcm)?;
+        out.flush()?;
+        drop(out);
+        self.install(guard, &path)?;
+        if pin {
+            self.pin(&path);
+        }
+        self.evict_protecting(&[&path]);
+        Ok(path)
+    }
+
+    /// [`ExtractCache::playable_wav`] for an entry of a zip: the entry is extracted first (pinned meanwhile, with
+    /// `cancel` stopping a nested pack's copy), and the returned WAV is pinned. Offline-friendly: with `loc.expected`
+    /// set, a cached WAV is served without opening the zip.
+    pub fn playable_wav_for(
+        &self,
+        loc: &ArchiveLocation,
+        progress: &mut dyn FnMut(Progress),
+        cancel: &CancelToken,
+    ) -> Result<PathBuf, ArchiveError> {
+        let name = safe_file_name(&loc.entry);
+        if let Some(id) = loc.expected
+            && let Some(hit) = self.playable_hit(id, &format!("{name}.wav"), true)
+        {
+            return Ok(hit);
+        }
+        let original = self.get_inner(loc, progress, true, Some(cancel))?;
+        let wav = if cancel.is_cancelled() {
+            Err(ArchiveError::Cancelled)
+        } else {
+            self.playable_wav(&original, loc.expected, &name, true)
+        };
+        self.unpin(&original);
+        wav
+    }
+
+    /// The cached playback WAV for `id` and `wav_name`, touched (and pinned when `pin`), if it exists.
+    fn playable_hit(&self, id: EntryIdentity, wav_name: &str, pin: bool) -> Option<PathBuf> {
+        let path = self.audio_path(id, wav_name);
+        let _busy = self.acquire(&path);
+        if !wav_ready(&path) {
+            return None;
+        }
+        touch(&path);
+        if pin {
+            self.pin(&path);
+        }
+        Some(path)
     }
 
     /// Permanent copy ("Extract to..."): writes the audio of `loc` into `dest_dir` under its original (sanitised)
@@ -453,6 +569,7 @@ impl ExtractCache {
         entry: &ZipEntry,
         name: &str,
         pin: bool,
+        cancel: Option<&CancelToken>,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<PathBuf, ArchiveError> {
         if entry.kind != EntryKind::Audio {
@@ -466,7 +583,14 @@ impl ExtractCache {
         if is_cached(&path, entry.size) {
             touch(&path);
         } else {
-            self.fill(reader, entry, &path, ProgressStage::Extracting, progress)?;
+            self.fill(
+                reader,
+                entry,
+                &path,
+                ProgressStage::Extracting,
+                cancel,
+                progress,
+            )?;
         }
         if pin {
             self.pin(&path);
@@ -483,8 +607,12 @@ impl ExtractCache {
         entry: &ZipEntry,
         dest: &Path,
         stage: ProgressStage,
+        cancel: Option<&CancelToken>,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<(), ArchiveError> {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(ArchiveError::Cancelled);
+        }
         let tmp_dir = self.tmp_dir();
         fs::create_dir_all(&tmp_dir)?;
         self.make_room(&tmp_dir, entry.size)?;
@@ -503,7 +631,13 @@ impl ExtractCache {
         };
         let tmp = temp_path(&tmp_dir, &format!("{:08x}", entry.crc32));
         // The guard deletes the temp file on every path out unless it was renamed into place.
-        let file = copy_entry_to_new_file(reader, entry, &tmp, &mut report)?;
+        let file = copy_entry_to_new_file(reader, entry, &tmp, cancel, &mut report)?;
+        self.install(file, dest)
+    }
+
+    /// Renames the finished temp file into place at `dest`, creating its directory. On failure the temp file is gone
+    /// and an empty content directory is removed again.
+    fn install(&self, file: TempFile, dest: &Path) -> Result<(), ArchiveError> {
         let parent = dest.parent().unwrap_or(self.dir.as_path());
         let mut attempt = 0;
         let renamed = loop {
@@ -649,6 +783,17 @@ fn read_dir_or_empty(dir: &Path) -> io::Result<Box<dyn Iterator<Item = io::Resul
 /// Busy-set key: NTFS is case-insensitive, so compare paths case-insensitively.
 fn key_of(path: &Path) -> String {
     path.to_string_lossy().to_lowercase()
+}
+
+/// Whether a playback WAV is in place (written to a temp file and renamed, so any file there is complete).
+fn wav_ready(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 44)
+}
+
+/// Whether the player cannot read `name` directly and needs a WAV copy ([`ExtractCache::playable_wav`]).
+pub fn needs_playback_wav(name: &str) -> bool {
+    audio::extension_of(name)
+        .is_some_and(|e| e.eq_ignore_ascii_case("aif") || e.eq_ignore_ascii_case("aiff"))
 }
 
 fn is_cached(path: &Path, size: u64) -> bool {

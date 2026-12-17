@@ -9,6 +9,9 @@ function ink(alpha: number): string {
   return `color-mix(in oklab, var(--color-bone-100) ${Math.round(alpha * 100)}%, transparent)`;
 }
 
+/** The best window's start comes from the backend as a float; match it to a window by tolerance, not equality. */
+const BEST_TOLERANCE_SEC = 0.05;
+
 interface Props {
   /** One entry per indexed window, or null for a plain scrubber (no scores for this track). */
   windows: WindowScoreDto[] | null;
@@ -41,7 +44,7 @@ export function SpliceStrip({ windows, durationSec, currentSec, bestStartSec, gl
 
   const duration = durationSec !== null && durationSec > 0 ? durationSec : null;
   const at = (sec: number) => (duration === null ? 0 : Math.min(100, Math.max(0, (sec / duration) * 100)));
-  const best = bestStartSec === null || windows === null ? null : windows.find((w) => w.start_sec === bestStartSec) ?? null;
+  const best = bestStartSec === null || windows === null ? null : windows.find((w) => w.start_sec !== null && Math.abs(w.start_sec - bestStartSec) < BEST_TOLERANCE_SEC) ?? null;
 
   const seekTo = (e: PointerEvent<HTMLDivElement>) => {
     const rect = box.current?.getBoundingClientRect();

@@ -107,6 +107,9 @@ pub enum ArchiveError {
     /// Decoding the entry's audio failed.
     #[error("{0}")]
     Audio(AudioError),
+    /// The caller cancelled the copy; partial files were removed.
+    #[error("cancelled")]
+    Cancelled,
 }
 
 impl ArchiveError {
@@ -160,8 +163,23 @@ impl fmt::Display for Integrity {
 
 impl std::error::Error for Integrity {}
 
-/// Converts an `io::Error`, unwrapping an [`Integrity`] marker into the matching typed error.
+/// Marker carried inside an `io::Error` by the cancelling writer (not `Interrupted`: `io::copy` retries that).
+#[derive(Debug)]
+pub(crate) struct CancelledIo;
+
+impl fmt::Display for CancelledIo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("cancelled")
+    }
+}
+
+impl std::error::Error for CancelledIo {}
+
+/// Converts an `io::Error`, unwrapping an [`Integrity`] or [`CancelledIo`] marker into the matching typed error.
 pub(crate) fn from_io(e: io::Error) -> ArchiveError {
+    if e.get_ref().is_some_and(|inner| inner.is::<CancelledIo>()) {
+        return ArchiveError::Cancelled;
+    }
     if e.get_ref().is_some_and(|inner| inner.is::<Integrity>()) {
         if let Some(inner) = e.into_inner()
             && let Ok(integrity) = inner.downcast::<Integrity>()

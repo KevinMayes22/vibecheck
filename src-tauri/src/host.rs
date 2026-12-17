@@ -137,6 +137,9 @@ pub(crate) mod testing {
         pub opened: Mutex<Vec<PathBuf>>,
         pub urls: Mutex<Vec<String>>,
         pub dragged: Mutex<Vec<PathBuf>>,
+        /// Called with every emitted event (before it is recorded), e.g. to cancel from inside a progress report.
+        #[allow(clippy::type_complexity)]
+        pub on_event: Mutex<Option<Box<dyn Fn(&AppEvent) + Send + Sync>>>,
     }
 
     impl TestHost {
@@ -147,6 +150,11 @@ pub(crate) mod testing {
 
     impl Host for TestHost {
         fn emit(&self, event: AppEvent) {
+            if let Ok(hook) = self.on_event.lock()
+                && let Some(hook) = hook.as_ref()
+            {
+                hook(&event);
+            }
             if let Ok(mut e) = self.events.lock() {
                 e.push(event);
             }

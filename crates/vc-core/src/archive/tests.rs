@@ -15,6 +15,7 @@ use zip::write::SimpleFileOptions;
 use super::grouping::{self, Role};
 use super::*;
 use crate::audio::{AudioOptions, crc32_of};
+use crate::models::CancelToken;
 use crate::store::{GroupType, TrackKind};
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -886,6 +887,201 @@ fn cache_hit_refreshes_lru_and_clear_empties() {
     let report = cache.clear().unwrap();
     assert_eq!(report.removed, 1);
     assert_eq!(cache.limit(), DEFAULT_CACHE_LIMIT);
+}
+
+#[test]
+fn cancelling_a_pack_copy_stops_it_and_leaves_nothing_behind() {
+    let lib = temp();
+    let zip = fixture::nested(lib.path());
+    let cache_dir = temp();
+    let cache = open_cache(cache_dir.path(), DEFAULT_CACHE_LIMIT);
+    let inner = "Ambient Vol 4 Music Pack.zip";
+    let main = "80s Music Pack Vol. 2/Neon Mall (RT 4.142)/80s Vol2 Neon Mall Main.wav";
+    let loc = ArchiveLocation::nested(&zip, inner, main);
+
+    // Cancelled while the inner zip is being copied (the first progress report is the start of the copy).
+    let token = CancelToken::new();
+    let mut stages = Vec::new();
+    let result = cache.get_cancellable(
+        &loc,
+        &mut |p| {
+            stages.push(p.stage);
+            token.cancel();
+        },
+        true,
+        &token,
+    );
+    assert!(matches!(result, Err(ArchiveError::Cancelled)), "{result:?}");
+    assert_eq!(stages, vec![ProgressStage::PreparingPack]);
+    for sub in ["tmp", "packs", "audio"] {
+        assert!(
+            files_in(&cache_dir.path().join(sub)).is_empty(),
+            "{sub} is empty after a cancel"
+        );
+    }
+    assert_eq!(cache.usage().unwrap(), 0);
+
+    // Already cancelled: refuses before touching anything.
+    let result = cache.get_cancellable(&loc, &mut ignore, true, &token);
+    assert!(matches!(result, Err(ArchiveError::Cancelled)));
+
+    // A fresh token works, and the cache is not wedged by the cancelled request (its busy marks are released).
+    let fresh = CancelToken::new();
+    let path = cache
+        .get_cancellable(&loc, &mut ignore, true, &fresh)
+        .unwrap();
+    assert!(cache.is_pinned(&path));
+    assert_eq!(files_in(&cache_dir.path().join("packs")).len(), 1);
+}
+
+#[test]
+fn cancelling_after_the_pack_is_copied_keeps_the_pack_but_not_the_audio() {
+    let lib = temp();
+    let zip = fixture::nested(lib.path());
+    let cache_dir = temp();
+    let cache = open_cache(cache_dir.path(), DEFAULT_CACHE_LIMIT);
+    let loc = ArchiveLocation::nested(
+        &zip,
+        "Ambient Vol 4 Music Pack.zip",
+        "Combos Crits and Fails Sound FX Pack/Sword/Sword Combo B.wav",
+    );
+    let token = CancelToken::new();
+    let result = cache.get_cancellable(
+        &loc,
+        &mut |p| {
+            if p.stage == ProgressStage::Extracting {
+                token.cancel();
+            }
+        },
+        true,
+        &token,
+    );
+    assert!(matches!(result, Err(ArchiveError::Cancelled)), "{result:?}");
+    assert_eq!(files_in(&cache_dir.path().join("packs")).len(), 1);
+    assert!(files_in(&cache_dir.path().join("audio")).is_empty());
+    assert!(files_in(&cache_dir.path().join("tmp")).is_empty());
+}
+
+fn wav_info(path: &Path) -> (hound::WavSpec, u32) {
+    let reader = hound::WavReader::open(path).unwrap();
+    (reader.spec(), reader.duration())
+}
+
+#[test]
+fn aiff_gets_one_pinned_playback_wav_and_the_original_stays_intact() {
+    let lib = temp();
+    let zip = fixture::flat(lib.path());
+    let cache_dir = temp();
+    let cache = open_cache(cache_dir.path(), DEFAULT_CACHE_LIMIT);
+    let aiff = fixture::clip("synth_hiphop_6s_mono_44k1_16bit.aiff");
+    let loc = ArchiveLocation::zip(&zip, "Flat Pack/hiphop.aiff")
+        .with_expected(aiff.len() as u64, crc32_of(&aiff));
+    assert!(needs_playback_wav(&loc.entry));
+    assert!(needs_playback_wav("a.AIF"));
+    assert!(!needs_playback_wav("a.wav"));
+    assert!(!needs_playback_wav("aiff"));
+
+    let token = CancelToken::new();
+    let wav = cache.playable_wav_for(&loc, &mut ignore, &token).unwrap();
+    assert_eq!(wav.file_name().unwrap(), "hiphop.aiff.wav");
+    assert!(cache.is_pinned(&wav));
+    // Native rate and channels, 16 bit, the whole 6 s.
+    let (spec, frames) = wav_info(&wav);
+    assert_eq!(
+        (spec.sample_rate, spec.channels, spec.bits_per_sample),
+        (44_100, 1, 16)
+    );
+    assert!((f64::from(frames) / 44_100.0 - 6.0).abs() < 0.1, "{frames}");
+    // Not silence.
+    let peak = hound::WavReader::open(&wav)
+        .unwrap()
+        .samples::<i16>()
+        .map(|s| s.unwrap().unsigned_abs())
+        .max()
+        .unwrap();
+    assert!(peak > 1000, "peak {peak}");
+    // The original is cached untouched beside it (this is what drag-out / Extract to... hand over).
+    let original = cache.cached(&loc).unwrap();
+    assert_eq!(fs::read(&original).unwrap(), aiff);
+    assert_eq!(original.parent(), wav.parent());
+    // The extracted copy for the user is the AIFF, not the WAV.
+    let out = temp();
+    let copy = cache.extract_to(&loc, out.path(), &mut ignore).unwrap();
+    assert_eq!(fs::read(copy).unwrap(), aiff);
+
+    // Pinned: survives a clear; the original, unpinned, does not. A second request is a hit that never opens the zip.
+    cache.unpin(&original);
+    cache.clear().unwrap();
+    assert!(wav.exists() && !original.exists());
+    fs::rename(&zip, lib.path().join("gone.zip")).unwrap();
+    let mut called = false;
+    let again = cache
+        .playable_wav_for(&loc, &mut |_| called = true, &token)
+        .unwrap();
+    assert_eq!(again, wav);
+    assert!(!called);
+    cache.unpin(&wav);
+    cache.unpin(&wav);
+    cache.clear().unwrap();
+    assert!(!wav.exists(), "evictable again after the unpins");
+}
+
+#[test]
+fn loose_aiff_is_transcoded_once_per_content() {
+    let lib = temp();
+    let aiff = fixture::clip("synth_hiphop_6s_mono_44k1_16bit.aiff");
+    let src = lib.path().join("kick.aif");
+    fs::write(&src, &aiff).unwrap();
+    let before = snapshot(lib.path());
+    let cache_dir = temp();
+    let cache = open_cache(cache_dir.path(), DEFAULT_CACHE_LIMIT);
+    let id = EntryIdentity {
+        size: aiff.len() as u64,
+        crc32: crc32_of(&aiff),
+    };
+
+    let first = cache
+        .playable_wav(&src, Some(id), "kick.aif", true)
+        .unwrap();
+    assert_eq!(first.file_name().unwrap(), "kick.aif.wav");
+    assert!(first.starts_with(cache_dir.path()));
+    assert_eq!(wav_info(&first).0.sample_rate, 44_100);
+    assert_eq!(
+        snapshot(lib.path()),
+        before,
+        "nothing written to the library"
+    );
+    let stamp = fs::metadata(&first).unwrap().modified().unwrap();
+    // Same identity: a hit that does not read the source (it is gone) and keeps the file.
+    fs::remove_file(&src).unwrap();
+    let second = cache
+        .playable_wav(&src, Some(id), "kick.aif", false)
+        .unwrap();
+    assert_eq!(second, first);
+    assert!(fs::metadata(&second).unwrap().modified().unwrap() >= stamp);
+    assert_eq!(files_in(&cache_dir.path().join("audio")).len(), 1);
+
+    // The library's recorded identity is stale (file replaced since the scan): keyed by what was actually read.
+    fs::write(&src, &aiff).unwrap();
+    let stale = EntryIdentity { size: 1, crc32: 1 };
+    let third = cache
+        .playable_wav(&src, Some(stale), "kick.aif", false)
+        .unwrap();
+    assert_eq!(third, first);
+    assert!(files_in(&cache_dir.path().join("tmp")).is_empty());
+}
+
+#[test]
+fn undecodable_aiff_is_a_typed_error_and_leaves_nothing() {
+    let lib = temp();
+    let src = lib.path().join("bad.aiff");
+    fs::write(&src, b"FORM\0\0\0\x04AIFFnot audio at all").unwrap();
+    let cache_dir = temp();
+    let cache = open_cache(cache_dir.path(), DEFAULT_CACHE_LIMIT);
+    let result = cache.playable_wav(&src, None, "bad.aiff", true);
+    assert!(matches!(result, Err(ArchiveError::Audio(_))), "{result:?}");
+    assert!(files_in(&cache_dir.path().join("audio")).is_empty());
+    assert!(files_in(&cache_dir.path().join("tmp")).is_empty());
 }
 
 /// A zip whose only entry `a.wav` fails its CRC32 check.

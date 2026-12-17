@@ -18,12 +18,13 @@ mod mp4;
 mod resample;
 mod source;
 mod tags;
+mod wav;
 mod window;
 
 use std::io::Read;
 use std::path::Path;
 
-pub use decode::{DecodedAudio, MAX_DECODED_SAMPLES, decode_bytes};
+pub use decode::{DecodedAudio, DecodedPcm, MAX_DECODED_SAMPLES, decode_bytes, decode_pcm_bytes};
 pub use error::AudioError;
 pub use junk::{
     SUPPORTED_EXTENSIONS, extension_of, has_supported_extension, is_junk_path,
@@ -36,6 +37,7 @@ pub use source::{
     DEFAULT_MAX_INPUT_BYTES, LoadedSource, crc32_of, load_file, load_reader, load_reader_with_hint,
 };
 pub use tags::{Tags, read_tags};
+pub use wav::{wav_header_len, write_wav_pcm16};
 pub use window::{WindowConfig, WindowSpec, plan_windows};
 
 /// The sample rate every window is delivered at.

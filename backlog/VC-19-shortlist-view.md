@@ -1,7 +1,7 @@
 ---
 id: VC-19
 title: Shortlist view
-status: review
+status: done
 milestone: M3
 model: claude-haiku-5-5
 effort: medium
@@ -29,3 +29,4 @@ See and audition starred tracks.
 - 2026-12-17 builder: known limit: prev / next in the player still walk the current search results only, so from the shortlist they do nothing useful until a search is run.
 - 2026-12-17 builder tests: `pnpm test` 78 passed (6 files), of which `src/shortlist.test.tsx` 2 passed (star from results appears in the shortlist newest first, unstar removes it and syncs back to results; play, reveal and offline greyed from the shortlist). `pnpm build` (tsc + vite) passed. Rust gates: see the gate lines below.
 - 2026-12-17 builder (VC-19 fix round 1): merged main (Shell imports take main + Star; search-store drops driveLabels/fetchDriveLabel, keeps shortlist). Added `volume_label` to `ShortlistEntryDto` (filled in core/library.rs `shortlist_list` like search rows), bindings regenerated, mapped in `shortlistRow`; offline shortlist rows show the drive name. Tests: core stars_and_shortlist test + shortlist.test.tsx. Gates green (fmt, clippy, cargo test, pnpm build, pnpm test 98, tauri debug build). Status stays review.
+- 2026-12-17 coordinator: Opus review (medium) CHANGES REQUIRED (merge conflicts only) → resolved ca0330b + volume_label on ShortlistEntryDto. Gates re-run on merged main (pnpm 98). Merged.

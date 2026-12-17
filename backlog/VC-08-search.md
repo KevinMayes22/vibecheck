@@ -1,7 +1,7 @@
 ---
 id: VC-08
 title: Search engine: matrix, max-sim, result rows (songs/take groups), more-like-this, filters, relative %
-status: review
+status: done
 milestone: M1
 model: claude-opus-5-5
 effort: medium
@@ -69,3 +69,4 @@ Fast, correct ranking over all window vectors in RAM, returning one row per song
 - 2026-12-17 builder (fix round 1): F1 segmented matrix (loaded matrix taken over as segment 0; appends into fixed-capacity segments, 1k doubling to 64k rows; no realloc, no shrink; compaction moves rows across segments and frees emptied ones); `matrix_bytes()` -> `MatrixBytes {live, capacity}`. F2 scoring threads capped at min(cores, 8) (`set_search_threads`). F3 flat result scale -> strip uses the track's own range. F4 `SearchIndex::load` / `Catalog::load` in one `store.atomic` read. F5 catalog updates split: `audio_delta` / `groups_delta` / `gc_delta` / `reload_delta` (&self, I/O) + `apply_delta` (&mut self, no I/O); the old one-call helpers remain. F6 SQL moved to `Store::list_audio_facts` / `audio_facts`. F7 `select_nth_unstable_by` before sorting top_k.
 - 2026-12-17 builder (fix round 1): benchmark (release, 32 logical cores, 1.2M windows / 50k audio): load 1.67 s, live 1176 MiB / capacity 1178 MiB (1.001x); incremental build 2.14 s, capacity 1226 MiB (1.042x, peak = final); search median 40.9 ms at 8 threads, 44.0 ms at 32 (incremental: 41.7 / 50.3 ms); peak process working set 1240 MiB.
 - 2026-12-17 builder (fix round 1): gates: fmt OK; clippy -D warnings OK; cargo test --workspace OK (vc-core lib 197 passed/1 ignored incl. 31 search + new store GC test; audio 19; model_parity 14; model_gpu 3 ignored; search_fixtures 1 ran/1 ignored); pnpm build OK; pnpm test 1 passed.
+- 2026-12-17 coordinator: r1 CHANGES REQUIRED (ghost members, NaN, stale roots) → fixed 1763318 (+ segmented matrix, ≤8 threads, store facts, deltas); r2 MERGE WITH FOLLOW-UPS (matrix fuzz-clean). Gates re-run on merged main (287 + 19 + 14 + 1). Merged. Follow-ups on VC-09.

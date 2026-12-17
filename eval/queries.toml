@@ -1,7 +1,7 @@
-# Coordinator DRAFT of the VC-11 eval queries (backlog/eval-queries-draft.md), in eval/queries.toml format.
-# NOT yet corrected by the owner: expected rows are guesses from titles. VC-11 turns the corrected version into
-# eval/queries.toml. Music rows: name is the full song name as indexed ("Jazz Vol2 Rainy Day"); SFX rows: pack is the
-# category ("Animals" is contained in "Animals Sound FX Pack") and name the take-group / single name.
+# Eval queries for VC-11: backlog/eval-queries-draft.md (owner approved as-is 2026-12-17) in the eval/queries.toml format
+# (see crates/vc-core/src/eval.rs and eval/queries.example.toml). Music rows: name is the full song name as indexed
+# ("Jazz Vol2 Rainy Day"); SFX rows: pack is the category ("Animals" is contained in "Animals Sound FX Pack"), name the
+# take-group / single name. Expected rows were guessed from titles; correct them if listening says otherwise.
 library = "E:/Ovani Music"
 
 [[query]]

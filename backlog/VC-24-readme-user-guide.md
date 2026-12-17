@@ -1,7 +1,7 @@
 ---
 id: VC-24
 title: README + user guide
-status: todo
+status: review
 milestone: M4
 model: claude-haiku-5-5
 effort: medium
@@ -25,3 +25,9 @@ Friends can install and use it without asking.
 - 2026-12-17 coordinator (VC-10 review): document whether the app honours or ignores the CLI's 'windowing' meta key (a CLI scan without --db stamps it on the app DB).
 - 2026-12-17 coordinator (VC-21 review): during a model swap a search can briefly return 'engine loading' (1 in 151 in the probe) — re-encode once with the new encoder on model mismatch, or document it. Mention in the user guide: first launch after an upgrade re-checks the whole library once (no re-embedding).
 - 2026-12-17 coordinator (VC-22 follow-ups): document install location `%LOCALAPPDATA%\Programs\VibeCheck`, SmartScreen "More info → Run anyway", and the uninstaller's "delete app data" option (library/models in `%LOCALAPPDATA%\VibeCheck`).
+- 2026-12-17 builder (Haiku 5.5): done, ready for review. Branch `agent/vc-24-readme-user-guide`. Docs only: `README.md` (new; owner's tagline, The Problem and The Solution kept as written; How It Works, Tech Stack, Performance, Getting Started (users + developers), Licence, Disclaimer corrected to the real project) and `docs/USER-GUIDE.md` (new: install with SmartScreen, first-run model download, folders, external drives, search, results/versions/takes/packs, player and drag-out, shortlist, settings, data and privacy, logs, upgrades, uninstall, troubleshooting). Every claim checked against PLAN, EVAL, the ticket logs and the code (paths.rs, settings.rs, logging.rs, manifest.json, scan/plan, store, installer.nsi, commands.rs).
+  - Found while checking, **not fixed here (product code)**: the NSIS "Delete app data" checkbox removes `%APPDATA%\uk.co.kmayes.vibecheck` and `%LOCALAPPDATA%\uk.co.kmayes.vibecheck` (`$BUNDLEID` = the identifier), not `%LOCALAPPDATA%\VibeCheck` or `%APPDATA%\VibeCheck`. The guide tells users to delete those by hand and flags the checkbox as a known issue. Fix in installer.nsi (VC-22 follow-up) and then drop the known-issue note.
+  - Not built yet (VC-20): automatic rescan on start / drive reconnect. The guide says so under "Not in this build yet".
+  - Settings has no UI for `extract_cache_limit_mb` (settings.json only); the guide says so.
+  - Unverified here: the **Releases** link is relative (`../../releases`) since none is published; the shipped model's licence (VC-03 recorded Apache-2.0 only for larger_clap_general), so the README does not state it; "concrete descriptions work best" is not measured in EVAL (EVAL tested plain vs templated), so the README states plain wording only; drag-out and Reveal were not exercised by the VC-22 smoke test; the SmartScreen wording is from Windows, not from a test on a fresh machine.
+  - Gates: see the next entry.

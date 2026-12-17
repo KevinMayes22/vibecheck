@@ -50,12 +50,25 @@ impl EmbeddingMatrix {
     }
 }
 
-fn encode(vector: &[f16]) -> Result<Vec<u8>> {
+fn encode(window: &WindowEmbedding) -> Result<Vec<u8>> {
+    let vector = &window.vector;
     if vector.len() != EMBEDDING_DIM {
         return Err(StoreError::Invalid(format!(
             "embedding has {} values, expected {EMBEDDING_DIM}",
             vector.len()
         )));
+    }
+    // A non-finite value (e.g. a DirectML fp16 overflow) would poison every search score.
+    if !window.start_sec.is_finite() || window.start_sec < 0.0 {
+        return Err(StoreError::Invalid(format!(
+            "window start {} is not a finite, non-negative time",
+            window.start_sec
+        )));
+    }
+    if vector.iter().any(|v| !v.is_finite()) {
+        return Err(StoreError::Invalid(
+            "embedding holds a non-finite value".into(),
+        ));
     }
     let mut blob = Vec::with_capacity(EMBEDDING_DIM * 2);
     for value in vector {
@@ -81,7 +94,8 @@ fn decode_into(blob: &[u8], out: &mut Vec<f16>) -> Result<()> {
 
 impl Store {
     /// Replace all windows of `audio_id` for `model_id` atomically. Vectors of different models
-    /// coexist but are never mixed.
+    /// coexist but are never mixed. Refuses ([`StoreError::Invalid`], nothing written) a vector of
+    /// the wrong length, a non-finite value or a non-finite / negative `start_sec`.
     pub fn replace_embeddings(
         &self,
         audio_id: AudioId,
@@ -91,7 +105,7 @@ impl Store {
         // Validate and encode before touching the DB.
         let blobs = windows
             .iter()
-            .map(|w| encode(&w.vector))
+            .map(encode)
             .collect::<Result<Vec<_>>>()?;
         self.atomic(|s| {
             s.conn().execute(
@@ -157,6 +171,32 @@ impl Store {
         )?;
         let rows = stmt.query_map(params![model_id], |row| row.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Whether any embedded group member with a location in container `id` (or in an inner zip
+    /// of it) lacks vectors for `model_id`. A scan re-reads an unchanged zip when this is true
+    /// (e.g. a demoted song's versions, or a new model), instead of skipping it.
+    pub fn container_needs_embeddings(
+        &self,
+        id: super::ContainerId,
+        model_id: &str,
+    ) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "WITH RECURSIVE tree(id) AS (
+                SELECT id FROM containers WHERE id = ?1
+                UNION ALL
+                SELECT c.id FROM containers c JOIN tree t ON c.parent_container_id = t.id
+             )
+             SELECT EXISTS (
+                SELECT 1 FROM locations l
+                JOIN group_members m ON m.audio_id = l.audio_id AND m.embedded = 1
+                WHERE l.container_id IN (SELECT id FROM tree)
+                  AND NOT EXISTS (SELECT 1 FROM embeddings e
+                                  WHERE e.audio_id = l.audio_id AND e.model_id = ?2)
+             )",
+            params![id, model_id],
+            |row| row.get(0),
+        )?)
     }
 
     /// Bulk-load every vector of one model for the in-memory search matrix.

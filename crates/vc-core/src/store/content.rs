@@ -114,6 +114,18 @@ pub struct Location {
     pub mtime: i64,
 }
 
+/// Result of [`Store::record_track_report`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordedTrack {
+    /// The audio content.
+    pub audio_id: AudioId,
+    /// Its location.
+    pub location_id: LocationId,
+    /// The audio this location held before, when the call re-pointed it to other content. Its
+    /// in-memory copies (roots, online state) are stale until refreshed; it is not collected here.
+    pub replaced_audio: Option<AudioId>,
+}
+
 /// What a garbage collection removed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GcReport {
@@ -270,10 +282,30 @@ impl Store {
         mtime: i64,
         seen: Generation,
     ) -> Result<(AudioId, LocationId)> {
+        let r = self.record_track_report(audio, root_id, source, size, mtime, seen)?;
+        Ok((r.audio_id, r.location_id))
+    }
+
+    /// [`Store::record_track`], also reporting the audio the location held before when it was
+    /// re-pointed (content changed in place), so the search index can refresh that audio too.
+    pub fn record_track_report(
+        &self,
+        audio: &AudioSpec,
+        root_id: RootId,
+        source: &LocationSource,
+        size: i64,
+        mtime: i64,
+        seen: Generation,
+    ) -> Result<RecordedTrack> {
         self.atomic(|s| {
             let audio_id = s.upsert_audio(audio)?;
-            let location = s.upsert_location(audio_id, root_id, source, size, mtime, seen)?;
-            Ok((audio_id, location))
+            let (location_id, replaced_audio) =
+                s.upsert_location_report(audio_id, root_id, source, size, mtime, seen)?;
+            Ok(RecordedTrack {
+                audio_id,
+                location_id,
+                replaced_audio,
+            })
         })
     }
 
@@ -492,6 +524,9 @@ impl Store {
     /// Only audio that lost a location through this removal is collected.
     pub fn remove_container(&self, id: ContainerId) -> Result<GcReport> {
         self.atomic(|s| {
+            let Some(container) = s.container_by_id(id)? else {
+                return Ok(GcReport::default());
+            };
             let lost = s.query_audio_ids(
                 &format!(
                     "{CONTAINER_TREE} SELECT DISTINCT audio_id FROM locations
@@ -501,7 +536,7 @@ impl Store {
             )?;
             s.conn()
                 .execute("DELETE FROM containers WHERE id = ?1", params![id])?;
-            s.gc_audio_ids(&lost, None)
+            s.gc_audio_ids(&lost, container.root_id, None)
         })
     }
 
@@ -511,9 +546,11 @@ impl Store {
     /// re-pointed at `audio_id` (content changed in place). The previously referenced audio is
     /// **not** collected here, even if this was its last location: the same content may merely have
     /// moved to a path scanned later in the same pass, and collecting it now would lose its
-    /// vectors, group and star. Instead the old audio is marked as orphaned by this root and
-    /// generation; only a completed prune of this root (or removing it) collects it, so a scan of
-    /// another root can never lose it. Gaining a location clears the mark.
+    /// vectors, group and star. Instead the old audio is always marked as orphaned by this root and
+    /// generation, even while it has other locations (another root's prune may remove those before
+    /// this root's scan reaches the moved copy). Only a completed prune of this root (or removing
+    /// it) collects it; collections on behalf of other roots skip it, so a scan of another root can
+    /// never lose it. Gaining a location clears the mark.
     pub fn upsert_location(
         &self,
         audio_id: AudioId,
@@ -523,6 +560,21 @@ impl Store {
         mtime: i64,
         seen: Generation,
     ) -> Result<LocationId> {
+        Ok(self
+            .upsert_location_report(audio_id, root_id, source, size, mtime, seen)?
+            .0)
+    }
+
+    /// [`Store::upsert_location`], also returning the audio the location held before if it changed.
+    fn upsert_location_report(
+        &self,
+        audio_id: AudioId,
+        root_id: RootId,
+        source: &LocationSource,
+        size: i64,
+        mtime: i64,
+        seen: Generation,
+    ) -> Result<(LocationId, Option<AudioId>)> {
         self.atomic(|s| {
             let (kind, rel_path, container_id, entry_path) = match source {
                 LocationSource::Loose { rel_path } => {
@@ -582,14 +634,13 @@ impl Store {
                 )?;
                 if old_audio != audio_id {
                     s.conn().execute(
-                        "UPDATE audio SET orphaned_root_id = ?2, orphaned_gen = ?3
-                         WHERE id = ?1
-                           AND NOT EXISTS (SELECT 1 FROM locations WHERE audio_id = ?1)",
+                        "UPDATE audio SET orphaned_root_id = ?2, orphaned_gen = ?3 WHERE id = ?1",
                         params![old_audio, root_id, seen],
                     )?;
                     s.clear_orphan_mark(audio_id)?;
+                    return Ok((id, Some(old_audio)));
                 }
-                return Ok(id);
+                return Ok((id, None));
             }
             s.conn().execute(
                 "INSERT INTO locations
@@ -609,7 +660,7 @@ impl Store {
             )?;
             let id = LocationId(s.conn().last_insert_rowid());
             s.clear_orphan_mark(audio_id)?;
-            Ok(id)
+            Ok((id, None))
         })
     }
 
@@ -723,20 +774,20 @@ impl Store {
     /// Explicitly remove one location; the audio (and vectors) go only if it was the last one.
     pub fn remove_location(&self, id: LocationId) -> Result<GcReport> {
         self.atomic(|s| {
-            let audio: Option<AudioId> = s
+            let row: Option<(AudioId, RootId)> = s
                 .conn()
                 .query_row(
-                    "SELECT audio_id FROM locations WHERE id = ?1",
+                    "SELECT audio_id, root_id FROM locations WHERE id = ?1",
                     params![id],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?;
-            let Some(audio) = audio else {
+            let Some((audio, root)) = row else {
                 return Ok(GcReport::default());
             };
             s.conn()
                 .execute("DELETE FROM locations WHERE id = ?1", params![id])?;
-            s.gc_audio_if_orphaned(audio)
+            s.gc_audio_ids(&[audio], root, None)
         })
     }
 
@@ -755,35 +806,33 @@ impl Store {
         Ok(ids)
     }
 
-    /// Delete `audio_id` (vectors and group membership cascade) iff it has no location left, then
-    /// drop groups left without members.
-    pub(crate) fn gc_audio_if_orphaned(&self, audio_id: AudioId) -> Result<GcReport> {
-        self.gc_audio_ids(&[audio_id], None)
-    }
-
-    /// Scoped garbage collection: delete those of `candidates` that have no location left, plus
-    /// the location-less audio that `orphans_of = (root, generation)` orphaned in that root at or
-    /// before that generation (see [`Store::upsert_location`]); then drop groups left without
+    /// Scoped garbage collection on behalf of `root` (the root a prune or removal acts on):
+    /// delete those of `candidates` that have no location left, except audio that **another**
+    /// root's scan marked as orphaned by re-pointing (that root's own prune decides: its scan may
+    /// still find the moved copy), plus the location-less audio that `root` itself orphaned at or
+    /// before `orphans_up_to` (see [`Store::upsert_location`]); then drop groups left without
     /// members. Audio outside this scope is never touched, even when it has no location.
     pub(crate) fn gc_audio_ids(
         &self,
         candidates: &[AudioId],
-        orphans_of: Option<(RootId, Generation)>,
+        root: RootId,
+        orphans_up_to: Option<Generation>,
     ) -> Result<GcReport> {
         let mut audio_ids: Vec<AudioId> = Vec::new();
         {
             let mut stmt = self.conn().prepare_cached(
                 "DELETE FROM audio WHERE id = ?1
                    AND NOT EXISTS (SELECT 1 FROM locations WHERE audio_id = ?1)
+                   AND (orphaned_root_id IS NULL OR orphaned_root_id = ?2)
                  RETURNING id",
             )?;
             for id in candidates {
-                for deleted in stmt.query_map(params![id], |row| row.get(0))? {
+                for deleted in stmt.query_map(params![id, root], |row| row.get(0))? {
                     audio_ids.push(deleted?);
                 }
             }
         }
-        if let Some((root, completed)) = orphans_of {
+        if let Some(completed) = orphans_up_to {
             audio_ids.extend(self.query_audio_ids(
                 "DELETE FROM audio
                  WHERE orphaned_root_id = ?1 AND orphaned_gen <= ?2

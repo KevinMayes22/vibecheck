@@ -131,7 +131,7 @@ impl Store {
                 "DELETE FROM containers WHERE root_id = ?1 AND seen_gen < ?2",
                 params![root_id, seen],
             )?;
-            let gc = s.gc_audio_ids(&lost, Some((root_id, seen)))?;
+            let gc = s.gc_audio_ids(&lost, root_id, Some(seen))?;
             Ok(PruneReport {
                 locations_removed,
                 containers_removed,

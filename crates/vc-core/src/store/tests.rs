@@ -1912,7 +1912,7 @@ fn migration_v3_demotes_existing_headless_songs() {
         .unwrap();
     }
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 3);
+    assert_eq!(s.schema_version().unwrap(), migrations::latest_version());
     let two = s.get_group(GroupId(10)).unwrap().unwrap();
     assert_eq!(two.group_type, GroupType::Takes);
     assert!(two.members.iter().all(|m| m.embedded));
@@ -2098,4 +2098,447 @@ fn gc_reports_audio_that_lost_a_location_but_survived() {
     let report = s.remove_root(r1).unwrap();
     assert_eq!(report.audio_ids, [only]);
     assert!(report.touched_audio_ids.is_empty());
+}
+
+// ---- VC-05 review probes (adopted as regression tests in VC-09) ----------------------------
+
+#[test]
+fn probe_cross_root_stale_copy_plus_cancelled_move() {
+    // F1: x lives in R and S. S's scan re-points S/a.wav to y (x moved to S/b.wav, not reached
+    // before a cancel). R's completed prune loses R/a.wav: x must survive for S to find it.
+    let s = store();
+    let v = volume(&s, "g1");
+    let r = root(&s, v, "R");
+    let sr = root(&s, v, "S");
+    let g1 = s.begin_generation().unwrap();
+    let x = audio(&s, 1, 1);
+    let y = audio(&s, 2, 2);
+    s.upsert_location(x, r, &loose("a.wav"), 1, 1, g1).unwrap();
+    s.upsert_location(x, sr, &loose("a.wav"), 1, 1, g1).unwrap();
+    embed(&s, x, 1.0);
+    let g2 = s.begin_generation().unwrap();
+    s.upsert_location(y, sr, &loose("a.wav"), 2, 2, g2).unwrap();
+    let g3 = s.begin_generation().unwrap();
+    s.finish_root_scan(r, g3).unwrap();
+    let rep = s.prune_unseen(r, g3, RootAvailability::Available).unwrap();
+    assert!(rep.gc.audio_ids.is_empty(), "{:?}", rep.gc);
+    assert_eq!(rep.gc.touched_audio_ids, vec![x]);
+    assert!(s.has_embeddings(x, MODEL).unwrap());
+    // S's next scan finds the moved copy: nothing was lost.
+    let g4 = s.begin_generation().unwrap();
+    s.upsert_location(x, sr, &loose("b.wav"), 1, 1, g4).unwrap();
+    s.upsert_location(y, sr, &loose("a.wav"), 2, 2, g4).unwrap();
+    s.finish_root_scan(sr, g4).unwrap();
+    let rep = s.prune_unseen(sr, g4, RootAvailability::Available).unwrap();
+    assert!(rep.gc.audio_ids.is_empty());
+    assert!(s.has_embeddings(x, MODEL).unwrap());
+}
+
+#[test]
+fn probe_cross_root_orphan_is_collected_by_its_own_roots_prune() {
+    let s = store();
+    let v = volume(&s, "g1");
+    let r = root(&s, v, "R");
+    let sr = root(&s, v, "S");
+    let g1 = s.begin_generation().unwrap();
+    let x = audio(&s, 1, 1);
+    let y = audio(&s, 2, 2);
+    s.upsert_location(x, r, &loose("a.wav"), 1, 1, g1).unwrap();
+    s.upsert_location(x, sr, &loose("a.wav"), 1, 1, g1).unwrap();
+    let g2 = s.begin_generation().unwrap();
+    s.upsert_location(y, sr, &loose("a.wav"), 2, 2, g2).unwrap();
+    s.finish_root_scan(r, g2).unwrap();
+    assert!(
+        s.prune_unseen(r, g2, RootAvailability::Available)
+            .unwrap()
+            .gc
+            .audio_ids
+            .is_empty()
+    );
+    // S completes without finding x anywhere: now it goes.
+    let g3 = s.begin_generation().unwrap();
+    s.upsert_location(y, sr, &loose("a.wav"), 2, 2, g3).unwrap();
+    s.finish_root_scan(sr, g3).unwrap();
+    let rep = s.prune_unseen(sr, g3, RootAvailability::Available).unwrap();
+    assert_eq!(rep.gc.audio_ids, vec![x]);
+    assert_eq!(s.gc_orphans().unwrap(), GcReport::default());
+}
+
+#[test]
+fn probe_repoint_back_and_forth() {
+    let s = store();
+    let v = volume(&s, "g1");
+    let r = root(&s, v, "R");
+    let g1 = s.begin_generation().unwrap();
+    let x = audio(&s, 1, 1);
+    let y = audio(&s, 2, 2);
+    s.upsert_location(x, r, &loose("a.wav"), 1, 1, g1).unwrap();
+    embed(&s, x, 1.0);
+    let g2 = s.begin_generation().unwrap();
+    s.upsert_location(y, r, &loose("a.wav"), 2, 2, g2).unwrap();
+    let g3 = s.begin_generation().unwrap();
+    s.upsert_location(x, r, &loose("a.wav"), 1, 1, g3).unwrap();
+    s.finish_root_scan(r, g3).unwrap();
+    let rep = s.prune_unseen(r, g3, RootAvailability::Available).unwrap();
+    assert_eq!(rep.gc.audio_ids, vec![y]);
+    assert!(s.has_embeddings(x, MODEL).unwrap());
+    let marks: (Option<i64>, Option<i64>) = s
+        .conn()
+        .query_row(
+            "SELECT orphaned_root_id, orphaned_gen FROM audio WHERE id = ?1",
+            params![x],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(marks, (None, None));
+    assert_eq!(s.gc_orphans().unwrap(), GcReport::default());
+}
+
+#[test]
+fn probe_remove_outer_container_with_inner() {
+    let s = store();
+    let v = volume(&s, "g1");
+    let r = root(&s, v, "R");
+    let g1 = s.begin_generation().unwrap();
+    let outer = zip(&s, r, "o.zip", g1);
+    let inner = s
+        .ensure_container(
+            r,
+            &ContainerSource::Inner {
+                parent: outer,
+                entry_path: "i.zip".into(),
+            },
+            g1,
+        )
+        .unwrap()
+        .id;
+    let a = audio(&s, 1, 1);
+    let b = audio(&s, 2, 2);
+    let c = audio(&s, 3, 3);
+    s.upsert_location(a, r, &entry(outer, "a.wav"), 1, 1, g1)
+        .unwrap();
+    s.upsert_location(b, r, &entry(inner, "b.wav"), 2, 2, g1)
+        .unwrap();
+    s.upsert_location(c, r, &entry(inner, "c.wav"), 3, 3, g1)
+        .unwrap();
+    s.upsert_location(c, r, &loose("c.wav"), 3, 3, g1).unwrap();
+    let mut rep = s.remove_container(outer).unwrap();
+    rep.audio_ids.sort();
+    assert_eq!(rep.audio_ids, vec![a, b]);
+    assert!(s.get_audio(c).unwrap().is_some());
+    assert_eq!(s.gc_orphans().unwrap(), GcReport::default());
+}
+
+#[test]
+fn probe_mark_cleared_then_lost_elsewhere() {
+    let s = store();
+    let v = volume(&s, "g1");
+    let r = root(&s, v, "R");
+    let sr = root(&s, v, "S");
+    let g1 = s.begin_generation().unwrap();
+    let x = audio(&s, 1, 1);
+    let y = audio(&s, 2, 2);
+    s.upsert_location(x, r, &loose("a.wav"), 1, 1, g1).unwrap();
+    let g2 = s.begin_generation().unwrap();
+    s.upsert_location(y, r, &loose("a.wav"), 2, 2, g2).unwrap();
+    // x found in S (moved across roots): the mark is cleared.
+    s.upsert_location(x, sr, &loose("x.wav"), 1, 1, g2).unwrap();
+    // A later S prune loses it.
+    let g3 = s.begin_generation().unwrap();
+    s.finish_root_scan(sr, g3).unwrap();
+    let rep = s.prune_unseen(sr, g3, RootAvailability::Available).unwrap();
+    assert_eq!(rep.gc.audio_ids, vec![x]);
+    assert_eq!(s.gc_orphans().unwrap(), GcReport::default());
+}
+
+#[test]
+fn probe_blocked_member_keeps_vectors() {
+    let s = store();
+    let m1 = audio(&s, 1, 1);
+    let m2 = audio(&s, 2, 2);
+    let v = audio(&s, 3, 3);
+    let g2 = s.upsert_group(&song(m2, &[v])).unwrap();
+    embed(&s, m2, 1.0);
+    // A song naming m2 as a version: m2 is another song's main, so it is blocked and keeps its
+    // vectors.
+    let g1 = s.upsert_group(&song(m1, &[m2])).unwrap();
+    assert_ne!(g1, g2);
+    assert!(s.has_embeddings(m2, MODEL).unwrap());
+    // A song with main v naming m2: v moves to a new song, m2 stays the main of g2.
+    let g = s.upsert_group(&song(v, &[m2])).unwrap();
+    assert_ne!(g, g2);
+    assert!(s.has_embeddings(m2, MODEL).unwrap());
+    assert_eq!(s.get_group(g2).unwrap().unwrap().main_audio_id, Some(m2));
+    assert_eq!(s.audio_missing_embeddings(MODEL).unwrap(), vec![m1, v]);
+}
+
+#[test]
+fn probe_takes_mixed_blocked_free() {
+    let s = store();
+    let m = audio(&s, 1, 1);
+    let v1 = audio(&s, 2, 2);
+    let t = audio(&s, 3, 3);
+    let g_song = s.upsert_group(&song(m, &[v1])).unwrap();
+    let g = s.atomic(|s| s.upsert_group(&takes(&[v1, t]))).unwrap();
+    assert_ne!(g, g_song);
+    let grp = s.get_group(g).unwrap().unwrap();
+    assert_eq!(grp.group_type, GroupType::Takes);
+    assert_eq!(
+        grp.members.iter().map(|m| m.audio_id).collect::<Vec<_>>(),
+        vec![t]
+    );
+    assert_eq!(s.group_of_audio(v1).unwrap(), Some(g_song));
+    // All members blocked by two different holders: a no-op returning the first member's holder.
+    let m2 = audio(&s, 4, 4);
+    let v2 = audio(&s, 5, 5);
+    let g_song2 = s.upsert_group(&song(m2, &[v2])).unwrap();
+    let r = s.upsert_group(&takes(&[v2, v1])).unwrap();
+    assert_eq!(r, g_song2);
+}
+
+#[test]
+fn probe_panic_outer_caught_depth() {
+    let s = store();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _: Result<()> = s.atomic(|s| {
+            s.atomic(|s| {
+                s.set_meta("k", "v")?;
+                Ok(())
+            })?;
+            panic!("boom");
+        });
+    }));
+    assert!(s.conn().is_autocommit());
+    assert_eq!(s.depth.get(), 0);
+    assert_eq!(s.get_meta("k").unwrap(), None);
+    s.atomic(|s| s.set_meta("k2", "v")).unwrap();
+    assert_eq!(s.get_meta("k2").unwrap().as_deref(), Some("v"));
+}
+
+#[test]
+fn probe_main_content_changes_in_place() {
+    // F3: Main.wav changes content in place; the new song takes every version and must keep the
+    // old song's star once the old main is collected.
+    let s = store();
+    let vol = volume(&s, "g1");
+    let r = root(&s, vol, "R");
+    let g1 = s.begin_generation().unwrap();
+    let z = zip(&s, r, "p.zip", g1);
+    let m = audio(&s, 1, 1);
+    let v1 = audio(&s, 2, 2);
+    for (a, p) in [(m, "Main.wav"), (v1, "I1.wav")] {
+        s.upsert_location(a, r, &entry(z, p), 1, 1, g1).unwrap();
+    }
+    let g = s.upsert_group(&song(m, &[v1])).unwrap();
+    s.star_group(g, 9).unwrap();
+    let g2 = s.begin_generation().unwrap();
+    let m2 = audio(&s, 7, 7);
+    s.upsert_location(m2, r, &entry(z, "Main.wav"), 1, 1, g2)
+        .unwrap();
+    s.upsert_location(v1, r, &entry(z, "I1.wav"), 1, 1, g2)
+        .unwrap();
+    let gn = s.upsert_group(&song(m2, &[v1])).unwrap();
+    assert_ne!(gn, g);
+    s.finish_root_scan(r, g2).unwrap();
+    s.mark_container_seen(z, g2).unwrap();
+    let rep = s.prune_unseen(r, g2, RootAvailability::Available).unwrap();
+    assert_eq!(rep.gc.audio_ids, vec![m]);
+    assert_eq!(rep.gc.group_ids, vec![g]);
+    assert!(s.is_starred(gn).unwrap());
+    assert_eq!(s.list_starred().unwrap(), vec![(gn, 9)]);
+    assert_eq!(s.list_groups().unwrap().len(), 1);
+}
+
+// ---- schema v4 (VC-09) ------------------------------------------------------------------------
+
+#[test]
+fn audio_and_group_ids_are_never_reused() {
+    let s = store();
+    let v = volume(&s, "g1");
+    let r = root(&s, v, "R");
+    let g1 = s.begin_generation().unwrap();
+    let (a1, _) = track(&s, r, "a.wav", 1, g1);
+    let (a2, l2) = track(&s, r, "b.wav", 2, g1);
+    let grp = s.upsert_group(&single(a2, "b")).unwrap();
+    let report = s.remove_location(l2).unwrap();
+    assert_eq!(report.audio_ids, vec![a2]);
+    assert_eq!(report.group_ids, vec![grp]);
+    let (a3, _) = track(&s, r, "c.wav", 3, g1);
+    assert!(a3 > a2 && a2 > a1, "{a1:?} {a2:?} {a3:?}");
+    let grp2 = s.upsert_group(&single(a3, "c")).unwrap();
+    assert!(grp2 > grp);
+}
+
+#[test]
+fn migration_v4_rebuilds_tables_keeping_rows_and_references() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        for sql in [
+            include_str!("schema_v1.sql"),
+            include_str!("schema_v2.sql"),
+            include_str!("schema_v3.sql"),
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 3).unwrap();
+        conn.execute_batch(
+            "INSERT INTO volumes (id, volume_guid, label, last_seen_at) VALUES (1, 'g', 'L', 1);
+             INSERT INTO roots (id, volume_id, rel_path, display_path, added_at)
+                 VALUES (1, 1, 'M', 'E:/M', 1);
+             INSERT INTO audio (id, size, crc32, title, orphaned_root_id, orphaned_gen)
+                 VALUES (5, 10, 1, 'T', NULL, NULL), (9, 20, 2, NULL, 1, 3);
+             INSERT INTO locations (id, audio_id, root_id, kind, rel_path, size, mtime)
+                 VALUES (1, 5, 1, 'loose', 'a.wav', 10, 1);
+             INSERT INTO groups (id, type, pack, name, kind, main_audio_id, name_location_id)
+                 VALUES (7, 'single', 'P', 'a', 'sfx', NULL, 1);
+             INSERT INTO group_members (group_id, audio_id, label, sort, embedded)
+                 VALUES (7, 5, 'a', 0, 1);
+             INSERT INTO stars (group_id, starred_at) VALUES (7, 42);
+             INSERT INTO embeddings (audio_id, model_id, window_idx, start_sec, vector)
+                 VALUES (5, 'm', 0, 0.0, zeroblob(1024));
+             INSERT INTO scan_errors (root_id, location, error, at) VALUES (1, 'x', 'bad', 1);",
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.schema_version().unwrap(), 4);
+    let fk: bool = s
+        .conn()
+        .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+        .unwrap();
+    assert!(fk, "foreign keys must be back on after migrating");
+    let a = s.get_audio(AudioId(5)).unwrap().unwrap();
+    assert_eq!(a.spec.title.as_deref(), Some("T"));
+    let orphan: (Option<i64>, Option<i64>) = s
+        .conn()
+        .query_row(
+            "SELECT orphaned_root_id, orphaned_gen FROM audio WHERE id = 9",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(orphan, (Some(1), Some(3)));
+    let g = s.get_group(GroupId(7)).unwrap().unwrap();
+    assert_eq!(g.name_source, Some(LocationId(1)));
+    assert_eq!(g.members.len(), 1);
+    assert_eq!(s.list_starred().unwrap(), vec![(GroupId(7), 42)]);
+    assert_eq!(s.embedding_windows(AudioId(5), "m").unwrap().len(), 1);
+    assert_eq!(s.list_scan_errors(RootId(1)).unwrap()[0].container_id, None);
+    // Ids continue after the old maximum, and references still cascade into the rebuilt tables.
+    let next = s
+        .upsert_audio(&AudioSpec {
+            size: 99,
+            crc32: 9,
+            ..AudioSpec::default()
+        })
+        .unwrap();
+    assert_eq!(next, AudioId(10));
+    s.conn()
+        .execute("DELETE FROM audio WHERE id = 5", [])
+        .unwrap();
+    assert!(s.get_group(GroupId(7)).unwrap().unwrap().members.is_empty());
+    assert!(s.embedding_windows(AudioId(5), "m").unwrap().is_empty());
+}
+
+#[test]
+fn replace_embeddings_refuses_non_finite_values_and_starts() {
+    let s = store();
+    let a = audio(&s, 1, 1);
+    embed(&s, a, 1.0);
+    let mut bad = vector(2.0);
+    bad[7] = f32::INFINITY;
+    for windows in [
+        vec![WindowEmbedding::from_f32(0.0, &bad)],
+        vec![WindowEmbedding::from_f32(f32::NAN, &vector(2.0))],
+        vec![WindowEmbedding::from_f32(-1.0, &vector(2.0))],
+    ] {
+        assert!(matches!(
+            s.replace_embeddings(a, MODEL, &windows),
+            Err(StoreError::Invalid(_))
+        ));
+    }
+    // Nothing was written: the old windows are intact.
+    assert_eq!(s.embedding_windows(a, MODEL).unwrap().len(), 2);
+}
+
+#[test]
+fn record_track_report_names_the_replaced_audio() {
+    let s = store();
+    let v = volume(&s, "g1");
+    let r = root(&s, v, "R");
+    let g1 = s.begin_generation().unwrap();
+    let spec = |crc32| AudioSpec {
+        size: 5,
+        crc32,
+        ..AudioSpec::default()
+    };
+    let first = s
+        .record_track_report(&spec(1), r, &loose("a.wav"), 5, 1, g1)
+        .unwrap();
+    assert_eq!(first.replaced_audio, None);
+    let same = s
+        .record_track_report(&spec(1), r, &loose("a.wav"), 5, 1, g1)
+        .unwrap();
+    assert_eq!(same.replaced_audio, None);
+    let changed = s
+        .record_track_report(&spec(2), r, &loose("a.wav"), 5, 2, g1)
+        .unwrap();
+    assert_eq!(changed.location_id, first.location_id);
+    assert_eq!(changed.replaced_audio, Some(first.audio_id));
+}
+
+#[test]
+fn container_needs_embeddings_looks_at_embedded_members_inside() {
+    let s = store();
+    let v = volume(&s, "g1");
+    let r = root(&s, v, "R");
+    let g1 = s.begin_generation().unwrap();
+    let outer = zip(&s, r, "o.zip", g1);
+    let inner = s
+        .ensure_container(
+            r,
+            &ContainerSource::Inner {
+                parent: outer,
+                entry_path: "i.zip".into(),
+            },
+            g1,
+        )
+        .unwrap()
+        .id;
+    let main = audio(&s, 1, 1);
+    let version = audio(&s, 2, 2);
+    s.upsert_location(main, r, &entry(inner, "S Main.wav"), 1, 1, g1)
+        .unwrap();
+    s.upsert_location(version, r, &entry(outer, "S Cut 30.wav"), 2, 1, g1)
+        .unwrap();
+    assert!(!s.container_needs_embeddings(outer, MODEL).unwrap());
+    s.upsert_group(&song(main, &[version])).unwrap();
+    assert!(s.container_needs_embeddings(outer, MODEL).unwrap());
+    assert!(s.container_needs_embeddings(inner, MODEL).unwrap());
+    embed(&s, main, 1.0);
+    assert!(!s.container_needs_embeddings(outer, MODEL).unwrap());
+    assert!(s.container_needs_embeddings(outer, "other-model").unwrap());
+}
+
+#[test]
+fn zip_scan_errors_survive_loose_clearing_and_go_with_their_zip() {
+    let s = store();
+    let v = volume(&s, "g1");
+    let r = root(&s, v, "R");
+    let g1 = s.begin_generation().unwrap();
+    let z = zip(&s, r, "p.zip", g1);
+    s.add_scan_error(r, "a.wav", "corrupt", 1).unwrap();
+    s.add_scan_error_in(r, Some(z), "p.zip > b.wav", "encrypted", 1)
+        .unwrap();
+    assert_eq!(s.clear_loose_scan_errors(r).unwrap(), 1);
+    let left = s.list_scan_errors(r).unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].container_id, Some(z));
+    s.remove_container(z).unwrap();
+    assert!(s.list_scan_errors(r).unwrap().is_empty());
+    let z2 = zip(&s, r, "q.zip", g1);
+    s.add_scan_error_in(r, Some(z2), "q.zip", "bad", 1).unwrap();
+    assert_eq!(s.clear_container_scan_errors(z2).unwrap(), 1);
 }

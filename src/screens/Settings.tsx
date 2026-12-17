@@ -243,7 +243,7 @@ function TokenSection() {
           />
         </div>
         <Button type="submit" disabled={token.trim() === ""}>
-          Save token
+          {access ? "Save and retry" : "Save token"}
         </Button>
         {tokenSet && (
           <Button variant="danger" onClick={() => void clearToken()}>
@@ -266,16 +266,24 @@ function TokenSection() {
 
 function AboutSection() {
   const openNotices = useAppStore((s) => s.openNotices);
+  const openLogsFolder = useAppStore((s) => s.openLogsFolder);
   return (
     <Section caption="About">
       <span className="font-medium">VibeCheck {__APP_VERSION__}</span>
-      <div>
+      <div className="flex flex-wrap gap-2">
         <Button variant="ghost" onClick={() => void openNotices()}>
           <FileText aria-hidden size={14} strokeWidth={1.75} />
           Third-party notices
         </Button>
+        <Button variant="ghost" onClick={() => void openLogsFolder()}>
+          <FolderOpen aria-hidden size={14} strokeWidth={1.75} />
+          Open logs folder
+        </Button>
       </div>
-      <span className={HELP}>Licences of the open-source components and Microsoft runtimes VibeCheck ships with.</span>
+      <span className={HELP}>
+        Licences of the open-source components and Microsoft runtimes VibeCheck ships with. The logs folder holds the
+        diagnostic log; attach it when reporting a problem. It never contains your audio or your token.
+      </span>
     </Section>
   );
 }

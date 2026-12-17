@@ -72,7 +72,9 @@ export function LibraryPrompts() {
       onClose={closePrompt}
       actions={
         <>
-          <Button onClick={closePrompt}>Cancel</Button>
+          <Button data-initial-focus onClick={closePrompt}>
+            Cancel
+          </Button>
           <Button variant="danger" onClick={() => void removeRoot(prompt.rootId)}>
             Remove
           </Button>

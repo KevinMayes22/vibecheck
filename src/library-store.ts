@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { commands, events } from "./bindings";
-import type { MissingRootDto, RebindProposalDto, RootDto, ScanErrorDto, ScanFinishedDto, ScanQueueDto } from "./bindings";
+import type { MissingRootDto, RebindProposalDto, RootDto, ScanErrorDto, ScanFinishedDto, ScanProgressDto, ScanQueueDto } from "./bindings";
 import { useSearchStore } from "./search-store";
 import { describe } from "./store";
 
@@ -18,6 +18,8 @@ export interface Notice {
   id: number;
   tone: "info" | "error";
   text: string;
+  /** The root it is about: a later successful scan of that root clears it. */
+  rootId?: number;
 }
 
 interface LibraryState {
@@ -25,8 +27,10 @@ interface LibraryState {
   queue: ScanQueueDto | null;
   /** How the latest scan of each root ended (this session). */
   results: Record<number, ScanFinishedDto>;
-  /** Recorded scan errors per root. */
+  /** Recorded scan errors per root (the backend counts them with the roots). */
   errorCounts: Record<number, number>;
+  /** How fast the running scan indexes, in tracks a minute; null until it has run long enough to say. */
+  speed: number | null;
   notices: Notice[];
   /** A question raised by this window's own action (add a folder, remove a root). */
   prompt: Prompt | null;
@@ -81,9 +85,23 @@ export function actionError(error: unknown): string {
 
 let nextNotice = 1;
 
+/** Where the running scan's speed is measured from. */
+let pace: { rootId: number; at: number; embedded: number } | null = null;
+/** Speed is only said once a scan has run this long and indexed something: before that it would be noise. */
+const SPEED_AFTER_MS = 15_000;
+
+/** Tracks a minute indexed since the scan's first report; null while there is too little to measure. */
+function nextSpeed(p: ScanProgressDto): number | null {
+  const now = Date.now();
+  if (!pace || pace.rootId !== p.root_id || p.embedded < pace.embedded) pace = { rootId: p.root_id, at: now, embedded: p.embedded };
+  const elapsed = now - pace.at;
+  const done = p.embedded - pace.embedded;
+  return elapsed >= SPEED_AFTER_MS && done > 0 ? Math.round((done / elapsed) * 60_000) : null;
+}
+
 export const useLibraryStore = create<LibraryState>((set, get) => {
-  const notify = (text: string, tone: Notice["tone"] = "info") =>
-    set((s) => ({ notices: [...s.notices.filter((n) => n.text !== text), { id: nextNotice++, tone, text }].slice(-3) }));
+  const notify = (text: string, tone: Notice["tone"] = "info", rootId?: number) =>
+    set((s) => ({ notices: [...s.notices.filter((n) => n.text !== text), { id: nextNotice++, tone, text, rootId }].slice(-3) }));
 
   const loadErrors = async (rootId: number | null) => {
     if (rootId === null) return set({ errors: [] });
@@ -97,17 +115,17 @@ export const useLibraryStore = create<LibraryState>((set, get) => {
   const refresh = async () => {
     try {
       const [roots, queue] = await Promise.all([commands.rootsList(), commands.scanQueue()]);
-      const counts = await Promise.all(roots.map(async (r) => [r.id, (await commands.scanErrorsList(r.id)).length] as const));
+      const errorCounts = Object.fromEntries(roots.map((r) => [r.id, r.error_count]));
       set((s) => ({
         roots,
         queue,
-        errorCounts: Object.fromEntries(counts),
+        errorCounts,
         // A prompt about a root that is gone has nothing left to ask.
         prompt: s.prompt && "rootId" in s.prompt && s.prompt.rootId !== null && !roots.some((r) => r.id === s.prompt?.rootId) ? null : s.prompt,
       }));
       if (get().errorsOpen) {
         const open = get().errorsRoot;
-        await loadErrors(open !== null && roots.some((r) => r.id === open) ? open : (roots.find((r) => (Object.fromEntries(counts)[r.id] ?? 0) > 0)?.id ?? null));
+        await loadErrors(open !== null && roots.some((r) => r.id === open) ? open : (roots.find((r) => (errorCounts[r.id] ?? 0) > 0)?.id ?? null));
       }
     } catch (error) {
       notify(describe(error), "error");
@@ -127,6 +145,7 @@ export const useLibraryStore = create<LibraryState>((set, get) => {
     queue: null,
     results: {},
     errorCounts: {},
+    speed: null,
     notices: [],
     prompt: null,
     dismissed: [],
@@ -139,15 +158,23 @@ export const useLibraryStore = create<LibraryState>((set, get) => {
       const searchRefresh = () => useSearchStore.getState().libraryChanged();
       const unlisten = await Promise.all([
         events.scanQueue.listen((e) => set({ queue: e.payload.queue })),
-        events.scanProgress.listen((e) =>
+        events.scanProgress.listen((e) => {
+          const p = e.payload.progress;
           set((s) => ({
-            queue: s.queue ? { ...s.queue, progress: e.payload.progress } : { running: e.payload.progress.root_id, pending: [], awaiting_confirmation: [], progress: e.payload.progress },
-          })),
-        ),
+            speed: nextSpeed(p),
+            queue: s.queue ? { ...s.queue, progress: p } : { running: p.root_id, pending: [], awaiting_confirmation: [], progress: p },
+          }));
+        }),
         events.scanFinished.listen((e) => {
           const result = e.payload.result;
-          set((s) => ({ results: { ...s.results, [result.root_id]: result } }));
-          if (result.outcome.kind === "failed") notify(`Scan failed: ${result.outcome.error}`, "error");
+          pace = null;
+          set((s) => ({
+            speed: null,
+            results: { ...s.results, [result.root_id]: result },
+            // A scan that now works makes the old "could not scan" message about the same folder stale.
+            notices: result.outcome.kind === "completed" ? s.notices.filter((n) => n.rootId !== result.root_id) : s.notices,
+          }));
+          if (result.outcome.kind === "failed") notify(`Scan failed: ${result.outcome.error}`, "error", result.root_id);
         }),
         events.libraryChanged.listen(() => void refresh()),
         events.rootOnline.listen(() => {

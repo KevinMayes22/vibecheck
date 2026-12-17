@@ -94,8 +94,8 @@ impl Core {
                     root_id: root_id.0,
                     path: path_string(&path),
                 }));
-                // A drive that missed a model re-index (or a rules re-plan) catches up now (VC-21).
-                self.resume_index_work();
+                // A drive that missed a model re-index (or a rules re-plan) catches up with the reconnect re-scan above:
+                // it is gated by the settle time, the cooldown and the settings, like every automatic scan.
                 self.emit_update();
             }
             RootEvent::RootOffline {
@@ -192,9 +192,11 @@ impl Core {
             .iter()
             .map(|status| {
                 let track_count = store.count_locations(status.root.id)?;
+                let error_count = store.count_scan_errors(status.root.id)?;
                 Ok(root_dto(
                     status,
                     u32::try_from(track_count).unwrap_or(u32::MAX),
+                    u32::try_from(error_count).unwrap_or(u32::MAX),
                 ))
             })
             .collect()
@@ -411,10 +413,15 @@ impl Core {
     }
 
     /// The shortlist, most recently starred first. Rows on a disconnected drive are flagged `online: false` but kept.
+    /// Each entry carries its members (so the row can list versions or takes) and, when a search has run, the best
+    /// window of the audio it plays against that search's query.
     pub fn shortlist_list(&self) -> Result<Vec<ShortlistEntryDto>, AppError> {
         let available = self.available_root_ids();
         let roots = read(&self.roots);
         let store = lock(&self.store);
+        let latest_query = lock(&self.recent)
+            .back()
+            .map(|r| (r.query.clone(), r.model.clone()));
         let mut entries = Vec::new();
         for (group_id, starred_at) in store.list_starred()? {
             let Some(group) = store.get_group(group_id)? else {
@@ -427,15 +434,12 @@ impl Core {
                 .or_else(|| group.members.iter().find(|m| m.embedded))
                 .or_else(|| group.members.first());
             let Some(member) = member else { continue };
-            let facts = store.audio_facts(&[member.audio_id])?.pop();
-            let online = facts
-                .as_ref()
-                .is_some_and(|f| f.roots.iter().any(|r| available.contains(r)));
+            let ids: Vec<_> = group.members.iter().map(|m| m.audio_id).collect();
+            let all_facts = store.audio_facts(&ids)?;
+            let facts = all_facts.iter().find(|f| f.id == member.audio_id);
             // The drive to name in "Connect {drive} to play", as search rows get it.
-            let volume_label = if online {
-                None
-            } else {
-                facts.as_ref().and_then(|f| {
+            let drive_of = |facts: Option<&vc_core::store::AudioFacts>| {
+                facts.and_then(|f| {
                     f.roots.iter().find_map(|root| {
                         roots
                             .statuses
@@ -445,22 +449,65 @@ impl Core {
                     })
                 })
             };
+            let is_online = |facts: Option<&vc_core::store::AudioFacts>| {
+                facts.is_some_and(|f| f.roots.iter().any(|r| available.contains(r)))
+            };
+            let online = is_online(facts);
+            let group_type: crate::dto::GroupTypeDto = group.group_type.into();
+            let members = group
+                .members
+                .iter()
+                .map(|m| {
+                    let member_facts = all_facts.iter().find(|f| f.id == m.audio_id);
+                    let member_online = is_online(member_facts);
+                    crate::dto::RowMemberDto {
+                        audio_id: m.audio_id.0,
+                        label: m.label.clone(),
+                        duration_sec: member_facts.and_then(|f| f.duration_sec),
+                        embedded: m.embedded,
+                        online: member_online,
+                        is_best: m.audio_id == member.audio_id,
+                        cosine: None,
+                        role: crate::dto::MemberRoleDto::from_parts(
+                            group_type, m.embedded, &m.label,
+                        ),
+                        volume_label: if member_online {
+                            None
+                        } else {
+                            drive_of(member_facts)
+                        },
+                    }
+                })
+                .collect();
+            let best_start_sec = latest_query.as_ref().and_then(|(query, model)| {
+                let index = self.index.read();
+                if !self.index_loaded.load(Ordering::SeqCst) || index.ensure_model(model).is_err() {
+                    return None;
+                }
+                let windows = index.window_scores(member.audio_id, query, None)?;
+                crate::dto::WindowStripDto::new(
+                    windows.into_iter().map(Into::into).collect(),
+                    false,
+                )
+                .best_start_sec
+            });
             entries.push(ShortlistEntryDto {
                 group_id: group.id.0,
-                group_type: group.group_type.into(),
+                group_type,
                 name: group.name,
                 pack: group.pack,
                 kind: group.kind.into(),
                 audio_id: member.audio_id.0,
                 label: member.label.clone(),
-                duration_sec: facts.as_ref().and_then(|f| f.duration_sec),
-                title: facts.as_ref().and_then(|f| f.title.clone()),
-                artist: facts.as_ref().and_then(|f| f.artist.clone()),
-                album: facts.as_ref().and_then(|f| f.album.clone()),
-                bpm: facts.as_ref().and_then(|f| f.bpm),
+                duration_sec: facts.and_then(|f| f.duration_sec),
+                title: facts.and_then(|f| f.title.clone()),
+                artist: facts.and_then(|f| f.artist.clone()),
+                album: facts.and_then(|f| f.album.clone()),
+                bpm: facts.and_then(|f| f.bpm),
                 online,
-                volume_label,
-                member_count: u32::try_from(group.members.len()).unwrap_or(u32::MAX),
+                volume_label: if online { None } else { drive_of(facts) },
+                members,
+                best_start_sec,
                 starred_at,
             });
         }
@@ -492,7 +539,7 @@ fn root_name(path: &str) -> String {
         .map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned())
 }
 
-fn root_dto(status: &RootStatus, track_count: u32) -> RootDto {
+fn root_dto(status: &RootStatus, track_count: u32, error_count: u32) -> RootDto {
     let (state, current_path, error, rebind) = match &status.state {
         RootState::Online { path } => (RootStateDto::Online, Some(path_string(path)), None, None),
         RootState::Unconfirmed { path, rebind } => (
@@ -523,5 +570,6 @@ fn root_dto(status: &RootStatus, track_count: u32) -> RootDto {
         rebind,
         last_scanned_at: status.root.last_scanned_at,
         track_count,
+        error_count,
     }
 }

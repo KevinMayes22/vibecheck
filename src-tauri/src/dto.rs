@@ -660,6 +660,8 @@ pub struct RootDto {
     pub last_scanned_at: Option<i64>,
     /// Files and archive entries recorded under the root.
     pub track_count: u32,
+    /// Per-file errors recorded for the root (the list is `scan_errors_list`).
+    pub error_count: u32,
 }
 
 /// What to do when the folder is on a drive that looks like a stored one.
@@ -886,12 +888,17 @@ impl MemberRoleDto {
     /// The role of `member` in a group of `group_type`. Song versions are the members that are not embedded; those
     /// named `Cut N` are loops of Main.
     pub(crate) fn of(group_type: GroupTypeDto, member: &RowMember) -> Self {
+        Self::from_parts(group_type, member.embedded, &member.label)
+    }
+
+    /// [`MemberRoleDto::of`] from what a stored group member says.
+    pub(crate) fn from_parts(group_type: GroupTypeDto, embedded: bool, label: &str) -> Self {
         match group_type {
             GroupTypeDto::Takes => Self::Take,
             GroupTypeDto::Single => Self::Main,
-            GroupTypeDto::Song if member.embedded => Self::Main,
+            GroupTypeDto::Song if embedded => Self::Main,
             GroupTypeDto::Song => {
-                let label = member.label.trim_start();
+                let label = label.trim_start();
                 let is_cut = label
                     .get(..3)
                     .is_some_and(|w| w.eq_ignore_ascii_case("cut"))
@@ -1131,8 +1138,12 @@ pub struct ShortlistEntryDto {
     pub online: bool,
     /// The drive to name in "Connect {volume_label} to play", set when the entry is not online.
     pub volume_label: Option<String>,
-    /// Members of the group.
-    pub member_count: u32,
+    /// Members of the group, in order: a song's Main and versions, a take group's takes (no match data: `cosine` is
+    /// unset and `is_best` marks the member `audio_id` plays).
+    pub members: Vec<RowMemberDto>,
+    /// Where to start playing `audio_id`: the best window against the latest search, when there is one and the audio
+    /// has vectors (`None` plays from the start).
+    pub best_start_sec: Option<f32>,
     /// When it was starred (unix seconds).
     pub starred_at: i64,
 }

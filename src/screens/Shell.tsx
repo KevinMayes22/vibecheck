@@ -6,6 +6,7 @@ import { PlayerBar } from "../player/PlayerBar";
 import { SearchPane } from "../search/SearchPane";
 import { useSearchStore } from "../search-store";
 import { Wordmark } from "../components/Wordmark";
+import { DeviceNotice, EngineBanner, IndexingBanner } from "./Banners";
 import { UpdateBanner } from "./UpdateBanner";
 import { formatApproxMb, percent } from "../format";
 import { defaultModel, useAppStore } from "../store";
@@ -107,7 +108,11 @@ export function ModelBanner() {
   return (
     <button
       type="button"
-      onClick={() => void download(model.id)}
+      onClick={() => {
+        // Only this banner takes the user to Setup: it is where the download is shown. Elsewhere it stays put.
+        goto("setup");
+        void download(model.id);
+      }}
       className="flex min-h-10 w-full cursor-pointer items-center gap-2.5 border-b border-rule bg-oxide-900 px-5 text-left text-meta text-bone-300 hover:bg-oxide-850"
     >
       <CircleAlert aria-hidden size={16} strokeWidth={1.75} className="text-leader-red" />
@@ -126,7 +131,10 @@ export function Workspace() {
   return (
     <Shell current="workspace">
       <ModelBanner />
+      <EngineBanner />
+      <DeviceNotice />
       <UpdateBanner />
+      <IndexingBanner />
       <SearchPane />
     </Shell>
   );

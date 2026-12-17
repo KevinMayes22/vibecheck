@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { LoaderCircle } from "lucide-react";
 import { Toaster } from "./components/Toaster";
 import { LibraryPrompts } from "./library/Prompts";
 import { ScanErrorsDrawer } from "./library/ScanErrorsDrawer";
@@ -29,11 +30,13 @@ export function App() {
   // Row intents, "Preparing pack…" progress and the player's keys live as long as the app does.
   useEffect(() => connectPlayer(), []);
 
-  // The sidebar's "Shortlist (N)" needs the count before the shortlist view is opened.
+  // The sidebar's "Shortlist (N)" needs the count before the shortlist view is opened, but Setup has no sidebar (and
+  // nothing to list before a library exists): load it when the app enters the workspace.
   const refreshShortlist = useSearchStore((s) => s.refreshShortlist);
+  const inWorkspace = view !== null && view !== "setup";
   useEffect(() => {
-    void refreshShortlist();
-  }, [refreshShortlist]);
+    if (inWorkspace) void refreshShortlist();
+  }, [inWorkspace, refreshShortlist]);
 
   return (
     <>
@@ -56,6 +59,11 @@ function screen(view: ReturnType<typeof useAppStore.getState>["view"]) {
     case "shortlist":
       return <Shortlist />;
     default:
-      return <main className="grid h-screen place-content-center text-bone-500">Loading…</main>;
+      return (
+        <main role="status" className="grid h-screen place-content-center justify-items-center gap-2 text-bone-500">
+          <LoaderCircle aria-hidden size={20} strokeWidth={1.75} className="animate-spin text-leader-amber" />
+          Loading…
+        </main>
+      );
   }
 }

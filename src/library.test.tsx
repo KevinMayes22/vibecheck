@@ -31,6 +31,7 @@ function root(over: Partial<RootDto> & { id: number; name: string }): RootDto {
     rebind: null,
     last_scanned_at: 1,
     track_count: 4812,
+    error_count: 0,
     ...over,
   };
 }
@@ -197,7 +198,7 @@ describe("scan progress", () => {
     expect(within(panel).getByText("Gothic Horror Vol. 2.zip > Hollow Chapel Main.wav")).toBeTruthy();
     expect(within(panel).getByText("Queued next: Music")).toBeTruthy();
     const row = screen.getByRole("list", { name: "Library folders" }).querySelector("[data-root='1']") as HTMLElement;
-    expect(within(row).getByText(/Scanning · E:\\Ovani Music/)).toBeTruthy();
+    expect(within(row).getByText(/Scanning · Expansion Drive \(E:\) · E:\\Ovani Music/)).toBeTruthy();
     expect(within(row).getByRole("progressbar").getAttribute("aria-valuenow")).toBe("39");
     expect(within(row).getByText("390 / 1,000")).toBeTruthy();
     expect(within(screen.getByRole("list", { name: "Library folders" }).querySelector("[data-root='3']") as HTMLElement).getByText("queued")).toBeTruthy();
@@ -268,7 +269,7 @@ describe("scan errors", () => {
           : [],
       ),
     );
-    await boot();
+    await boot([root({ id: 1, name: "Ovani Music", error_count: 2 }), sfx, music]);
     const entry = await screen.findByRole("button", { name: /Scan errors/ });
     expect(entry.textContent).toContain("2");
     fireEvent.click(entry);

@@ -27,6 +27,7 @@ export function mockBindings() {
     openModelPage: vi.fn(() => Promise.resolve(null)),
     openModelsFolder: vi.fn(() => Promise.resolve(null)),
     openNotices: vi.fn(() => Promise.resolve(null)),
+    openLogsFolder: vi.fn(() => Promise.resolve(null)),
     search: vi.fn(),
     moreLikeThis: vi.fn(),
     star: vi.fn((_group: number): Promise<unknown> => Promise.resolve(null)),

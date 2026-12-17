@@ -4,8 +4,9 @@
 //!   `available` with its size; "Update" ([`Core::model_update_start`], the consent) makes it the target and
 //!   downloads it; "Later" hides the prompt for the session.
 //! * **Re-index:** once the target is downloaded, scans embed with it ([`Core::scan_model_id`]); the online roots
-//!   that are not done are queued ([`Core::resume_index_work`]) at startup, after the download, after every completed
-//!   scan and when a drive reconnects. Search keeps the active model's text encoder and vectors meanwhile. A root
+//!   that are not done are queued ([`Core::resume_index_work`]) at startup, after the download and after every
+//!   completed scan; a drive that reconnects is re-scanned through the settle / cooldown gate.
+//!   Without the auto-rescan setting this only runs for an accepted update. Search keeps the active model's text encoder and vectors meanwhile. A root
 //!   the user cancelled is left alone until scanned by hand.
 //! * **Swap:** when every root is done (or, by "switch now", every online one) [`Core::swap_model`] loads the new
 //!   text encoder, then under the index updater loads the new model's index, commits the swap to the store and
@@ -20,6 +21,7 @@ use std::sync::atomic::Ordering;
 
 use vc_core::audio::WindowConfig;
 use vc_core::reindex::IndexStatus;
+use vc_core::scan::Enqueued;
 use vc_core::store::RootId;
 
 use super::{Core, lock, read, spawn_named, write};
@@ -27,6 +29,9 @@ use crate::dto::{ActiveDeviceDto, AppError, EnginePhase, ModelUpdateDto, ModelUp
 use crate::events::{
     AppEvent, LibraryChange, LibraryChanged, ModelStatusChanged, ModelUpdateChanged,
 };
+
+/// `meta` key naming the old model whose files a swap left to delete (cleared once they are gone).
+const PENDING_CLEANUP_KEY: &str = "model_files_pending_cleanup";
 
 impl Core {
     fn model_ready(&self, id: &str) -> bool {
@@ -63,10 +68,26 @@ impl Core {
         Ok((status, target_ready))
     }
 
+    /// Whether background index work (re-plan, re-index, catching up a reconnected drive) may queue scans on its own:
+    /// the auto-rescan setting is on, or the user accepted a model update (that click is the consent to re-index).
+    /// With both off nothing is queued without a click, so an upgraded library waits for its first manual scan.
+    pub(crate) fn background_index_work_allowed(&self) -> bool {
+        self.settings().auto_rescan
+            || self
+                .side_store()
+                .ok()
+                .and_then(|s| s.target_model().ok().flatten())
+                .is_some()
+    }
+
     /// Queues the scans background work needs: re-index to the downloaded target, re-plan roots grouped with older
-    /// rules, re-index a reconnected drive after a swap. Skips roots the user cancelled and does nothing without an
-    /// installed scan model.
+    /// rules. Skips roots the user cancelled, roots being removed, and does nothing without an installed scan model
+    /// or when [`Core::background_index_work_allowed`] says no. A drive that comes back is not handled here: its
+    /// re-scan goes through the settle time and cooldown (`schedule_reconnect_rescan`).
     pub(crate) fn resume_index_work(&self) {
+        if !self.background_index_work_allowed() {
+            return;
+        }
         let status = match self.index_status() {
             Ok((status, _)) => status,
             Err(e) => {
@@ -83,10 +104,10 @@ impl Core {
         if roots.is_empty() || self.check_scan_model().is_err() {
             return;
         }
-        let Ok(queue) = self.queue() else { return };
+        // The one queueing path: it refuses a root that is being removed or merged.
         let queued = roots
             .iter()
-            .filter(|r| queue.enqueue(**r) == vc_core::scan::Enqueued::Queued)
+            .filter(|r| self.enqueue_scan(**r).is_ok_and(|e| e == Enqueued::Queued))
             .count();
         if queued > 0 {
             tracing::info!(queued, model = %status.scan_model, "queued re-index / re-plan scans");
@@ -179,11 +200,19 @@ impl Core {
             self.index
                 .reload_with(&side, &target.id, WindowConfig::default(), || {
                     let old = side.swap_active_model(&target)?;
+                    // In the same step as the commit: a scan starting from here on embeds with the new model, not
+                    // the old one the in-memory copy still named.
+                    *write(&self.active) = target.clone();
+                    // The old files are deleted in the background; if that fails the next start retries.
+                    if let Some(old) = old.as_ref().filter(|m| m.id != target.id)
+                        && let Err(e) = side.set_meta(PENDING_CLEANUP_KEY, &old.id)
+                    {
+                        tracing::warn!(error = %e, "cannot note the old model's files for cleanup");
+                    }
                     Ok((old, lock(&self.engine)))
                 })?;
         engine.text = Some(encoder);
         target.id.clone_into(&mut engine.text_model);
-        *write(&self.active) = target.clone();
         drop(engine);
         self.index_loaded.store(true, Ordering::SeqCst);
         // Earlier queries were embedded by the old model.
@@ -223,19 +252,60 @@ impl Core {
     pub(crate) fn cleanup_after_swap(&self, old: Option<String>) {
         self.purge_stale_vectors();
         let Some(old) = old else { return };
-        if self.models.manifest().model(&old).is_err() {
+        self.delete_old_model_files(&old);
+    }
+
+    /// Startup: a swap whose file cleanup did not finish (the files were open, the app closed) is retried. Only the
+    /// model a swap noted is ever deleted, never one the user downloaded by hand.
+    pub(crate) fn retry_model_cleanup(&self) {
+        let Some(old) = self
+            .side_store()
+            .ok()
+            .and_then(|s| s.get_meta(PENDING_CLEANUP_KEY).ok().flatten())
+            .filter(|id| !id.is_empty())
+        else {
+            return;
+        };
+        let keep = self.active_model_id() == old
+            || self
+                .side_store()
+                .ok()
+                .and_then(|s| s.target_model().ok().flatten())
+                .is_some_and(|t| t.id == old);
+        if keep {
+            // Became the active model or the accepted update again: nothing to delete any more.
+            self.clear_pending_cleanup();
             return;
         }
-        match self.models.delete_model(&old) {
-            Ok(()) => tracing::info!(model = %old, "deleted the old model's files"),
+        self.delete_old_model_files(&old);
+    }
+
+    fn delete_old_model_files(&self, old: &str) {
+        if self.models.manifest().model(old).is_err() {
+            self.clear_pending_cleanup();
+            return;
+        }
+        match self.models.delete_model(old) {
+            Ok(()) => {
+                tracing::info!(model = %old, "deleted the old model's files");
+                self.clear_pending_cleanup();
+            }
             Err(e) => {
-                tracing::warn!(model = %old, error = %e, "cannot delete the old model's files")
+                tracing::warn!(model = %old, error = %e, "cannot delete the old model's files; will retry at the next start")
             }
         }
-        if let Ok(status) = self.models.status(&old) {
+        if let Ok(status) = self.models.status(old) {
             self.emit(AppEvent::ModelStatus(ModelStatusChanged {
                 status: status.into(),
             }));
+        }
+    }
+
+    fn clear_pending_cleanup(&self) {
+        if let Ok(side) = self.side_store()
+            && let Err(e) = side.set_meta(PENDING_CLEANUP_KEY, "")
+        {
+            tracing::warn!(error = %e, "cannot clear the model cleanup note");
         }
     }
 

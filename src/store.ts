@@ -49,6 +49,8 @@ interface AppState {
   importOutcome: ImportOutcomeDto | null;
   /** The model update prompt and its progress (VC-21), as the backend reports it. */
   update: ModelUpdateDto | null;
+  /** The "running on the CPU" notice was closed (this session). */
+  deviceNoticeDismissed: boolean;
   error: string | null;
   /** Reads the backend state once and keeps mirroring its events. Returns the unsubscribe function. */
   connect: () => Promise<() => void>;
@@ -61,12 +63,14 @@ interface AppState {
   saveToken: (token: string) => Promise<void>;
   clearToken: () => Promise<void>;
   dismissAccess: () => void;
+  dismissDeviceNotice: () => void;
   setDevice: (device: DeviceSetting) => Promise<void>;
   /** Saves new settings; the backend sanitizes them and the stored result is mirrored back. */
   saveSettings: (settings: Settings) => Promise<void>;
   openModelPage: (modelId: string) => Promise<void>;
   openModelsFolder: () => Promise<void>;
   openNotices: () => Promise<void>;
+  openLogsFolder: () => Promise<void>;
   /** "Update" / "Resume": the backend downloads the new model, then re-indexes in the background. */
   startUpdate: () => Promise<void>;
   /** "Later": the backend hides the prompt for this session. */
@@ -159,6 +163,7 @@ export const useAppStore = create<AppState>((set, get) => {
     access: null,
     importOutcome: null,
     update: null,
+    deviceNoticeDismissed: false,
     error: null,
 
     connect: async () => {
@@ -197,7 +202,6 @@ export const useAppStore = create<AppState>((set, get) => {
     goto: (view) => set({ view }),
 
     download: async (modelId) => {
-      set({ view: "setup" });
       await run(modelId, "download", () => commands.modelDownload(modelId));
     },
 
@@ -257,6 +261,7 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     dismissAccess: () => set({ access: null }),
+    dismissDeviceNotice: () => set({ deviceNoticeDismissed: true }),
 
     setDevice: async (device) => {
       try {
@@ -285,6 +290,14 @@ export const useAppStore = create<AppState>((set, get) => {
     openNotices: async () => {
       try {
         await commands.openNotices();
+      } catch (error) {
+        set({ error: describe(error) });
+      }
+    },
+
+    openLogsFolder: async () => {
+      try {
+        await commands.openLogsFolder();
       } catch (error) {
         set({ error: describe(error) });
       }

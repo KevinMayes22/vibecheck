@@ -177,6 +177,16 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// How many errors a root has recorded.
+    pub fn count_scan_errors(&self, root_id: RootId) -> Result<u64> {
+        let count: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM scan_errors WHERE root_id = ?1",
+            params![root_id],
+            |row| row.get(0),
+        )?;
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
+
     /// Clear a root's errors (typically at the start of its next scan).
     pub fn clear_scan_errors(&self, root_id: RootId) -> Result<usize> {
         Ok(self.conn().execute(

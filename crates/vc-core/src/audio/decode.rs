@@ -41,6 +41,26 @@ impl DecodedAudio {
     }
 }
 
+/// Decoded audio at its native rate and channel count, interleaved.
+#[derive(Debug, Clone)]
+pub struct DecodedPcm {
+    /// Native sample rate in Hz.
+    pub sample_rate: u32,
+    /// Channel count.
+    pub channels: u16,
+    /// Interleaved samples (`frames * channels`), non-finite values replaced by 0.
+    pub interleaved: Vec<f32>,
+    /// Packets that failed to decode and were skipped.
+    pub skipped_packets: u32,
+}
+
+impl DecodedPcm {
+    /// Number of frames (samples per channel).
+    pub fn frames(&self) -> usize {
+        self.interleaved.len() / usize::from(self.channels.max(1))
+    }
+}
+
 /// Hard ceiling on decoded mono samples, independent of the native rate: one hour at 48 kHz (~690 MB of `f32`).
 pub const MAX_DECODED_SAMPLES: usize = 3600 * 48_000;
 
@@ -60,13 +80,40 @@ pub fn decode_bytes(
     if bytes.is_empty() {
         return Err(AudioError::Empty);
     }
-    match catch_unwind(|| decode_inner(bytes, ext_hint, max_duration_secs)) {
-        Ok(r) => r,
-        Err(payload) => Err(AudioError::Corrupt(format!(
-            "decoder panicked: {}",
-            panic_message(payload.as_ref())
-        ))),
+    match catch_unwind(|| decode_inner(bytes, ext_hint, max_duration_secs, false)) {
+        Ok(r) => r.map(|(audio, _)| audio),
+        Err(payload) => Err(panicked(payload.as_ref())),
     }
+}
+
+/// Like [`decode_bytes`], but keeps every channel at the native rate (for transcoding a file the player cannot read).
+/// The same limits apply; `max_duration_secs` bounds the frames, so memory is at most that times the channel count.
+pub fn decode_pcm_bytes(
+    bytes: &[u8],
+    ext_hint: Option<&str>,
+    max_duration_secs: f64,
+) -> Result<DecodedPcm, AudioError> {
+    if !max_duration_secs.is_finite() || max_duration_secs <= 0.0 {
+        return Err(AudioError::InvalidConfig(
+            "max_duration_secs must be finite and > 0".into(),
+        ));
+    }
+    if bytes.is_empty() {
+        return Err(AudioError::Empty);
+    }
+    match catch_unwind(|| decode_inner(bytes, ext_hint, max_duration_secs, true)) {
+        Ok(r) => r.map(|(audio, interleaved)| DecodedPcm {
+            sample_rate: audio.sample_rate,
+            channels: audio.channels,
+            interleaved,
+            skipped_packets: audio.skipped_packets,
+        }),
+        Err(payload) => Err(panicked(payload.as_ref())),
+    }
+}
+
+fn panicked(payload: &(dyn std::any::Any + Send)) -> AudioError {
+    AudioError::Corrupt(format!("decoder panicked: {}", panic_message(payload)))
 }
 
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
@@ -104,11 +151,14 @@ fn cap_secs(cap: usize, rate: u32) -> f64 {
     cap as f64 / f64::from(rate.max(1))
 }
 
+/// Decodes `bytes`. With `keep_all` the interleaved native-channel samples are returned (and `mono` stays empty);
+/// otherwise only the mono downmix is built.
 fn decode_inner(
     bytes: &[u8],
     ext_hint: Option<&str>,
     max_duration_secs: f64,
-) -> Result<DecodedAudio, AudioError> {
+    keep_all: bool,
+) -> Result<(DecodedAudio, Vec<f32>), AudioError> {
     let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = ext_hint {
@@ -145,15 +195,18 @@ fn decode_inner(
 
     let mut max_samples = usize::MAX;
     let mut mono: Vec<f32> = Vec::new();
+    let mut all: Vec<f32> = Vec::new();
+    let mut frames_done = 0usize;
     if let Some(rate) = params.sample_rate.filter(|&r| r > 0) {
         max_samples = sample_cap(rate, max_duration_secs);
         if let Some(frames) = track.num_frames {
-            mono.reserve(check_declared_frames(
-                frames,
-                rate,
-                max_samples,
-                bytes.len(),
-            )?);
+            let reserve = check_declared_frames(frames, rate, max_samples, bytes.len())?;
+            if keep_all {
+                // A hint only, bounded by the input size.
+                all.reserve(reserve.min(bytes.len()));
+            } else {
+                mono.reserve(reserve);
+            }
         }
     }
     let mut sample_rate: Option<u32> = None;
@@ -176,7 +229,7 @@ fn decode_inner(
                 continue;
             }
             Err(e) => {
-                if mono.is_empty() {
+                if frames_done == 0 {
                     return Err(AudioError::Corrupt(e.to_string()));
                 }
                 break;
@@ -208,8 +261,14 @@ fn decode_inner(
                 }
                 interleaved.clear();
                 buf.copy_to_vec_interleaved(&mut interleaved);
-                if channels == 1 {
+                if keep_all {
+                    // Whole frames only: a short last frame cannot be played.
+                    let whole = interleaved.len() / channels * channels;
+                    all.extend(interleaved[..whole].iter().map(|v| finite(*v)));
+                    frames_done = all.len() / channels;
+                } else if channels == 1 {
                     mono.extend(interleaved.iter().map(|v| finite(*v)));
+                    frames_done = mono.len();
                 } else {
                     let inv = 1.0 / channels as f32;
                     mono.extend(
@@ -217,8 +276,9 @@ fn decode_inner(
                             .chunks_exact(channels)
                             .map(|f| f.iter().map(|v| finite(*v)).sum::<f32>() * inv),
                     );
+                    frames_done = mono.len();
                 }
-                if mono.len() > max_samples {
+                if frames_done > max_samples {
                     return Err(AudioError::TooLong {
                         limit_secs: cap_secs(max_samples, rate),
                     });
@@ -227,7 +287,7 @@ fn decode_inner(
             Err(SymError::DecodeError(_)) | Err(SymError::IoError(_)) => skipped_packets += 1,
             Err(SymError::ResetRequired) => break,
             Err(e) => {
-                if mono.is_empty() {
+                if frames_done == 0 {
                     return Err(AudioError::Corrupt(e.to_string()));
                 }
                 break;
@@ -244,25 +304,35 @@ fn decode_inner(
             AudioError::NoAudio
         });
     };
-    if mono.is_empty() {
+    if frames_done == 0 {
         return Err(AudioError::NoAudio);
     }
     if let Some(trim) = mp4::read_trim(bytes) {
         let (skip, keep) = trim.at_rate(sample_rate);
         // A trim that would leave nothing is bogus metadata: keep the untrimmed audio.
-        if skip < mono.len() {
-            mono.drain(..skip);
-            if let Some(keep) = keep.filter(|&k| k > 0) {
-                mono.truncate(keep);
+        if skip < frames_done {
+            if keep_all {
+                all.drain(..skip * channels);
+                if let Some(keep) = keep.filter(|&k| k > 0) {
+                    all.truncate(keep * channels);
+                }
+            } else {
+                mono.drain(..skip);
+                if let Some(keep) = keep.filter(|&k| k > 0) {
+                    mono.truncate(keep);
+                }
             }
         }
     }
-    Ok(DecodedAudio {
-        sample_rate,
-        channels: channels.min(usize::from(u16::MAX)) as u16,
-        mono,
-        skipped_packets,
-    })
+    Ok((
+        DecodedAudio {
+            sample_rate,
+            channels: channels.min(usize::from(u16::MAX)) as u16,
+            mono,
+            skipped_packets,
+        },
+        all,
+    ))
 }
 
 fn finite(v: f32) -> f32 {

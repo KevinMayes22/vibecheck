@@ -67,6 +67,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::more_like_this,
             commands::window_scores,
             commands::prepare_audio,
+            commands::cancel_prepare,
             commands::reveal_audio,
             commands::extract_audio_to,
             commands::drag_out_prepare,

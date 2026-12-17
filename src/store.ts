@@ -14,7 +14,7 @@ import type {
 import { nextRate } from "./format";
 import type { RateSample } from "./format";
 
-export type View = "setup" | "workspace" | "settings";
+export type View = "setup" | "workspace" | "settings" | "shortlist";
 
 /** The backend refused a download with 401/403: show the terms / token prompt. */
 export interface AccessPrompt {

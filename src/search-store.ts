@@ -1,6 +1,15 @@
 import { create } from "zustand";
 import { commands } from "./bindings";
-import type { FiltersDto, KindFilterDto, PackDto, ResultRowDto, RootDto, SearchResponseDto, TrackKindDto } from "./bindings";
+import type {
+  FiltersDto,
+  KindFilterDto,
+  PackDto,
+  ResultRowDto,
+  RootDto,
+  SearchResponseDto,
+  ShortlistEntryDto,
+  TrackKindDto,
+} from "./bindings";
 import { describe } from "./store";
 import { useToastStore } from "./toast";
 
@@ -45,6 +54,35 @@ export interface PlayerIntent {
 
 export type SearchMode = { type: "vibe" } | { type: "similar"; groupId: number; name: string };
 
+/**
+ * A shortlist entry shown with the results row component. The list carries no members, rank, match or best window,
+ * so a shortlisted row has no versions to expand and plays from the start.
+ */
+export function shortlistRow(e: ShortlistEntryDto): ResultRowDto {
+  return {
+    rank: 0,
+    group_id: e.group_id,
+    group_type: e.group_type,
+    name: e.name,
+    pack: e.pack,
+    kind: e.kind,
+    audio_id: e.audio_id,
+    label: e.label,
+    duration_sec: e.duration_sec,
+    title: e.title,
+    artist: e.artist,
+    album: e.album,
+    bpm: e.bpm,
+    cosine: null,
+    match_percent: null,
+    best_start_sec: null,
+    online: e.online,
+    volume_label: e.volume_label,
+    starred: true,
+    members: [],
+  };
+}
+
 interface SearchState {
   query: string;
   tagText: string;
@@ -65,6 +103,8 @@ interface SearchState {
 
   packs: PackDto[];
   roots: RootDto[];
+  /** The shortlist, most recently starred first (the sidebar count is its length). */
+  shortlist: ShortlistEntryDto[];
 
   /** Audio the player is playing or about to play (null when paused or stopped). The player keeps it true. */
   playing: { audioId: number; groupId: number } | null;
@@ -82,6 +122,9 @@ interface SearchState {
   moreLikeThis: (row: ResultRowDto) => void;
   clearSimilar: () => void;
   refreshLists: () => Promise<void>;
+  refreshShortlist: () => Promise<void>;
+  /** The row for a group: from the current results, else from the shortlist. */
+  rowForGroup: (groupId: number) => ResultRowDto | undefined;
   /** The library changed (scan, pack override, roots): refresh lists and quietly re-run the current search. */
   libraryChanged: () => void;
   toggleExpanded: (groupId: number) => void;
@@ -170,6 +213,15 @@ export const useSearchStore = create<SearchState>((set, get) => {
     }
   }
 
+  const refreshShortlist = async () => {
+    try {
+      const shortlist = await commands.shortlistList();
+      set({ shortlist });
+    } catch (error) {
+      useToastStore.getState().show(describe(error), "error");
+    }
+  };
+
   const emit = (action: PlayerIntent["action"], row: ResultRowDto, audioId: number, startSec: number | null) => {
     set({ intent: { seq: ++intentSeq, action, audioId, groupId: row.group_id, searchId: get().response?.search_id ?? null, startSec } });
   };
@@ -190,6 +242,7 @@ export const useSearchStore = create<SearchState>((set, get) => {
     activeIndex: -1,
     packs: [],
     roots: [],
+    shortlist: [],
     playing: null,
     intent: null,
 
@@ -256,7 +309,18 @@ export const useSearchStore = create<SearchState>((set, get) => {
 
     libraryChanged: () => {
       void get().refreshLists();
+      void refreshShortlist();
       if (hasActiveSearch(get())) schedule(500);
+    },
+
+    refreshShortlist,
+
+    rowForGroup: (groupId) => {
+      const s = get();
+      const row = s.response?.rows.find((r) => r.group_id === groupId);
+      if (row) return row;
+      const entry = s.shortlist.find((e) => e.group_id === groupId);
+      return entry ? shortlistRow(entry) : undefined;
     },
 
     toggleExpanded: (groupId) =>
@@ -300,10 +364,16 @@ export const useSearchStore = create<SearchState>((set, get) => {
             : {},
         );
       setStarred(next);
-      (next ? commands.star(row.group_id) : commands.unstar(row.group_id)).catch((error) => {
-        setStarred(!next);
-        useToastStore.getState().show(describe(error), "error");
-      });
+      // Unstarring drops the entry from the shortlist at once; the refresh then makes the list match the backend.
+      if (!next) set((s) => ({ shortlist: s.shortlist.filter((e) => e.group_id !== row.group_id) }));
+      (next ? commands.star(row.group_id) : commands.unstar(row.group_id)).then(
+        () => void refreshShortlist(),
+        (error) => {
+          setStarred(!next);
+          useToastStore.getState().show(describe(error), "error");
+          void refreshShortlist();
+        },
+      );
     },
 
     overridePack: async (pack, kind) => {

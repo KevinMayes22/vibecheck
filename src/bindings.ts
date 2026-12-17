@@ -81,14 +81,23 @@ export const commands = {
 	search: (request: SearchRequestDto, options?: InvokeOptions) => __TAURI_INVOKE<SearchResponseDto>("search", { request }, options),
 	/** More like this: search by a row's own embedding. */
 	moreLikeThis: (request: MoreLikeThisRequestDto, options?: InvokeOptions) => __TAURI_INVOKE<SearchResponseDto>("more_like_this", { request }, options),
-	/** Match of every stored window of the playing track against the query of `search_id`. */
-	windowScores: (searchId: number, audioId: number, options?: InvokeOptions) => __TAURI_INVOKE<WindowScoreDto[] | null>("window_scores", { searchId, audioId }, options),
+	/**
+	 * The splice strip of the playing track: the match of every stored window against the query of `search_id`, whether
+	 * they are the Main's (`main_audio_id` = the row's own audio, for a version), and the best window's start. `null` =
+	 * no strip (a plain scrubber).
+	 */
+	windowScores: (searchId: number, audioId: number, mainAudioId: number | null, options?: InvokeOptions) => __TAURI_INVOKE<WindowStripDto | null>("window_scores", { searchId, audioId, mainAudioId }, options),
 	/**
 	 * A real file path for the track (the loose file, or an extract-cache copy for a zip entry), ready for
 	 * `convertFileSrc`, drag-out or reveal. For a nested pack the first call reports `prepare-pack-progress` events
 	 * tagged with `request_id`.
 	 */
 	prepareAudio: (requestId: string, audioId: number, options?: InvokeOptions) => __TAURI_INVOKE<PreparedAudioDto>("prepare_audio", { requestId, audioId }, options),
+	/**
+	 * Stops the `prepare_audio` call with this `request_id` while it is still copying a nested pack (it then fails with
+	 * `cancelled`; partial files are removed). Does nothing for an unknown or finished request.
+	 */
+	cancelPrepare: (requestId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("cancel_prepare", { requestId }, options),
 	/** Opens Explorer with the track selected. */
 	revealAudio: (requestId: string, audioId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("reveal_audio", { requestId, audioId }, options),
 	/** "Extract to...": a permanent copy of the track in `dest_dir` (outside the library). Returns the new file's path. */
@@ -1017,6 +1026,8 @@ export type ShortlistEntryDto = {
 	bpm?: number | null,
 	/**  On a connected drive. */
 	online: boolean,
+	/**  The drive to name in "Connect {volume_label} to play", set when the entry is not online. */
+	volume_label?: string | null,
 	/**  Members of the group. */
 	member_count: number,
 	/**  When it was starred (unix seconds). */
@@ -1040,6 +1051,16 @@ export type WindowScoreDto = {
 	s: number | null,
 	/**  Raw cosine. */
 	cosine: number | null,
+};
+
+/**  The splice strip of the playing track: its windows scored against the search, and where the best one starts. */
+export type WindowStripDto = {
+	/**  One entry per stored window, in time order. */
+	windows: WindowScoreDto[],
+	/**  The windows are the Main's (a version has none of its own and is about as long as the Main). */
+	borrowed_from_main: boolean,
+	/**  Start of the best-matching window (the "Best" jump and the strip's tick). */
+	best_start_sec?: number | null,
 };
 
 /* Tauri Specta runtime */

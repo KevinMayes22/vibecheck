@@ -10,6 +10,7 @@
 //! can block for long (network shares, model loading, index loading, hashing) uses its own side connection
 //! ([`Core::side_store`]) or no store at all, so a slow share cannot stall the commands.
 
+mod dragout;
 mod engine;
 mod library;
 mod models;
@@ -158,6 +159,8 @@ pub struct Core {
     /// Number of the latest play request; a `prepare_audio` that finishes after a newer one started must not take
     /// over the playing pin.
     pub(crate) play_seq: AtomicU64,
+    /// Cancel tokens of the `prepare_audio` calls in flight, by request id (`cancel_prepare`).
+    pub(crate) prepares: Mutex<HashMap<String, CancelToken>>,
     /// The file `start_drag_out` will hand to the OS, prepared by `drag_out_prepare` (audio id, path).
     pub(crate) drag_ready: Mutex<Option<(i64, PathBuf)>>,
     /// Debounce of the automatic re-scans (startup, drive reconnect).
@@ -217,6 +220,7 @@ impl Core {
             watcher: Mutex::new(None),
             playing_pin: Mutex::new(None),
             play_seq: AtomicU64::new(0),
+            prepares: Mutex::new(HashMap::new()),
             drag_ready: Mutex::new(None),
             rescan: Mutex::new(rescan::RescanGate::default()),
             removing: Mutex::new(HashSet::new()),
@@ -232,6 +236,10 @@ impl Core {
         self.host.allow_asset_dir(&self.paths.extracted());
         let core = Arc::clone(self);
         spawn_named("vc-startup-roots", move || core.startup_roots());
+        let core = Arc::clone(self);
+        spawn_named("vc-dragout-prune", move || {
+            core.prune_dragout(None);
+        });
         let core = Arc::clone(self);
         spawn_named("vc-startup-engine", move || core.startup_engine());
     }

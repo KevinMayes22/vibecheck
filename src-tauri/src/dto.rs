@@ -204,6 +204,9 @@ impl From<ModelError> for AppError {
 
 impl From<ArchiveError> for AppError {
     fn from(e: ArchiveError) -> Self {
+        if matches!(e, ArchiveError::Cancelled) {
+            return Self::Cancelled;
+        }
         Self::other(e.to_string())
     }
 }
@@ -1017,6 +1020,34 @@ impl From<WindowScore> for WindowScoreDto {
     }
 }
 
+/// The splice strip of the playing track: its windows scored against the search, and where the best one starts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+pub struct WindowStripDto {
+    /// One entry per stored window, in time order.
+    pub windows: Vec<WindowScoreDto>,
+    /// The windows are the Main's (a version has none of its own and is about as long as the Main).
+    pub borrowed_from_main: bool,
+    /// Start of the best-matching window (the "Best" jump and the strip's tick).
+    pub best_start_sec: Option<f32>,
+}
+
+impl WindowStripDto {
+    /// Wraps `windows`, picking the best (highest raw cosine, the earliest on a tie).
+    pub fn new(windows: Vec<WindowScoreDto>, borrowed_from_main: bool) -> Self {
+        let mut best: Option<&WindowScoreDto> = None;
+        for w in &windows {
+            if best.is_none_or(|b| w.cosine > b.cosine) {
+                best = Some(w);
+            }
+        }
+        Self {
+            best_start_sec: best.map(|w| w.start_sec),
+            windows,
+            borrowed_from_main,
+        }
+    }
+}
+
 // ---- library ----------------------------------------------------------------------------------------------------
 
 /// A starred row.
@@ -1048,6 +1079,8 @@ pub struct ShortlistEntryDto {
     pub bpm: Option<f64>,
     /// On a connected drive.
     pub online: bool,
+    /// The drive to name in "Connect {volume_label} to play", set when the entry is not online.
+    pub volume_label: Option<String>,
     /// Members of the group.
     pub member_count: u32,
     /// When it was starred (unix seconds).

@@ -38,7 +38,7 @@ mod tests;
 
 pub use cache::{
     ArchiveLocation, DEFAULT_CACHE_LIMIT, EvictReport, ExtractCache, Progress, ProgressStage,
-    default_extract_dir,
+    default_extract_dir, needs_playback_wav,
 };
 pub use entry::{
     EntryIdentity, EntryKind, FileZipReader, ZipEntry, ZipListing, ZipReader, is_zip_path,

@@ -199,6 +199,7 @@ describe("scan progress", () => {
     const row = screen.getByRole("list", { name: "Library folders" }).querySelector("[data-root='1']") as HTMLElement;
     expect(within(row).getByText(/Scanning · E:\\Ovani Music/)).toBeTruthy();
     expect(within(row).getByRole("progressbar").getAttribute("aria-valuenow")).toBe("39");
+    expect(within(row).getByText("390 / 1,000")).toBeTruthy();
     expect(within(screen.getByRole("list", { name: "Library folders" }).querySelector("[data-root='3']") as HTMLElement).getByText("queued")).toBeTruthy();
 
     fireEvent.click(within(panel).getByRole("button", { name: "Stop after current file" }));

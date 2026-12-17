@@ -35,7 +35,15 @@ function RootRow({ root }: { root: RootDto }) {
           {root.name}
         </span>
         <span className="flex flex-none items-center gap-0.5 group-hover:hidden group-focus-within:hidden">
-          {queued ? <span className="text-meta text-bone-500">queued</span> : <span className="text-meta tabular-nums text-bone-500">{count(root.track_count)}</span>}
+          {queued ? (
+            <span className="text-meta text-bone-500">queued</span>
+          ) : progress ? (
+            <span className="text-meta tabular-nums text-bone-500">
+              {count(progress.files_done)} / {count(progress.files_found)}
+            </span>
+          ) : (
+            <span className="text-meta tabular-nums text-bone-500">{count(root.track_count)}</span>
+          )}
         </span>
         <span className="hidden flex-none items-center gap-0.5 group-hover:flex group-focus-within:flex">
           <button type="button" aria-label={`Re-scan ${root.name}`} title="Re-scan" disabled={root.state === "offline" || scanning || queued} onClick={() => void rescan(root.id)} className={ICON_BUTTON}>

@@ -10,6 +10,10 @@ The decisions in `docs/PLAN.md` are settled; if your ticket seems to need a diff
 2. Build only your ticket's scope. If you need a change owned by another ticket, note it in your Log and stop at the boundary.
 3. Quality gates before you finish: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
    `cargo test --workspace`, and once the frontend exists `pnpm build` and `pnpm test`.
+   Model tests skip (print `SKIP`) only when the models directory (`VC_MODELS_DIR`, else `<main checkout>/models`) is
+   absent or empty; a non-empty but incomplete models directory fails them with the list of missing files. Any ticket
+   that touches `vc-core::model`, `audio` decode/resample or the parity fixtures must also run
+   `VC_REQUIRE_MODELS=1 cargo test -p vc-core` and report that count, and say in its Log if models were not available.
 4. Commit on your branch with clear messages ending with the trailer your harness gives you
    (`Co-Authored-By: Claude <your model> <noreply@anthropic.com>`). Commit the ticket file too: set `status: review` and
    append dated Log lines (what you did, tests run with counts, anything skipped and why).

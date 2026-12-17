@@ -1,7 +1,7 @@
 ---
 id: VC-22
 title: Installer: NSIS per-user, icons, versioning, release smoke test
-status: review
+status: done
 milestone: M4
 model: claude-sonnet-5-5
 effort: medium
@@ -37,3 +37,4 @@ An installer the owner can hand to friends.
   - Uninstall (`uninstall.exe /S`): removed install dir, HKCU uninstall key and shortcuts. LEFT: `%LOCALAPPDATA%\VibeCheck` (library.db + wal/shm, models\, logs\, extracted\, spool\, dragout\), `%APPDATA%\VibeCheck` (settings), the WebView2 profile `%LOCALAPPDATA%\uk.co.kmayes.vibecheck` (WebView2 ignores the LOCALAPPDATA override; it pre-existed from dev runs), and any Credential Manager token. As designed.
   - Installer binary not committed; it is unsigned (SmartScreen will warn).
 - 2026-12-17 fix round 1: merged main (VC-21); store.ts conflict kept both (update actions + openNotices), bindings regenerated. Default install dir is now `%LOCALAPPDATA%\Programs\VibeCheck` via custom NSIS template `src-tauri/windows/installer.nsi` (copy of Tauri 2.13.1's template, line 332 only changed; set by `bundle.windows.nsis.template`); upgrades of existing installs keep their registered dir. release.ps1 now fails when the VC++ redist folder or dumpbin is missing and also searches Program Files (x86). Gates: fmt/clippy ok; cargo test 460 passed / 8 ignored; pnpm test 103 passed; release.ps1 ok. Install-dir behaviour verified in the rendered script only, not by a live /D-less install (see report).
+- 2026-12-17 coordinator: merged into main. Removed the pre-fix test install from the owner's real %LOCALAPPDATA%\VibeCheck (program files, uninstall key, shortcuts); data kept. Follow-ups logged on VC-23/VC-24.

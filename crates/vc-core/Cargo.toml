@@ -13,6 +13,7 @@ test-util = []
 
 [dependencies]
 crc32fast = "1.5.6"
+fs4 = "1.1.1"
 half = "2.7.1"
 # Credential store access without the `keyring` facade crate (which requires choosing its v1/cli modes).
 keyring-core = "1.1.0"
@@ -38,6 +39,14 @@ thiserror = "2.0.21"
 # Same lineage as the Python `tokenizers` 0.23.3 that produced the golden ids; onig is the regex engine the Python
 # wheel uses.
 tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
+zip = { version = "9.9.0", default-features = false, features = [
+    "bzip2",
+    "deflate-flate2-zlib-rs",
+    "deflate64",
+    "lzma",
+    "xz",
+    "zstd",
+] }
 
 [dev-dependencies]
 hound = "3.5.1"

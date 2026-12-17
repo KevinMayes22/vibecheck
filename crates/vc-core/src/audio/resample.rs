@@ -30,6 +30,10 @@
 //! to the embedding. Every standard rate (8k, 11.025k, 16k, 22.05k, 24k, 32k, 44.1k, 48k, 88.2k, 96k, 176.4k, 192k,
 //! 352.8k, 384k) is exact.
 //!
+//! Rates below [`MIN_SAMPLE_RATE`] (1 kHz) and odd rates whose best approximation is off by more than
+//! [`MAX_RATIO_ERROR_PPM`] (1000 ppm, 0.1 %; no rate from 1 kHz to 5.6 MHz is, only absurd header values) are
+//! rejected with [`AudioError::UnsupportedSampleRate`] instead of being silently sped up or slowed down.
+//!
 //! [`Resampler::process_range`] renders any output range independently, so callers can resample only the windows
 //! they need without materialising the whole track at 48 kHz; the result equals the same range of a whole render.
 
@@ -37,6 +41,10 @@ use super::error::AudioError;
 
 /// Largest `max(up, down)` resampled exactly (filter of 20 001 taps). Above it the ratio is approximated.
 pub const MAX_RATIO_FACTOR: u32 = 1000;
+/// Lowest accepted sample rate, source or destination (no real music file is below it; such a header is corrupt).
+pub const MIN_SAMPLE_RATE: u32 = 1_000;
+/// Largest accepted `|ratio_error_ppm|` of a [`ResamplePath::Approximate`] conversion.
+pub const MAX_RATIO_ERROR_PPM: f64 = 1_000.0;
 /// Kaiser window shape of the reference (`window=('kaiser', 5.0)`).
 const KAISER_BETA: f64 = 5.0;
 /// Filter half length in units of `max(up, down)` (scipy's `half_len = 10 * max_rate`).
@@ -78,12 +86,20 @@ pub struct Resampler {
 }
 
 impl Resampler {
-    /// Builds the filter. Fails only on zero rates.
+    /// Builds the filter. Fails on zero rates ([`AudioError::InvalidConfig`]), on rates below
+    /// [`MIN_SAMPLE_RATE`] and on approximations worse than [`MAX_RATIO_ERROR_PPM`]
+    /// ([`AudioError::UnsupportedSampleRate`], reported for `src`, the file's rate).
     pub fn new(src: u32, dst: u32) -> Result<Self, AudioError> {
         if src == 0 || dst == 0 {
             return Err(AudioError::InvalidConfig(format!(
                 "sample rate must be non-zero (src {src}, dst {dst})"
             )));
+        }
+        if let Some(rate) = [src, dst].into_iter().find(|&r| r < MIN_SAMPLE_RATE) {
+            return Err(AudioError::UnsupportedSampleRate {
+                rate,
+                reason: format!("below the {MIN_SAMPLE_RATE} Hz minimum"),
+            });
         }
         if src == dst {
             return Ok(Self {
@@ -102,10 +118,19 @@ impl Resampler {
             let (up, down) = approximate_ratio(dst, src, MAX_RATIO_FACTOR);
             let exact = f64::from(dst) / f64::from(src);
             let used = f64::from(up) / f64::from(down);
+            let ratio_error_ppm = (used / exact - 1.0) * 1e6;
+            if ratio_error_ppm.abs() > MAX_RATIO_ERROR_PPM {
+                return Err(AudioError::UnsupportedSampleRate {
+                    rate: src,
+                    reason: format!(
+                        "converting to {dst} Hz would change the speed by {ratio_error_ppm:.0} ppm (limit {MAX_RATIO_ERROR_PPM:.0})"
+                    ),
+                });
+            }
             ResamplePath::Approximate {
                 up,
                 down,
-                ratio_error_ppm: (used / exact - 1.0) * 1e6,
+                ratio_error_ppm,
             }
         };
         let (up, down) = match path {
@@ -440,6 +465,25 @@ mod tests {
         assert!(matches!(
             Resampler::new(48_000, 0),
             Err(AudioError::InvalidConfig(_))
+        ));
+        for (src, dst) in [(999, 48_000), (1, 48_000), (48_000, 999)] {
+            assert!(
+                matches!(
+                    Resampler::new(src, dst),
+                    Err(AudioError::UnsupportedSampleRate { rate: 999 | 1, .. })
+                ),
+                "{src} -> {dst}"
+            );
+        }
+        assert!(Resampler::new(MIN_SAMPLE_RATE, 48_000).is_ok());
+        // 100 MHz -> 48 kHz needs 0.00048; the smallest fraction within the cap is 1/1000, +108 %. (A scan of
+        // 1 kHz..5.6 MHz found no rate over 1000 ppm: the guard only catches absurd header values.)
+        assert!(matches!(
+            Resampler::new(100_000_000, 48_000),
+            Err(AudioError::UnsupportedSampleRate {
+                rate: 100_000_000,
+                ..
+            })
         ));
     }
 

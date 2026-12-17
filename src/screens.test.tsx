@@ -179,7 +179,7 @@ describe("workspace banner", () => {
 
   it("starts in the workspace without a banner when the model is ready", async () => {
     await boot(model(["ready", "ready", "ready", "ready"]));
-    expect(await screen.findByRole("heading", { name: "Workspace" })).toBeTruthy();
+    expect(await screen.findByRole("textbox", { name: "Search" })).toBeTruthy();
     expect(screen.queryByText(/click here to download/)).toBeNull();
   });
 

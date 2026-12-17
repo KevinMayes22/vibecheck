@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { ChevronRight, CircleAlert, LoaderCircle, Search, Settings as SettingsIcon } from "lucide-react";
+import { SearchPane } from "../search/SearchPane";
 import { Wordmark } from "../components/Wordmark";
 import { formatApproxMb, percent } from "../format";
 import { defaultModel, useAppStore } from "../store";
@@ -107,32 +108,12 @@ export function ModelBanner() {
   );
 }
 
-/** Placeholder until VC-16 (library) and VC-17 (search): the banner and a disabled search field that explains why. */
+/** The workspace: the banner and the search pane (VC-17). VC-16 fills the sidebar in `Shell`. */
 export function Workspace() {
-  const overview = useAppStore((s) => s.overview);
-  const model = defaultModel(overview);
-  const ready = model?.state === "ready";
   return (
     <Shell current="workspace">
       <ModelBanner />
-      <div className="border-b border-rule px-5 pb-3 pt-3">
-        <div
-          className="flex h-10 items-center gap-2.5 rounded-sm border border-bone-700 bg-oxide-850 px-3 text-title font-medium"
-          title={ready ? "Search arrives with the search ticket" : "Search is off until the model is downloaded"}
-        >
-          <Search aria-hidden size={16} strokeWidth={1.75} className="text-bone-500" />
-          <input
-            aria-label="Search"
-            disabled
-            placeholder="Describe a sound…"
-            className="min-w-0 grow cursor-not-allowed bg-transparent text-bone-700 outline-none placeholder:text-bone-700"
-          />
-        </div>
-      </div>
-      <div className="grid flex-1 place-content-center justify-items-center gap-2 text-center text-bone-500">
-        <h1 className="m-0 text-title font-semibold text-bone-100">Workspace</h1>
-        <span className="max-w-[44ch]">Library and search arrive in the next tickets.</span>
-      </div>
+      <SearchPane />
     </Shell>
   );
 }

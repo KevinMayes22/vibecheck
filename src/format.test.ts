@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatApproxMb, formatBytes, formatEta, formatRate, nextRate, percent } from "./format";
+import { formatApproxMb, formatBytes, formatClock, formatEta, formatRate, nextRate, percent } from "./format";
 
 describe("format", () => {
   it("formats sizes in decimal units like the mocks", () => {
@@ -33,5 +33,15 @@ describe("format", () => {
     const third = nextRate(second, 3_000_000, 2000);
     expect(third.bytesPerSec).toBeCloseTo(1_300_000);
     expect(nextRate(third, 10, 3000).bytesPerSec).toBeNull();
+  });
+});
+
+describe("formatClock", () => {
+  it("formats minutes, hours and unknowns", () => {
+    expect(formatClock(204.9)).toBe("3:24");
+    expect(formatClock(7)).toBe("0:07");
+    expect(formatClock(3725)).toBe("1:02:05");
+    expect(formatClock(null)).toBe("—");
+    expect(formatClock(undefined)).toBe("—");
   });
 });

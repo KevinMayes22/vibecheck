@@ -1,7 +1,7 @@
 ---
 id: VC-17
 title: Search + results UI: chips, filters, match pill, offline rows, more-like-this
-status: todo
+status: review
 milestone: M3
 model: claude-sonnet-5-5
 effort: medium
@@ -29,3 +29,6 @@ The main search experience.
 ## Log
 - 2026-12-16 created.
 - 2026-12-17 coordinator (VC-08 review): tag text is a **filter**, a separate field from the vibe query (all words must match title/artist/album/name); there is no text-only mode yet (search needs a query vector) — show the vibe box as required or decide a browse fallback with the coordinator; 'unknown duration fails a duration bound'; match_percent = pill, cosine = tooltip; members → '+N versions/takes'; more_like_this on a version returns NoVectors → call it on the Main.
+- 2026-12-17 builder: built search header (field, 5 preset chips, separate tag-text filter, All/Music/SFX, duration/pack/folder, Online only), results grid (rank, play, title, Pack › Song badge with Music/SFX override menu, kind, time, best, Vibe Match pill + cosine tooltip, "+N versions"/"N takes" expander with play/reveal/drag member rows), offline rows, more-like-this (on the row, never a version), optimistic star, keyboard (↑↓ Home End, Enter/Space play, →/← expand), empty/loading/error/no-model states. State in `src/search-store.ts`; play/reveal/drag are **intents** in that store (`intent`, `playing`) for VC-18; offline play shows toast "Connect {drive} to play" (`src/toast.ts` + `Toaster` mounted in App). No backend changes.
+- Decisions: typing is explicit (Enter / chip), per the ticket; filter, kind, online-only and tag-text changes re-run an on-screen search debounced 250 ms; `library-changed` refreshes packs/roots and re-runs (500 ms debounce). Tag text alone shows a hint (no text-only mode). Offline drive name comes from `check_location_online` (rows carry no volume label). Songs list only versions in the expander (Main is the row). Below 1024 px Rank/Kind/Best and Pack/Folder/chips 4-5 hide.
+- Tests: pnpm test 45 passed in 4 files (new: src/search.test.tsx, formatClock), pnpm build ok, cargo fmt/clippy clean, cargo test --workspace all pass (292 vc-core, 34 vibecheck, others), `pnpm tauri build --debug --no-bundle` ok after merging main. Real-app screenshot not taken. Visual check via headless Edge against stubbed Tauri invoke (not committed); real debug app has an empty index until VC-13b.

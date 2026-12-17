@@ -19,12 +19,12 @@ Point it at a folder on your drive, let it index the tracks locally, and then se
 - *"tense cinematic synth build-up"*
 - *"cheesy 80s arcade vibe"*
 
-Everything runs on your own machine—nothing gets uploaded to the cloud, and you don't need any API keys or subscriptions. The only network use is the one-time model download, which you approve first.
+Everything runs on your own machine—nothing gets uploaded to the cloud, and you don't need any API keys or subscriptions.
 
 ## How It Works
 
 1. **First-run setup:** VibeCheck asks before downloading anything. It fetches the CLAP audio-text model (`Xenova/clap-htsat-unfused`, about 620 MB) from Hugging Face, checks each file's SHA-256, and is then ready. No account or token is needed.
-2. **Local indexing:** VibeCheck walks your selected folders and reads the audio, including audio inside `.zip` packs (and one level of zip inside a zip). Each track is cut into 10-second windows (clips up to 15 seconds are used whole), and the model turns each window into a vector.
+2. **Local indexing:** VibeCheck walks your selected folders and reads the audio, including audio inside `.zip` packs (and one level of zip inside a zip). Each track is cut into 10-second windows (up to 24, spread across longer tracks; clips up to 15 seconds are used whole), and the model turns each window into a vector.
 3. **Fast searching:** Vectors and file locations are stored in a local SQLite database in `%LOCALAPPDATA%\VibeCheck`, not on your drive. Search runs against an index held in memory, so it never opens your audio files.
 4. **Built-in playback:** Click any result to audition it straight from the app's bottom player bar. The player jumps to the window that matched best.
 
@@ -39,7 +39,7 @@ Re-scans skip what hasn't changed: loose files by size and modification time, an
 - Filters for duration, folder, pack, kind and tags (artist, title, album); "More like this" from any result.
 - **Shortlist:** star anything to keep it in one persisted list.
 - **Drag-out:** drag a result from the app straight into your DAW or video editor.
-- External drives: tracks on a disconnected drive stay in the library, greyed out, and play again when the drive is back. See the [user guide](docs/USER-GUIDE.md#external-drives).
+- External drives: tracks on a disconnected drive stay in the library, greyed out, play again when the drive is back, and rescan automatically when it reconnects. See the [user guide](docs/USER-GUIDE.md#external-drives).
 - Windows 11 only (64-bit) for v1.
 
 ## Tech Stack
@@ -66,7 +66,7 @@ Plain, specific wording works best: *"lion roaring"*, *"slow melancholic piano a
 
 ### Use it
 
-1. Download the installer from [Releases](../../releases) and run it. It is unsigned, so Windows SmartScreen shows a warning. Choose **More info → Run anyway**.
+1. Download the installer from [Releases](https://github.com/KevinMayes22/vibecheck/releases) and run it. It is unsigned, so Windows SmartScreen shows a warning. Choose **More info → Run anyway**.
 2. The app installs per user, with no admin rights, to `%LOCALAPPDATA%\Programs\VibeCheck`.
 3. On first launch, approve the model download (about 620 MB). Or use **Import from file…** if you already have the files.
 4. Add a folder, let the scan finish, and search.
@@ -99,6 +99,8 @@ scripts\release.ps1                    # gates, release build, bundled DLLs, NSI
 Model-dependent tests skip when no model is present. Put the model files in `<checkout>\models` or point `VC_MODELS_DIR` at them. `VC_REQUIRE_MODELS=1` makes a missing model a failure.
 
 Dev builds use the same data folder as the installed app. To test with a clean profile, set `LOCALAPPDATA` and `APPDATA` to temporary folders before launching.
+
+The app ignores the CLI's `windowing` meta key, so don't point `vc-cli scan` without `--db` at the app's database: it stamps that database with its own windowing. Pass `--db` to use a separate file.
 
 **Layout:**
 

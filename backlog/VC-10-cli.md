@@ -26,3 +26,4 @@ A dev harness to exercise the engine without the UI and to run evals.
 
 ## Log
 - 2026-12-16 created.
+- 2026-12-17 coordinator (VC-09 review): run archive::Spool::clear_stale when the CLI calls scan::scan_root directly; add a gc_orphans maintenance command.

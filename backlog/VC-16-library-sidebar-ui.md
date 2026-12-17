@@ -25,3 +25,4 @@ Manage library roots and watch scans.
 - 2026-12-16 created.
 - 2026-12-17 coordinator (VC-13a review): look-alike-drive prompts at startup are only logged and the watcher's first poll is silent → prompt from roots_list entries with state "unconfirmed" (they carry rebind), not only from root-unconfirmed events.
 - 2026-12-17 coordinator (VC-15): the Setup Ready screen's single 'Continue' becomes the add-library-folder step; replace the Workspace placeholder in src/screens/Shell.tsx and keep <ModelBanner/>; view routing via useAppStore().view / goto(); conventions: theme tokens only (design-tokens.test.ts), components in src/components, shared classes in src/ui.ts, tests mock ./bindings via src/test-bindings.ts + src/test-fixtures.ts.
+- 2026-12-17 coordinator (VC-09 review): files_found grows as zips are opened — base the progress bar on zips_done/zips_found plus files, not a fixed total.

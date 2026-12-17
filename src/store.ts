@@ -9,6 +9,7 @@ import type {
   ModelProgressDto,
   ModelStatusDto,
   ModelsOverviewDto,
+  Settings,
 } from "./bindings";
 import { nextRate } from "./format";
 import type { RateSample } from "./format";
@@ -39,6 +40,7 @@ interface AppState {
   overview: ModelsOverviewDto | null;
   engine: EngineStateDto | null;
   device: DeviceInfoDto | null;
+  settings: Settings | null;
   view: View | null;
   running: Running | null;
   progress: TransferProgress | null;
@@ -57,6 +59,8 @@ interface AppState {
   clearToken: () => Promise<void>;
   dismissAccess: () => void;
   setDevice: (device: DeviceSetting) => Promise<void>;
+  /** Saves new settings; the backend sanitizes them and the stored result is mirrored back. */
+  saveSettings: (settings: Settings) => Promise<void>;
   openModelPage: (modelId: string) => Promise<void>;
   openModelsFolder: () => Promise<void>;
 }
@@ -115,6 +119,7 @@ export const useAppStore = create<AppState>((set, get) => {
     overview: null,
     engine: null,
     device: null,
+    settings: null,
     view: null,
     running: null,
     progress: null,
@@ -139,13 +144,14 @@ export const useAppStore = create<AppState>((set, get) => {
         }),
       ]);
       try {
-        const [overview, engine, device] = await Promise.all([
+        const [overview, engine, device, settings] = await Promise.all([
           commands.modelsOverview(),
           commands.engineState(),
           commands.deviceGet(),
+          commands.settingsGet(),
         ]);
         const ready = defaultModel(overview)?.state === "ready";
-        set((s) => ({ overview, engine, device, error: null, view: s.view ?? (ready ? "workspace" : "setup") }));
+        set((s) => ({ overview, engine, device, settings, error: null, view: s.view ?? (ready ? "workspace" : "setup") }));
       } catch (error) {
         set({ error: describe(error), view: get().view ?? "setup" });
       }
@@ -219,6 +225,14 @@ export const useAppStore = create<AppState>((set, get) => {
     setDevice: async (device) => {
       try {
         set({ device: await commands.deviceSet(device), error: null });
+      } catch (error) {
+        set({ error: describe(error) });
+      }
+    },
+
+    saveSettings: async (settings) => {
+      try {
+        set({ settings: await commands.settingsSet(settings), error: null });
       } catch (error) {
         set({ error: describe(error) });
       }

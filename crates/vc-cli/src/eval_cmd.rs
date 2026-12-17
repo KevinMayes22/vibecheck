@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use vc_core::eval::{Metrics, QueryFile, TemplateSet, windowing_key};
-use vc_core::model::{DEFAULT_QUERY_TEMPLATE, TextEncoder};
+use vc_core::model::TextEncoder;
 use vc_core::search::{Filters, KindFilter, SearchIndex, SearchOptions, encode_text_query};
 use vc_core::store::TrackKind;
 
@@ -127,11 +127,11 @@ pub fn run(args: &EvalArgs, db_arg: &Option<PathBuf>, models_dir: &Path) -> Resu
     Ok(())
 }
 
-/// The template variants to compare: each `--template` (or the default), plus raw; `--template-music` /
-/// `--template-sfx` replace the template of their kind in every non-raw variant.
+/// The template variants to compare: each `--template` plus raw if `--raw`; with neither, just raw (the app's
+/// default). `--template-music` / `--template-sfx` replace the template of their kind in every non-raw variant.
 fn template_sets(args: &EvalArgs) -> Vec<TemplateSet> {
     let mut sets: Vec<TemplateSet> = if args.template.is_empty() {
-        vec![set("default", DEFAULT_QUERY_TEMPLATE)]
+        Vec::new()
     } else {
         args.template
             .iter()
@@ -151,7 +151,7 @@ fn template_sets(args: &EvalArgs) -> Vec<TemplateSet> {
         }
         s.label.push_str(&marks);
     }
-    if args.raw {
+    if args.raw || sets.is_empty() {
         sets.push(TemplateSet {
             label: "raw".into(),
             music: None,

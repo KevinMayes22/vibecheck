@@ -197,7 +197,7 @@ impl Core {
         }
     }
 
-    /// Vibe search: embeds the query (wrapped in the caption template unless "exact query" is set), ranks, and keeps
+    /// Vibe search: embeds the query (as typed, or wrapped in the caption template when that setting is on), ranks, and keeps
     /// the query vector for `window_scores`. A newer search arriving while this one waits for the encoder or runs it
     /// supersedes it (`AppError::Superseded`).
     pub fn search(&self, req: &SearchRequestDto) -> Result<SearchResponseDto, AppError> {
@@ -206,8 +206,12 @@ impl Core {
             return Err(AppError::EmptyQuery);
         }
         let seq = self.search_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let exact = lock(&self.settings).exact_query;
-        let template = (!exact).then_some(DEFAULT_QUERY_TEMPLATE);
+        let template = {
+            let settings = lock(&self.settings);
+            settings
+                .caption_template
+                .then(|| settings.query_template.clone())
+        };
         let vector = {
             let mut engine = lock(&self.engine);
             if self.search_seq.load(Ordering::SeqCst) != seq {
@@ -217,7 +221,7 @@ impl Core {
                 drop(engine);
                 return Err(self.not_ready());
             };
-            encode_text_query(encoder, query, template)?
+            encode_text_query(encoder, query, template.as_deref())?
         };
         if self.search_seq.load(Ordering::SeqCst) != seq {
             return Err(AppError::Superseded);

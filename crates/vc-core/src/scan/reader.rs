@@ -370,7 +370,7 @@ impl<'s, 'a> Reader<'s, 'a> {
         }
 
         let all_ready = states.iter().all(|s| matches!(s, MemberState::Ready));
-        if all_ready && members.iter().all(|m| m.unchanged) {
+        if all_ready && members.iter().all(|m| m.unchanged) && !self.sh.replan {
             match self.group_unchanged(group.group_type, &members) {
                 None => return,
                 Some(true) => {
@@ -558,7 +558,7 @@ impl<'s, 'a> Reader<'s, 'a> {
         let size = i64::try_from(stat.size).unwrap_or(i64::MAX);
         let (root, generation) = (self.sh.root, self.sh.generation);
         self.sh.tracker.update(|p| p.current = Some(rel.clone()));
-        let model = self.sh.model_id.clone();
+        let (model, replan) = (self.sh.model_id.clone(), self.sh.replan);
         let Some((container, skip)) = self.db(|s| {
             let c = s.ensure_container(
                 root,
@@ -567,8 +567,9 @@ impl<'s, 'a> Reader<'s, 'a> {
                 },
                 generation,
             )?;
-            let skip =
-                c.is_unchanged(size, stat.mtime) && !s.container_needs_embeddings(c.id, &model)?;
+            let skip = !replan
+                && c.is_unchanged(size, stat.mtime)
+                && !s.container_needs_embeddings(c.id, &model)?;
             if skip {
                 s.mark_container_seen(c.id, generation)?;
             } else {
@@ -657,7 +658,7 @@ impl<'s, 'a> Reader<'s, 'a> {
             });
             return e.retry;
         }
-        let model = self.sh.model_id.clone();
+        let (model, replan) = (self.sh.model_id.clone(), self.sh.replan);
         // An inner zip's "stat" is its (size, CRC32) in the outer central directory (it has no reliable mtime).
         let stat = (
             i64::try_from(entry.size).unwrap_or(i64::MAX),
@@ -669,8 +670,9 @@ impl<'s, 'a> Reader<'s, 'a> {
         };
         let Some((container, skip)) = self.db(|s| {
             let c = s.ensure_container(root, &source, generation)?;
-            let skip =
-                c.is_unchanged(stat.0, stat.1) && !s.container_needs_embeddings(c.id, &model)?;
+            let skip = !replan
+                && c.is_unchanged(stat.0, stat.1)
+                && !s.container_needs_embeddings(c.id, &model)?;
             if skip {
                 s.mark_container_seen(c.id, generation)?;
             }

@@ -9,6 +9,7 @@ import { formatBytes } from "../format";
 import { useAppStore } from "../store";
 import { CAPTION, FIELD } from "../ui";
 import { Shell } from "./Shell";
+import { UpdateBanner } from "./UpdateBanner";
 
 function Section({ caption, children }: { caption: string; children: ReactNode }) {
   return (
@@ -248,6 +249,7 @@ export function Settings() {
       <div className="flex h-14 flex-none items-center border-b border-rule px-8">
         <h1 className="m-0 text-heading font-semibold">Settings</h1>
       </div>
+      <UpdateBanner />
       <div className="min-h-0 flex-1 overflow-y-auto px-8 pb-8">
         <div className="max-w-[760px]">
           {error && (

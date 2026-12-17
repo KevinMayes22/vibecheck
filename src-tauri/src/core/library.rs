@@ -91,6 +91,9 @@ impl Core {
                     root_id: root_id.0,
                     path: path_string(&path),
                 }));
+                // A drive that missed a model re-index (or a rules re-plan) catches up now (VC-21).
+                self.resume_index_work();
+                self.emit_update();
             }
             RootEvent::RootOffline {
                 root_id,
@@ -101,6 +104,7 @@ impl Core {
                     root_id: root_id.0,
                     volume_label,
                 }));
+                self.emit_update();
             }
             RootEvent::RootMissing { root_id, path } => {
                 self.refresh_after_event();

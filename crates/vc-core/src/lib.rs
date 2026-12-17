@@ -5,6 +5,7 @@ pub mod audio;
 pub mod eval;
 pub mod model;
 pub mod models;
+pub mod reindex;
 pub mod scan;
 pub mod search;
 pub mod store;

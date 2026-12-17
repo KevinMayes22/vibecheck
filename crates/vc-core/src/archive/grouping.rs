@@ -21,6 +21,14 @@ use crate::store::{GroupType, TrackKind};
 /// Minimum duration for the Music kind, seconds.
 pub const MUSIC_MIN_SECS: f64 = 30.0;
 
+/// Version of the grouping, pack and kind rules in this module. **Bump it whenever a rule changes** how existing
+/// files are grouped or labelled: each root records the version of its last completed scan, and a scan of a root
+/// recorded with an older version (or none: libraries made before VC-21) re-plans every group, including those in
+/// unchanged zips, without re-embedding anything (VC-21).
+///
+/// History: 1 = VC-11 kind rule (a `Music` folder or zip above the file makes it Music).
+pub const RULES_VERSION: u32 = 1;
+
 /// A song version suffix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Version {

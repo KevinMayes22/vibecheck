@@ -56,6 +56,7 @@
 mod content;
 mod embeddings;
 mod groups;
+mod index_state;
 mod meta;
 mod migrations;
 mod prune;
@@ -77,6 +78,7 @@ pub use content::{
 };
 pub use embeddings::{EMBEDDING_DIM, EmbeddingMatrix, WindowEmbedding};
 pub use groups::{Group, GroupMember, GroupMemberSpec, GroupSpec};
+pub use index_state::{ModelRef, RootIndexState};
 pub use meta::ScanError;
 pub use prune::{PruneReport, RootAvailability};
 pub use roots::{AddRootOutcome, Root, Volume};

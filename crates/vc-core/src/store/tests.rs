@@ -2403,7 +2403,7 @@ fn migration_v4_rebuilds_tables_keeping_rows_and_references() {
         .unwrap();
     }
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 4);
+    assert_eq!(s.schema_version().unwrap(), migrations::latest_version());
     let fk: bool = s
         .conn()
         .pragma_query_value(None, "foreign_keys", |row| row.get(0))
@@ -2541,4 +2541,180 @@ fn zip_scan_errors_survive_loose_clearing_and_go_with_their_zip() {
     let z2 = zip(&s, r, "q.zip", g1);
     s.add_scan_error_in(r, Some(z2), "q.zip", "bad", 1).unwrap();
     assert_eq!(s.clear_container_scan_errors(z2).unwrap(), 1);
+}
+
+// ---- active / target model and per-root index state (VC-21) --------------------------------
+
+#[test]
+fn migration_v5_adds_root_index_to_a_v4_library() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        for sql in [
+            include_str!("schema_v1.sql"),
+            include_str!("schema_v2.sql"),
+            include_str!("schema_v3.sql"),
+            include_str!("schema_v4.sql"),
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 4).unwrap();
+        conn.execute_batch(
+            "INSERT INTO volumes (id, volume_guid, label, last_seen_at) VALUES (1, 'g', 'L', 1);
+             INSERT INTO roots (id, volume_id, rel_path, display_path, added_at)
+                 VALUES (1, 1, 'M', 'E:/M', 1);
+             INSERT INTO meta (key, value) VALUES ('scan_generation', '7');",
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.schema_version().unwrap(), migrations::latest_version());
+    // An old library: no active model recorded, no root state (its next scan re-plans).
+    assert_eq!(s.active_model().unwrap(), None);
+    assert_eq!(s.root_index_state(RootId(1)).unwrap(), None);
+    assert_eq!(s.get_meta("scan_generation").unwrap().as_deref(), Some("7"));
+    s.set_root_indexed(RootId(1), "m", 1, 5).unwrap();
+    assert_eq!(s.root_index_states().unwrap().len(), 1);
+}
+
+#[test]
+fn active_and_target_model_round_trip_and_swap_in_one_commit() {
+    let s = store();
+    assert_eq!(s.active_model().unwrap(), None);
+    assert_eq!(s.target_model().unwrap(), None);
+    let old = ModelRef::new("old", "r1");
+    let new = ModelRef::new("new", "r2");
+    s.set_active_model(&old).unwrap();
+    s.set_target_model(Some(&new)).unwrap();
+    assert_eq!(s.active_model().unwrap(), Some(old.clone()));
+    assert_eq!(s.target_model().unwrap(), Some(new.clone()));
+
+    // A swap that fails inside an outer unit leaves both as they were.
+    let failed: Result<()> = s.atomic(|s| {
+        s.swap_active_model(&new)?;
+        Err(StoreError::Invalid("boom".into()))
+    });
+    assert!(failed.is_err());
+    assert_eq!(s.active_model().unwrap(), Some(old.clone()));
+    assert_eq!(s.target_model().unwrap(), Some(new.clone()));
+
+    assert_eq!(s.swap_active_model(&new).unwrap(), Some(old));
+    assert_eq!(s.active_model().unwrap(), Some(new));
+    assert_eq!(s.target_model().unwrap(), None);
+    s.set_target_model(None).unwrap();
+}
+
+#[test]
+fn root_index_state_tracks_completion_and_goes_with_its_root() {
+    let s = store();
+    let vol = volume(&s, "g1");
+    let (a, b) = (root(&s, vol, "A"), root(&s, vol, "B"));
+    s.set_root_indexed(a, "old", 1, 10).unwrap();
+    s.set_root_indexed(a, "new", 2, 20).unwrap();
+    s.set_root_indexed(b, "old", 1, 30).unwrap();
+    let st = s.root_index_state(a).unwrap().unwrap();
+    assert_eq!(
+        (st.model_id.as_str(), st.rules_version, st.completed_at),
+        ("new", 2, 20)
+    );
+    s.remove_root(b).unwrap();
+    let all = s.root_index_states().unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].root_id, a);
+}
+
+#[test]
+fn missing_vectors_are_counted_per_root_and_old_models_deleted() {
+    let s = store();
+    let vol = volume(&s, "g1");
+    let (ra, rb) = (root(&s, vol, "A"), root(&s, vol, "B"));
+    let generation = s.begin_generation().unwrap();
+    let a1 = s
+        .record_track(
+            &AudioSpec {
+                size: 1,
+                crc32: 1,
+                ..AudioSpec::default()
+            },
+            ra,
+            &loose("a1.wav"),
+            1,
+            1,
+            generation,
+        )
+        .unwrap()
+        .0;
+    let a2 = s
+        .record_track(
+            &AudioSpec {
+                size: 2,
+                crc32: 2,
+                ..AudioSpec::default()
+            },
+            ra,
+            &loose("a2.wav"),
+            2,
+            1,
+            generation,
+        )
+        .unwrap()
+        .0;
+    // The same content in both roots.
+    s.record_track(
+        &AudioSpec {
+            size: 2,
+            crc32: 2,
+            ..AudioSpec::default()
+        },
+        rb,
+        &loose("b2.wav"),
+        2,
+        1,
+        generation,
+    )
+    .unwrap();
+    let version = s
+        .record_track(
+            &AudioSpec {
+                size: 3,
+                crc32: 3,
+                ..AudioSpec::default()
+            },
+            ra,
+            &loose("v.wav"),
+            3,
+            1,
+            generation,
+        )
+        .unwrap()
+        .0;
+    s.upsert_group(&song(a1, &[version])).unwrap();
+    s.upsert_group(&single(a2, "two")).unwrap();
+    embed(&s, a1, 1.0);
+    embed(&s, a2, 2.0);
+    assert_eq!(s.missing_embeddings_by_root(MODEL).unwrap(), vec![]);
+    // Song versions are never embedded, so they are never "missing".
+    assert_eq!(
+        s.missing_embeddings_by_root("new").unwrap(),
+        vec![(ra, 2), (rb, 1)]
+    );
+    s.replace_embeddings(a2, "new", &[WindowEmbedding::from_f32(0.0, &vector(9.0))])
+        .unwrap();
+    assert_eq!(s.missing_embeddings_by_root("new").unwrap(), vec![(ra, 1)]);
+    s.replace_embeddings(
+        a2,
+        "abandoned",
+        &[WindowEmbedding::from_f32(0.0, &vector(8.0))],
+    )
+    .unwrap();
+
+    assert_eq!(s.embedding_count(MODEL).unwrap(), 4);
+    assert_eq!(
+        s.embedding_models().unwrap(),
+        vec!["abandoned".to_owned(), "new".to_owned(), MODEL.to_owned()]
+    );
+    assert_eq!(s.delete_embeddings_except(&["new"]).unwrap(), 5);
+    assert_eq!(s.embedding_models().unwrap(), vec!["new".to_owned()]);
+    assert_eq!(s.embedding_windows(a2, "new").unwrap().len(), 1);
 }

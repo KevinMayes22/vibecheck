@@ -27,9 +27,10 @@ const MAX_TOP_K: u32 = 1000;
 const STRIP_LENGTH_TOLERANCE_SEC: f64 = 1.5;
 
 impl Core {
-    /// Startup: hash any model file that was placed by hand (so `Verifying` settles), then load the engine.
+    /// Startup: hash any model file that was placed by hand (so `Verifying` settles), load the engine, queue the
+    /// startup re-scan, drop vectors no model uses any more, and resume a re-index or re-plan (VC-21).
     pub(crate) fn startup_engine(self: &Arc<Self>) {
-        let id = self.model_id.clone();
+        let id = self.active_model_id();
         match self
             .models
             .verify(&id, false, &CancelToken::new(), &mut |p| {
@@ -42,6 +43,9 @@ impl Core {
         }
         self.load_engine(true);
         self.auto_rescan();
+        self.purge_stale_vectors();
+        self.advance_update();
+        self.emit_update();
     }
 
     /// Loads the text encoder and (when `reload_index` or none is loaded) the index, publishing the state as it goes.
@@ -49,10 +53,11 @@ impl Core {
     pub(crate) fn load_engine(&self, reload_index: bool) {
         let _serial = lock(&self.load_lock);
         let started = Instant::now();
-        let dir = match self.models.ready_dir(&self.model_id) {
+        let model_id = self.active_model_id();
+        let dir = match self.models.ready_dir(&model_id) {
             Ok(Some(dir)) => dir,
             Ok(None) => {
-                tracing::info!(model = %self.model_id, "model is not installed; search is disabled");
+                tracing::info!(model = %model_id, "model is not installed; search is disabled");
                 lock(&self.engine).text = None;
                 self.index_loaded.store(false, Ordering::SeqCst);
                 self.set_engine_state(|s| {
@@ -73,7 +78,7 @@ impl Core {
             s.stage = Some(EngineStage::TextEncoder);
             s.message = None;
         });
-        let device = match self.load_text_encoder(&dir) {
+        let device = match self.load_text_encoder(&dir, &model_id) {
             Ok(device) => device,
             Err(e) => return self.fail_engine(&e.to_string()),
         };
@@ -126,19 +131,30 @@ impl Core {
         });
     }
 
-    fn load_text_encoder(&self, dir: &Path) -> Result<ActiveDeviceDto, AppError> {
+    fn load_text_encoder(&self, dir: &Path, model_id: &str) -> Result<ActiveDeviceDto, AppError> {
+        // Free the old session (and its GPU memory) before building the new one.
+        lock(&self.engine).text = None;
+        let encoder = self.build_text_encoder(dir)?;
+        let device = ActiveDeviceDto::from(encoder.device());
+        let mut engine = lock(&self.engine);
+        engine.text = Some(encoder);
+        model_id.clone_into(&mut engine.text_model);
+        Ok(device)
+    }
+
+    /// Builds a text encoder from a model folder on the preferred device.
+    pub(crate) fn build_text_encoder(&self, dir: &Path) -> Result<TextEncoder, AppError> {
         let files = ModelFiles::in_dir(dir);
         if !files.missing().is_empty() {
             return Err(AppError::NoModel);
         }
         files.check_preprocessor()?;
         let preference = lock(&self.settings).device.into();
-        // Free the old session (and its GPU memory) before building the new one.
-        lock(&self.engine).text = None;
-        let encoder = TextEncoder::load(&files.text, &files.tokenizer, preference)?;
-        let device = ActiveDeviceDto::from(encoder.device());
-        lock(&self.engine).text = Some(encoder);
-        Ok(device)
+        Ok(TextEncoder::load(
+            &files.text,
+            &files.tokenizer,
+            preference,
+        )?)
     }
 
     /// Reads the whole library into the shared index. The read (2-4 s for a big library, on its own connection)
@@ -147,7 +163,7 @@ impl Core {
     pub(crate) fn load_index(&self) -> Result<(), AppError> {
         let side = self.side_store()?;
         self.index
-            .reload(&side, &self.model_id, WindowConfig::default())?;
+            .reload(&side, &self.active_model_id(), WindowConfig::default())?;
         self.index_loaded.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -214,26 +230,50 @@ impl Core {
                 .caption_template
                 .then(|| settings.query_template.clone())
         };
-        let vector = {
-            let mut engine = lock(&self.engine);
+        let (vector, model) = {
+            let mut guard = lock(&self.engine);
             if self.search_seq.load(Ordering::SeqCst) != seq {
                 return Err(AppError::Superseded);
             }
+            let engine = &mut *guard;
             let Some(encoder) = engine.text.as_mut() else {
-                drop(engine);
+                drop(guard);
                 return Err(self.not_ready());
             };
-            encode_text_query(encoder, query, template.as_deref())?
+            (
+                encode_text_query(encoder, query, template.as_deref())?,
+                engine.text_model.clone(),
+            )
         };
         if self.search_seq.load(Ordering::SeqCst) != seq {
             return Err(AppError::Superseded);
         }
-        self.search_vector(&vector, &req.filters, req.tag_text.as_deref(), req.top_k)
+        self.search_model_vector(
+            &model,
+            &vector,
+            &req.filters,
+            req.tag_text.as_deref(),
+            req.top_k,
+        )
     }
 
-    /// Ranks with an embedded query.
+    /// Ranks with a query embedded by the active model's text encoder (tests).
+    #[cfg(test)]
     pub(crate) fn search_vector(
         &self,
+        vector: &QueryVector,
+        filters: &FiltersDto,
+        tag_text: Option<&str>,
+        top_k: Option<u32>,
+    ) -> Result<SearchResponseDto, AppError> {
+        self.search_model_vector(&self.active_model_id(), vector, filters, tag_text, top_k)
+    }
+
+    /// Ranks with a query embedded by `model`'s text encoder. Refused (`EngineLoading`) when the index holds another
+    /// model's vectors (only in the instant of a model swap): queries are never ranked across models.
+    pub(crate) fn search_model_vector(
+        &self,
+        model: &str,
         vector: &QueryVector,
         filters: &FiltersDto,
         tag_text: Option<&str>,
@@ -243,8 +283,12 @@ impl Core {
         if !self.index_loaded.load(Ordering::SeqCst) {
             return Err(self.not_ready());
         }
-        let results = self.index.read().search(vector, &opts);
-        Ok(self.finish_results(results))
+        let results = {
+            let index = self.index.read();
+            index.ensure_model(model)?;
+            index.search(vector, &opts)
+        };
+        Ok(self.finish_results(model, results))
     }
 
     /// More like this: the row's own embedding is the query. Needs the index, not the text encoder.
@@ -256,12 +300,13 @@ impl Core {
         if !self.index_loaded.load(Ordering::SeqCst) {
             return Err(self.not_ready());
         }
-        let results = self.index.read().more_like_this(
-            GroupId(req.group_id),
-            req.audio_id.map(AudioId),
-            &opts,
-        )?;
-        Ok(self.finish_results(results))
+        let (model, results) = {
+            let index = self.index.read();
+            let results =
+                index.more_like_this(GroupId(req.group_id), req.audio_id.map(AudioId), &opts)?;
+            (index.model_id().to_owned(), results)
+        };
+        Ok(self.finish_results(&model, results))
     }
 
     /// The splice strip of the playing track: every stored window of `audio_id` scored against the query of
@@ -274,24 +319,28 @@ impl Core {
         audio_id: i64,
         main_audio_id: Option<i64>,
     ) -> Result<Option<WindowStripDto>, AppError> {
-        let (query, scale) = {
+        let (query, scale, model) = {
             let recent = lock(&self.recent);
             let found = recent
                 .iter()
                 .find(|r| r.id == search_id)
                 .ok_or(AppError::StaleSearch)?;
-            (found.query.clone(), found.scale)
+            (found.query.clone(), found.scale, found.model.clone())
         };
         if !self.index_loaded.load(Ordering::SeqCst) {
             return Err(self.not_ready());
         }
-        let scores = |id: i64| {
-            self.index
-                .read()
+        let scores = |id: i64| -> Result<Option<Vec<_>>, AppError> {
+            let index = self.index.read();
+            // A search made before a model swap cannot be scored against the new model's vectors.
+            if index.ensure_model(&model).is_err() {
+                return Err(AppError::StaleSearch);
+            }
+            Ok(index
                 .window_scores(AudioId(id), &query, scale)
-                .map(|scores| scores.into_iter().map(Into::into).collect::<Vec<_>>())
+                .map(|scores| scores.into_iter().map(Into::into).collect::<Vec<_>>()))
         };
-        if let Some(own) = scores(audio_id) {
+        if let Some(own) = scores(audio_id)? {
             return Ok(Some(WindowStripDto::new(own, false)));
         }
         let Some(main) = main_audio_id.filter(|&m| m != audio_id) else {
@@ -300,7 +349,7 @@ impl Core {
         if !self.similar_length(audio_id, main)? {
             return Ok(None);
         }
-        Ok(scores(main).map(|windows| WindowStripDto::new(windows, true)))
+        Ok(scores(main)?.map(|windows| WindowStripDto::new(windows, true)))
     }
 
     /// Whether two audios are within [`STRIP_LENGTH_TOLERANCE_SEC`] of each other (true if either length is unknown).
@@ -394,8 +443,9 @@ impl Core {
             .collect()
     }
 
-    /// Turns engine results into the response and remembers query + scale for `window_scores`.
-    fn finish_results(&self, results: SearchResults) -> SearchResponseDto {
+    /// Turns engine results into the response and remembers query, scale and the query's model for
+    /// `window_scores`.
+    fn finish_results(&self, model: &str, results: SearchResults) -> SearchResponseDto {
         let drives = self.drive_labels(&results);
         let starred: HashSet<i64> = lock(&self.store)
             .list_starred()
@@ -406,6 +456,7 @@ impl Core {
             let mut recent = lock(&self.recent);
             recent.push_back(RecentSearch {
                 id,
+                model: model.to_owned(),
                 query: results.query.clone(),
                 scale: results.scale,
             });

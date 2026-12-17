@@ -60,7 +60,7 @@ impl Core {
     /// network.
     pub fn models_overview(&self) -> Result<ModelsOverviewDto, AppError> {
         Ok(ModelsOverviewDto {
-            default_model_id: self.model_id.clone(),
+            default_model_id: self.active_model_id(),
             models_dir: path_string(&self.paths.models()),
             token_set: self.token.get().map(|t| t.is_some()).unwrap_or(false),
             models: self
@@ -154,13 +154,29 @@ impl Core {
         Ok(outcome)
     }
 
-    /// After a model operation succeeded: tell the UI the new status and start the engine if the model is ready now.
+    /// After a model operation succeeded: tell the UI the new status; start the engine if the active model is ready
+    /// now, or move a model update on if its new model is (VC-21).
     fn finish_model_op(self: &Arc<Self>, status: ModelStatus) -> ModelStatusDto {
         let ready = status.is_ready();
+        let is_active = status.id == self.active_model_id();
+        let id = status.id.clone();
         let dto = self.emit_status(status);
-        if ready {
+        if ready && is_active {
             let core = Arc::clone(self);
             spawn_named("vc-engine-load", move || core.load_engine(false));
+        } else if ready {
+            let core = Arc::clone(self);
+            spawn_named("vc-model-update", move || {
+                let is_target = core
+                    .side_store()
+                    .ok()
+                    .and_then(|s| s.target_model().ok().flatten())
+                    .is_some_and(|t| t.id == id);
+                if is_target {
+                    core.advance_update();
+                    core.emit_update();
+                }
+            });
         }
         dto
     }

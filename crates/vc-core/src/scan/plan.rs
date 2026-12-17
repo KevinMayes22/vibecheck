@@ -161,6 +161,9 @@ pub(crate) struct ScanShared<'a> {
     pub root: RootId,
     pub generation: Generation,
     pub model_id: String,
+    /// Re-plan every group (the root was last grouped with older rules): unchanged zips are opened and unchanged
+    /// groups are committed again with the current pack / kind rules. Nothing is re-embedded because of it.
+    pub replan: bool,
     pub config: &'a ScanConfig,
     pub tracker: Tracker<'a>,
     user_cancel: &'a AtomicBool,
@@ -183,12 +186,20 @@ impl<'a> ScanShared<'a> {
             root,
             generation,
             model_id,
+            replan: false,
             config,
             tracker,
             user_cancel,
             abort: AtomicBool::new(false),
             fatal: Mutex::new(None),
         }
+    }
+
+    /// Sets [`ScanShared::replan`].
+    #[must_use]
+    pub fn with_replan(mut self, replan: bool) -> Self {
+        self.replan = replan;
+        self
     }
 
     pub fn store(&self) -> MutexGuard<'_, Store> {

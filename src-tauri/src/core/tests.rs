@@ -978,9 +978,9 @@ fn older_prepare_finishing_later_does_not_displace_the_newer_pin() {
     let seq_a = e.core.play_seq.fetch_add(1, Ordering::SeqCst) + 1;
     let (_, source) = e
         .core
-        .resolve(AudioId(a), &e.core.statuses().unwrap())
+        .resolve(vc_core::store::AudioId(a), &e.core.statuses().unwrap())
         .unwrap();
-    let Source::Archive(location) = source else {
+    let playback::Source::Archive(location) = source else {
         panic!("a zip entry resolves to an archive location");
     };
     let path_a = e.core.extract.get_pinned(&location, &mut |_| {}).unwrap();

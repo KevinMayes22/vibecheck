@@ -49,7 +49,7 @@ struct Candidate {
 }
 
 /// A readable copy of an audio.
-enum Source {
+pub(super) enum Source {
     Loose(PathBuf),
     Archive(ArchiveLocation),
 }
@@ -122,7 +122,7 @@ impl Core {
 
     /// Chooses the best readable location: connected drives first, then loose < zip < nested (PLAN section 4),
     /// falling through when a file has vanished since the last scan.
-    fn resolve(
+    pub(super) fn resolve(
         &self,
         audio_id: AudioId,
         statuses: &[RootStatus],
@@ -190,7 +190,7 @@ impl Core {
         Err(AppError::not_found("location of this track"))
     }
 
-    fn statuses(&self) -> Result<Vec<RootStatus>, AppError> {
+    pub(super) fn statuses(&self) -> Result<Vec<RootStatus>, AppError> {
         self.ensure_roots_loaded()?;
         Ok(read(&self.roots).statuses.clone())
     }
@@ -293,7 +293,7 @@ impl Core {
 
     /// Makes `path` the pinned playing file and releases the one before it, unless a newer play has started since
     /// `play_no` was taken: then `path` (already pinned by `get_pinned`) is released and the newer pin is left alone.
-    fn set_playing_pin(&self, play_no: u64, path: Option<PathBuf>) {
+    pub(super) fn set_playing_pin(&self, play_no: u64, path: Option<PathBuf>) {
         let mut pin = lock(&self.playing_pin);
         if self.play_seq.load(Ordering::SeqCst) != play_no {
             if let Some(path) = path {

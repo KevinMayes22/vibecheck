@@ -53,6 +53,8 @@ mod progress;
 mod queue;
 mod reader;
 #[cfg(test)]
+mod smoke;
+#[cfg(test)]
 mod tests;
 mod writer;
 

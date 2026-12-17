@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use super::AudioEmbedder;
 use super::budget::Budget;
-use super::plan::{Decoded, DecodeJob, EmbedJob, ItemError, MemberResult, ScanShared, ToWriter};
+use super::plan::{DecodeJob, Decoded, EmbedJob, ItemError, MemberResult, ScanShared, ToWriter};
 use crate::audio::{self, ResamplePath, Resampler, TARGET_SAMPLE_RATE};
 use crate::model::{FEATURE_LEN, MelExtractor, fit_window};
 use crate::store::{EMBEDDING_DIM, WindowEmbedding};
@@ -78,7 +78,8 @@ pub(crate) fn decode_worker(
             .iter()
             .zip(features.chunks_exact_mut(FEATURE_LEN))
         {
-            let done = fit_window(&w.samples).and_then(|(fitted, _)| mel.extract_into(&fitted, out));
+            let done =
+                fit_window(&w.samples).and_then(|(fitted, _)| mel.extract_into(&fitted, out));
             if let Err(e) = done {
                 failed = Some(ItemError::new(format!("features: {e}"), false));
                 break;
@@ -94,7 +95,11 @@ pub(crate) fn decode_worker(
             duration_secs: analyzed.info.duration_secs,
             sample_rate: analyzed.info.sample_rate,
             tags: analyzed.tags,
-            starts: analyzed.windows.iter().map(|w| w.start_sec as f32).collect(),
+            starts: analyzed
+                .windows
+                .iter()
+                .map(|w| w.start_sec as f32)
+                .collect(),
             features,
             permit,
         };

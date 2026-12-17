@@ -282,7 +282,28 @@ fn worker(shared: &Shared) {
             shared.lock().progress = Some(p.clone());
             (shared.listener)(ScanEvent::Progress(p.clone()));
         };
-        let report = scan_root(&shared.ctx, root, &cancel, &on_progress);
+        // A bug in a scan must not take the queue down with it: report it as a failed scan and carry on.
+        let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            scan_root(&shared.ctx, root, &cancel, &on_progress)
+        }))
+        .unwrap_or_else(|panic| {
+            let what = panic
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            let mut progress = ScanProgress::new(root);
+            progress.phase = super::ScanPhase::Done;
+            ScanReport {
+                root_id: root,
+                outcome: super::ScanOutcome::Failed {
+                    error: format!("internal error: {what}"),
+                },
+                progress,
+                elapsed: std::time::Duration::ZERO,
+                missing_path: None,
+            }
+        });
         {
             let mut s = shared.lock();
             s.running = None;

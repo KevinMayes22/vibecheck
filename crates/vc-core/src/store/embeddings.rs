@@ -103,10 +103,7 @@ impl Store {
         windows: &[WindowEmbedding],
     ) -> Result<()> {
         // Validate and encode before touching the DB.
-        let blobs = windows
-            .iter()
-            .map(encode)
-            .collect::<Result<Vec<_>>>()?;
+        let blobs = windows.iter().map(encode).collect::<Result<Vec<_>>>()?;
         self.atomic(|s| {
             s.conn().execute(
                 "DELETE FROM embeddings WHERE audio_id = ?1 AND model_id = ?2",

@@ -13,6 +13,7 @@
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::{Result, SearchIndex};
+use crate::audio::WindowConfig;
 use crate::store::{AudioId, GcReport, GroupId, Store, WindowEmbedding};
 
 /// A [`SearchIndex`] behind a read/write lock with a serialized updater (see the module docs).
@@ -49,10 +50,20 @@ impl SharedIndex {
         self.read().model_id().to_owned()
     }
 
-    /// Replaces the whole index (model swap, full reload).
+    /// Replaces the whole index with one loaded elsewhere. Prefer [`SharedIndex::reload`] while a scan may be
+    /// committing: an index loaded before taking the updater can miss a commit that lands in between.
     pub fn replace(&self, index: SearchIndex) {
         let _updater = self.lock_updater();
         *self.write() = index;
+    }
+
+    /// Loads a fresh index of `model_id` from the store **under the updater** (model swap, full reload), so every
+    /// commit is either in the loaded snapshot or applied after it. Searches keep using the old index meanwhile.
+    pub fn reload(&self, store: &Store, model_id: &str, windows: WindowConfig) -> Result<()> {
+        let _updater = self.lock_updater();
+        let index = SearchIndex::load(store, model_id, windows)?;
+        *self.write() = index;
+        Ok(())
     }
 
     /// After tracks were committed: sets the vectors of `vectors` (ignored unless `model_id` is the index's model),

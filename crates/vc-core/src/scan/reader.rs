@@ -135,10 +135,14 @@ impl<'s, 'a> Reader<'s, 'a> {
 
     /// Walks and plans the whole root (or until cancelled). Senders drop when this returns.
     pub fn run(mut self) {
-        self.sh.tracker.update(|p| p.phase = super::ScanPhase::Walking);
+        self.sh
+            .tracker
+            .update(|p| p.phase = super::ScanPhase::Walking);
         self.sh.tracker.flush();
         let dirs = self.walk();
-        self.sh.tracker.update(|p| p.phase = super::ScanPhase::Scanning);
+        self.sh
+            .tracker
+            .update(|p| p.phase = super::ScanPhase::Scanning);
         self.sh.tracker.flush();
         for dir in &dirs {
             if self.sh.stopped() {
@@ -291,7 +295,11 @@ impl<'s, 'a> Reader<'s, 'a> {
     fn group_unchanged(&self, group_type: GroupType, members: &[Prepared]) -> Option<bool> {
         let ids: Vec<(AudioId, bool, bool)> = members
             .iter()
-            .map(|m| m.existing.as_ref().map(|l| (l.audio_id, m.embedded, m.is_main)))
+            .map(|m| {
+                m.existing
+                    .as_ref()
+                    .map(|l| (l.audio_id, m.embedded, m.is_main))
+            })
             .collect::<Option<_>>()?;
         self.db(|s| {
             let Some(first) = ids.first() else {
@@ -357,9 +365,7 @@ impl<'s, 'a> Reader<'s, 'a> {
             if !matches!(state, MemberState::Pending) {
                 m.loaded = None;
             }
-            duplicates.push(
-                m.embedded && !m.unchanged && matches!(state, MemberState::Ready),
-            );
+            duplicates.push(m.embedded && !m.unchanged && matches!(state, MemberState::Ready));
             states.push(state);
         }
 
@@ -394,7 +400,9 @@ impl<'s, 'a> Reader<'s, 'a> {
         let mut jobs: Vec<(usize, LoadedSource, Option<String>)> = Vec::new();
         let mut planned = Vec::with_capacity(members.len());
         let mut parts = Vec::with_capacity(members.len());
-        for (i, ((m, state), duplicate)) in members.into_iter().zip(states).zip(duplicates).enumerate() {
+        for (i, ((m, state), duplicate)) in
+            members.into_iter().zip(states).zip(duplicates).enumerate()
+        {
             let (crc32, content_size) = m.identity.as_ref().map_or((0, m.size), |(s, c)| (*c, *s));
             if let Some(loaded) = m.loaded {
                 let ext = extension_of(&m.display).map(str::to_owned);
@@ -489,7 +497,16 @@ impl<'s, 'a> Reader<'s, 'a> {
                 let rel = &rels[file.index];
                 let abs = join_rel(&self.root_path, rel);
                 let size = i64::try_from(stat.size).unwrap_or(i64::MAX);
-                let mut m = self.prepared(file, LocationSource::Loose { rel_path: rel.clone() }, rel.clone(), size, stat.mtime, vec![rel.clone()]);
+                let mut m = self.prepared(
+                    file,
+                    LocationSource::Loose {
+                        rel_path: rel.clone(),
+                    },
+                    rel.clone(),
+                    size,
+                    stat.mtime,
+                    vec![rel.clone()],
+                );
                 self.sh.tracker.update(|p| p.current = Some(rel.clone()));
                 let root = self.sh.root;
                 let Some(existing) = self.db(|s| s.find_loose_location(root, rel)) else {
@@ -508,7 +525,10 @@ impl<'s, 'a> Reader<'s, 'a> {
                 } else if m.embedded {
                     match audio::load_file(&abs, max) {
                         Ok(loaded) => {
-                            let id = (i64::try_from(loaded.size()).unwrap_or(i64::MAX), loaded.crc32);
+                            let id = (
+                                i64::try_from(loaded.size()).unwrap_or(i64::MAX),
+                                loaded.crc32,
+                            );
                             m.loaded = Some(loaded);
                             Ok(id)
                         }
@@ -524,7 +544,8 @@ impl<'s, 'a> Reader<'s, 'a> {
             let root_path = self.root_path.clone();
             let mut fetch = |i: usize| -> Result<LoadedSource, ItemError> {
                 let rel = &rels[group.members[i].index];
-                audio::load_file(&join_rel(&root_path, rel), max).map_err(|e| ItemError::from_audio(&e))
+                audio::load_file(&join_rel(&root_path, rel), max)
+                    .map_err(|e| ItemError::from_audio(&e))
             };
             self.plan_group(&group, members, None, None, &mut fetch);
         }
@@ -539,8 +560,15 @@ impl<'s, 'a> Reader<'s, 'a> {
         self.sh.tracker.update(|p| p.current = Some(rel.clone()));
         let model = self.sh.model_id.clone();
         let Some((container, skip)) = self.db(|s| {
-            let c = s.ensure_container(root, &ContainerSource::OnDisk { rel_path: rel.clone() }, generation)?;
-            let skip = c.is_unchanged(size, stat.mtime) && !s.container_needs_embeddings(c.id, &model)?;
+            let c = s.ensure_container(
+                root,
+                &ContainerSource::OnDisk {
+                    rel_path: rel.clone(),
+                },
+                generation,
+            )?;
+            let skip =
+                c.is_unchanged(size, stat.mtime) && !s.container_needs_embeddings(c.id, &model)?;
             if skip {
                 s.mark_container_seen(c.id, generation)?;
             } else {
@@ -572,7 +600,10 @@ impl<'s, 'a> Reader<'s, 'a> {
             }
         };
         self.sh.tracker.update(|p| p.zips_opened += 1);
-        self.send(ToWriter::ContainerOpened { id: container, parent: None });
+        self.send(ToWriter::ContainerOpened {
+            id: container,
+            parent: None,
+        });
         let ctx = ZipCtx {
             container,
             error_container: container,
@@ -588,7 +619,11 @@ impl<'s, 'a> Reader<'s, 'a> {
             retry |= self.scan_inner(&mut reader, entry, &ctx);
         }
         let stat = (!self.sh.stopped()).then_some((size, stat.mtime));
-        self.send(ToWriter::ContainerDone { id: container, stat, retry });
+        self.send(ToWriter::ContainerDone {
+            id: container,
+            stat,
+            retry,
+        });
         self.sh.tracker.update(|p| p.zips_done += 1);
     }
 
@@ -602,21 +637,34 @@ impl<'s, 'a> Reader<'s, 'a> {
 
     /// An inner zip: spooled and read only when it is new or changed. Returns true when it failed for a transient
     /// reason (its outer zip must then be read again next time).
-    fn scan_inner(&mut self, outer: &mut FileZipReader, entry: &ZipEntry, outer_ctx: &ZipCtx<'_>) -> bool {
+    fn scan_inner(
+        &mut self,
+        outer: &mut FileZipReader,
+        entry: &ZipEntry,
+        outer_ctx: &ZipCtx<'_>,
+    ) -> bool {
         let display = format!("{} > {}", outer_ctx.display, entry.path);
         if let Err(e) = outer.check_inner(entry) {
             let e = ItemError::from_archive(&e);
-            self.sh.record_error(Some(outer_ctx.error_container), &display, &e.message);
+            self.sh
+                .record_error(Some(outer_ctx.error_container), &display, &e.message);
             return e.retry;
         }
         let (root, generation) = (self.sh.root, self.sh.generation);
         let model = self.sh.model_id.clone();
         // An inner zip's "stat" is its (size, CRC32) in the outer central directory (it has no reliable mtime).
-        let stat = (i64::try_from(entry.size).unwrap_or(i64::MAX), i64::from(entry.crc32));
-        let source = ContainerSource::Inner { parent: outer_ctx.container, entry_path: entry.path.clone() };
+        let stat = (
+            i64::try_from(entry.size).unwrap_or(i64::MAX),
+            i64::from(entry.crc32),
+        );
+        let source = ContainerSource::Inner {
+            parent: outer_ctx.container,
+            entry_path: entry.path.clone(),
+        };
         let Some((container, skip)) = self.db(|s| {
             let c = s.ensure_container(root, &source, generation)?;
-            let skip = c.is_unchanged(stat.0, stat.1) && !s.container_needs_embeddings(c.id, &model)?;
+            let skip =
+                c.is_unchanged(stat.0, stat.1) && !s.container_needs_embeddings(c.id, &model)?;
             if skip {
                 s.mark_container_seen(c.id, generation)?;
             }
@@ -627,12 +675,15 @@ impl<'s, 'a> Reader<'s, 'a> {
         if skip {
             return false;
         }
-        self.sh.tracker.update(|p| p.current = Some(display.clone()));
+        self.sh
+            .tracker
+            .update(|p| p.current = Some(display.clone()));
         let mut spooled = match self.spool.spool(outer, entry, &mut |_| {}) {
             Ok(s) => s,
             Err(e) => {
                 let e = ItemError::from_archive(&e);
-                self.sh.record_error(Some(outer_ctx.error_container), &display, &e.message);
+                self.sh
+                    .record_error(Some(outer_ctx.error_container), &display, &e.message);
                 self.db(|s| s.mark_container_seen(container, generation));
                 return e.retry;
             }
@@ -641,12 +692,16 @@ impl<'s, 'a> Reader<'s, 'a> {
             Ok(l) => l,
             Err(e) => {
                 let e = ItemError::from_archive(&e);
-                self.sh.record_error(Some(outer_ctx.error_container), &display, &e.message);
+                self.sh
+                    .record_error(Some(outer_ctx.error_container), &display, &e.message);
                 self.db(|s| s.mark_container_seen(container, generation));
                 return e.retry;
             }
         };
-        self.send(ToWriter::ContainerOpened { id: container, parent: Some(outer_ctx.container) });
+        self.send(ToWriter::ContainerOpened {
+            id: container,
+            parent: Some(outer_ctx.container),
+        });
         let mut parts = outer_ctx.parts.clone();
         parts.push(entry.path.as_str());
         let ctx = ZipCtx {
@@ -667,13 +722,20 @@ impl<'s, 'a> Reader<'s, 'a> {
             }
         }
         let done = (!self.sh.stopped()).then_some(stat);
-        self.send(ToWriter::ContainerDone { id: container, stat: done, retry: false });
+        self.send(ToWriter::ContainerDone {
+            id: container,
+            stat: done,
+            retry: false,
+        });
         false
     }
 
     /// Groups and plans the audio entries of one zip.
     fn scan_entries(&mut self, reader: &mut FileZipReader, entries: &[ZipEntry], ctx: &ZipCtx<'_>) {
-        let audio: Vec<&ZipEntry> = entries.iter().filter(|e| e.kind == crate::archive::EntryKind::Audio).collect();
+        let audio: Vec<&ZipEntry> = entries
+            .iter()
+            .filter(|e| e.kind == crate::archive::EntryKind::Audio)
+            .collect();
         // One zip can list the same path twice; a location is unique per path, and playback finds an entry by
         // path, so keep the entry `find` returns and report the others.
         let mut by_path: HashMap<&str, usize> = HashMap::new();
@@ -697,7 +759,11 @@ impl<'s, 'a> Reader<'s, 'a> {
                     }
                 }
                 Err(err) => {
-                    self.sh.record_error(Some(ctx.error_container), &format!("{} > {}", ctx.display, e.path), &err.to_string());
+                    self.sh.record_error(
+                        Some(ctx.error_container),
+                        &format!("{} > {}", ctx.display, e.path),
+                        &err.to_string(),
+                    );
                 }
             }
             self.sh.record_error(
@@ -707,7 +773,9 @@ impl<'s, 'a> Reader<'s, 'a> {
             );
         }
         kept.sort_by_key(|e| e.index);
-        self.sh.tracker.update(|p| p.files_found += kept.len() as u64);
+        self.sh
+            .tracker
+            .update(|p| p.files_found += kept.len() as u64);
 
         let container = ctx.container;
         let Some(existing) = self.db(|s| s.locations_in_container(container)) else {
@@ -732,7 +800,10 @@ impl<'s, 'a> Reader<'s, 'a> {
                 let size = i64::try_from(e.size).unwrap_or(i64::MAX);
                 let mut m = self.prepared(
                     file,
-                    LocationSource::Entry { container_id: container, entry_path: e.path.clone() },
+                    LocationSource::Entry {
+                        container_id: container,
+                        entry_path: e.path.clone(),
+                    },
                     display,
                     size,
                     e.mtime.unwrap_or(0),
@@ -744,7 +815,8 @@ impl<'s, 'a> Reader<'s, 'a> {
                     let Some(audio) = self.db(|s| s.get_audio(audio_id)) else {
                         return;
                     };
-                    m.unchanged = audio.is_some_and(|a| a.spec.size == size && a.spec.crc32 == e.crc32);
+                    m.unchanged =
+                        audio.is_some_and(|a| a.spec.size == size && a.spec.crc32 == e.crc32);
                 }
                 m.existing = stored;
                 m.identity = match e.skip_error() {
@@ -754,9 +826,17 @@ impl<'s, 'a> Reader<'s, 'a> {
                 members.push(m);
             }
             let mut fetch = |i: usize| -> Result<LoadedSource, ItemError> {
-                reader.load_entry(kept[group.members[i].index], max).map_err(|e| ItemError::from_archive(&e))
+                reader
+                    .load_entry(kept[group.members[i].index], max)
+                    .map_err(|e| ItemError::from_archive(&e))
             };
-            self.plan_group(&group, members, Some(container), Some(ctx.error_container), &mut fetch);
+            self.plan_group(
+                &group,
+                members,
+                Some(container),
+                Some(ctx.error_container),
+                &mut fetch,
+            );
         }
     }
 }

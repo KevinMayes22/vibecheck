@@ -74,8 +74,8 @@ use crate::store::{
 pub use catalog::CatalogDelta;
 use catalog::{AudioMeta, Catalog, DeltaKind, GroupMeta};
 pub use matrix::MatrixBytes;
-pub use shared::SharedIndex;
 use matrix::{AudioScore, Matrix};
+pub use shared::SharedIndex;
 
 /// Errors from the search engine.
 #[derive(Debug, thiserror::Error)]

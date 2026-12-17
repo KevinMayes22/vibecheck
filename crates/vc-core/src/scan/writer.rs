@@ -50,7 +50,10 @@ pub(crate) struct Writer<'s, 'a> {
 }
 
 /// The member's outcome as `Ok(decoded, if any)` or the reason it is left out.
-fn outcome(state: &MemberState, result: Option<MemberResult>) -> Result<Option<Decoded>, ItemError> {
+fn outcome(
+    state: &MemberState,
+    result: Option<MemberResult>,
+) -> Result<Option<Decoded>, ItemError> {
     match (state, result) {
         (MemberState::Failed(e), _) => Err(e.clone()),
         (MemberState::Ready, _) => Ok(None),
@@ -209,9 +212,7 @@ impl<'s, 'a> Writer<'s, 'a> {
         for (m, r) in plan.members.iter().zip(results) {
             outcomes.push(outcome(&m.state, r));
         }
-        let retry = outcomes
-            .iter()
-            .any(|o| o.as_ref().is_err_and(|e| e.retry));
+        let retry = outcomes.iter().any(|o| o.as_ref().is_err_and(|e| e.retry));
         let store = self.sh.store();
         let committed = store.atomic(|s| self.commit(s, &plan, &mut outcomes));
         let committed = match committed {
@@ -248,7 +249,8 @@ impl<'s, 'a> Writer<'s, 'a> {
         }
         drop(store);
         for (display, message) in errors {
-            self.sh.record_error(plan.error_container, &display, &message);
+            self.sh
+                .record_error(plan.error_container, &display, &message);
         }
         if let Some(c) = &committed {
             self.sh.tracker.update(|p| {

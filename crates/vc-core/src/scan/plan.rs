@@ -31,10 +31,7 @@ impl ItemError {
     }
 
     pub fn from_audio(e: &crate::audio::AudioError) -> Self {
-        Self::new(
-            e.to_string(),
-            matches!(e, crate::audio::AudioError::Io(_)),
-        )
+        Self::new(e.to_string(), matches!(e, crate::audio::AudioError::Io(_)))
     }
 
     pub fn from_archive(e: &crate::archive::ArchiveError) -> Self {
@@ -42,7 +39,10 @@ impl ItemError {
         use crate::audio::AudioError;
         let retry = matches!(
             e,
-            A::Io(_) | A::InsufficientSpace { .. } | A::Changed { .. } | A::Audio(AudioError::Io(_))
+            A::Io(_)
+                | A::InsufficientSpace { .. }
+                | A::Changed { .. }
+                | A::Audio(AudioError::Io(_))
         );
         Self::new(e.to_string(), retry)
     }
@@ -212,10 +212,7 @@ impl<'a> ScanShared<'a> {
     }
 
     pub fn fatal(&self) -> Option<String> {
-        self.fatal
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        self.fatal.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     /// Records a scan error for the root (store failures here are fatal).

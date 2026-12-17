@@ -17,9 +17,7 @@ use super::*;
 use crate::audio::WindowConfig;
 use crate::model::FEATURE_LEN;
 use crate::search::{QueryVector, SearchIndex, SearchOptions};
-use crate::store::{
-    AudioId, EMBEDDING_DIM, GroupType, LocationKind, RootAvailability, TrackKind,
-};
+use crate::store::{AudioId, EMBEDDING_DIM, GroupType, LocationKind, RootAvailability, TrackKind};
 use crate::volumes::{self, FakeVolumes, RootAdded};
 
 const MODEL: &str = "fake-model";
@@ -212,7 +210,10 @@ impl Lib {
 
     /// Moves a file's mtime forward so a rewrite is always seen as a change.
     fn bump_mtime(&self, rel: &str) {
-        let f = fs::File::options().write(true).open(self.path(rel)).unwrap();
+        let f = fs::File::options()
+            .write(true)
+            .open(self.path(rel))
+            .unwrap();
         f.set_modified(SystemTime::now() + Duration::from_secs(120))
             .unwrap();
     }
@@ -254,7 +255,15 @@ impl Lib {
                 .collect();
             let q = QueryVector::new(q).unwrap();
             let key = |r: &crate::search::ResultRow| {
-                (r.group_id, r.audio_id, r.name.clone(), r.pack.clone(), r.kind, r.members.len(), r.online)
+                (
+                    r.group_id,
+                    r.audio_id,
+                    r.name.clone(),
+                    r.pack.clone(),
+                    r.kind,
+                    r.members.len(),
+                    r.online,
+                )
             };
             let a: Vec<_> = live.search(&q, &opts).rows.iter().map(key).collect();
             let b: Vec<_> = fresh.search(&q, &opts).rows.iter().map(key).collect();
@@ -291,17 +300,28 @@ fn audio_of(store: &Store, root: RootId, rel: &str) -> AudioId {
 }
 
 fn group_named<'g>(groups: &'g [crate::store::Group], name: &str) -> &'g crate::store::Group {
-    groups
-        .iter()
-        .find(|g| g.name == name)
-        .unwrap_or_else(|| panic!("no group {name}: {:?}", groups.iter().map(|g| &g.name).collect::<Vec<_>>()))
+    groups.iter().find(|g| g.name == name).unwrap_or_else(|| {
+        panic!(
+            "no group {name}: {:?}",
+            groups.iter().map(|g| &g.name).collect::<Vec<_>>()
+        )
+    })
 }
 
 /// A small mixed library: a song with versions, takes, a single, a zip and a nested zip, junk.
 fn mixed(lib: &Lib) {
-    lib.write("Synthwave Pack/Neon Mall/Neon Mall Main.wav", &sine(220.0, 31.0));
-    lib.write("Synthwave Pack/Neon Mall/Neon Mall Intensity 1.wav", &sine(230.0, 1.0));
-    lib.write("Synthwave Pack/Neon Mall/Neon Mall Cut 30.wav", &sine(240.0, 1.0));
+    lib.write(
+        "Synthwave Pack/Neon Mall/Neon Mall Main.wav",
+        &sine(220.0, 31.0),
+    );
+    lib.write(
+        "Synthwave Pack/Neon Mall/Neon Mall Intensity 1.wav",
+        &sine(230.0, 1.0),
+    );
+    lib.write(
+        "Synthwave Pack/Neon Mall/Neon Mall Cut 30.wav",
+        &sine(240.0, 1.0),
+    );
     lib.write("Fight SFX/Sword Combo A.wav", &sine(500.0, 1.0));
     lib.write("Fight SFX/Sword Combo B.wav", &sine(510.0, 1.0));
     lib.write("Fight SFX/Sword Combo C.wav", &sine(520.0, 1.0));
@@ -355,8 +375,15 @@ fn first_scan_groups_songs_takes_singles_and_reads_zips() {
     assert_eq!(neon.kind, TrackKind::Music);
     let main = audio_of(&s, lib.root, "Synthwave Pack/Neon Mall/Neon Mall Main.wav");
     assert_eq!(neon.main_audio_id, Some(main));
-    let labels: Vec<(&str, bool)> = neon.members.iter().map(|m| (m.label.as_str(), m.embedded)).collect();
-    assert_eq!(labels, [("Main", true), ("Intensity 1", false), ("Cut 30", false)]);
+    let labels: Vec<(&str, bool)> = neon
+        .members
+        .iter()
+        .map(|m| (m.label.as_str(), m.embedded))
+        .collect();
+    assert_eq!(
+        labels,
+        [("Main", true), ("Intensity 1", false), ("Cut 30", false)]
+    );
     for m in &neon.members {
         assert_eq!(s.has_embeddings(m.audio_id, MODEL).unwrap(), m.embedded);
     }
@@ -369,13 +396,19 @@ fn first_scan_groups_songs_takes_singles_and_reads_zips() {
     assert!(sword.members.iter().all(|m| m.embedded) && sword.members.len() == 3);
 
     let bell = group_named(&groups, "Lonely Bell");
-    assert_eq!((bell.group_type, bell.kind), (GroupType::Single, TrackKind::Sfx));
+    assert_eq!(
+        (bell.group_type, bell.kind),
+        (GroupType::Single, TrackKind::Sfx)
+    );
 
     let calm = group_named(&groups, "Calm");
     assert_eq!(calm.group_type, GroupType::Song);
     assert_eq!(calm.pack, "Ambient Pack", "zip vendor timestamp stripped");
     let fire = group_named(&groups, "Fire Crackle");
-    assert_eq!(fire.pack, "Fire SFX", "nested entries take the inner zip's pack");
+    assert_eq!(
+        fire.pack, "Fire SFX",
+        "nested entries take the inner zip's pack"
+    );
     assert_eq!(fire.kind, TrackKind::Sfx);
     let fire_loc = s.locations_for_audio(fire.members[0].audio_id).unwrap();
     assert_eq!(fire_loc[0].kind, LocationKind::Nested);
@@ -394,7 +427,11 @@ fn noop_rescan_reads_no_audio_and_opens_no_zips() {
     assert_eq!(pruned(&r), (0, 0, 0));
     let p = &r.progress;
     assert_eq!((p.embedded, p.errors, p.zips_opened), (0, 0, 0), "{p:?}");
-    assert_eq!((p.zips_skipped, p.skipped, p.files_done), (1, 7, 7), "{p:?}");
+    assert_eq!(
+        (p.zips_skipped, p.skipped, p.files_done),
+        (1, 7, 7),
+        "{p:?}"
+    );
     assert_eq!(lib.windows_embedded(), before);
 
     // Proof that the zip is not opened: replace its bytes with garbage of the same size and mtime.
@@ -466,9 +503,18 @@ fn replaced_zip_keeps_unchanged_entries_and_re_embeds_changed_ones() {
     assert_eq!(r.progress.zips_opened, 1);
     assert_eq!(r.progress.embedded, 2, "only the changed and the new entry");
     let (locations, _, audio) = pruned(&r);
-    assert_eq!((locations, audio), (1, 2), "Gone.wav's location; old Change + Gone content");
+    assert_eq!(
+        (locations, audio),
+        (1, 2),
+        "Gone.wav's location; old Change + Gone content"
+    );
     assert!(s.has_embeddings(keep_before, MODEL).unwrap());
-    assert_eq!(s.group_of_audio(keep_before).unwrap().map(|g| s.is_starred(g).unwrap()), Some(true));
+    assert_eq!(
+        s.group_of_audio(keep_before)
+            .unwrap()
+            .map(|g| s.is_starred(g).unwrap()),
+        Some(true)
+    );
     lib.assert_index_fresh();
 }
 
@@ -476,7 +522,10 @@ fn replaced_zip_keeps_unchanged_entries_and_re_embeds_changed_ones() {
 fn moved_file_and_renamed_zip_keep_embeddings_groups_and_stars() {
     let lib = Lib::new();
     lib.write("A/Rain.wav", &sine(600.0, 1.0));
-    lib.zip("Old Name.zip", vec![Item::File("Pack/Thunder.wav", sine(610.0, 1.0))]);
+    lib.zip(
+        "Old Name.zip",
+        vec![Item::File("Pack/Thunder.wav", sine(610.0, 1.0))],
+    );
     completed(&lib.scan());
     let s = lib.store();
     let rain = audio_of(&s, lib.root, "A/Rain.wav");
@@ -509,7 +558,10 @@ fn same_audio_loose_in_zip_and_nested_is_embedded_once_with_three_locations() {
     let inner = zip_bytes(vec![Item::File("Inner/Hit.wav", bytes.clone())]);
     lib.zip(
         "Outer.zip",
-        vec![Item::File("Outer/Hit.wav", bytes.clone()), Item::File("Inner.zip", inner)],
+        vec![
+            Item::File("Outer/Hit.wav", bytes.clone()),
+            Item::File("Inner.zip", inner),
+        ],
     );
     let r = lib.scan();
     completed(&r);
@@ -519,13 +571,25 @@ fn same_audio_loose_in_zip_and_nested_is_embedded_once_with_three_locations() {
     let s = lib.store();
     assert_eq!(s.count_audio().unwrap(), 1);
     let a = audio_of(&s, lib.root, "Loose/Hit.wav");
-    let kinds: BTreeSet<LocationKind> = s.locations_for_audio(a).unwrap().iter().map(|l| l.kind).collect();
-    assert_eq!(kinds, [LocationKind::Loose, LocationKind::Zip, LocationKind::Nested].into());
+    let kinds: BTreeSet<LocationKind> = s
+        .locations_for_audio(a)
+        .unwrap()
+        .iter()
+        .map(|l| l.kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        [LocationKind::Loose, LocationKind::Zip, LocationKind::Nested].into()
+    );
     assert_eq!(s.list_groups().unwrap().len(), 1);
     lib.assert_index_fresh();
     let opts = SearchOptions::default();
     let q = QueryVector::new(vec![1.0; EMBEDDING_DIM]).unwrap();
-    assert_eq!(lib.index().read().search(&q, &opts).rows.len(), 1, "shown once");
+    assert_eq!(
+        lib.index().read().search(&q, &opts).rows.len(),
+        1,
+        "shown once"
+    );
 }
 
 #[test]
@@ -539,7 +603,12 @@ fn deleted_file_is_pruned_and_leaves_the_index() {
     let r = lib.scan();
     assert_eq!(pruned(&r), (1, 0, 1));
     assert!(s.get_audio(bell).unwrap().is_none());
-    assert!(lib.index().read().more_like_this_query(crate::store::GroupId(i64::MAX), None).is_err());
+    assert!(
+        lib.index()
+            .read()
+            .more_like_this_query(crate::store::GroupId(i64::MAX), None)
+            .is_err()
+    );
     lib.assert_index_fresh();
     assert_eq!(lib.index().read().audio_count(), 7);
 }
@@ -559,11 +628,21 @@ fn offline_or_unconfirmed_volume_is_never_pruned() {
     assert_eq!(s.count_locations(lib.root).unwrap(), locations);
 
     // The disk comes back with another volume GUID (same serial and label): readable, but not trusted for pruning.
-    let vol = lib.root_dir.parent().unwrap().to_string_lossy().into_owned();
-    let new_key = lib.fake.rekey(&lib.key, "{99999999-2222-3333-4444-555555555555}");
+    let vol = lib
+        .root_dir
+        .parent()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let new_key = lib
+        .fake
+        .rekey(&lib.key, "{99999999-2222-3333-4444-555555555555}");
     lib.fake.plug(&new_key, &[&vol]);
     let r = lib.scan();
-    assert_eq!(completed(&r), &PruneOutcome::Skipped(RootAvailability::VolumeUnconfirmed));
+    assert_eq!(
+        completed(&r),
+        &PruneOutcome::Skipped(RootAvailability::VolumeUnconfirmed)
+    );
     assert_eq!(s.count_locations(lib.root).unwrap(), locations);
 }
 
@@ -577,7 +656,11 @@ fn vanished_root_asks_and_deletes_nothing_until_confirmed() {
     fs::remove_dir_all(&lib.root_dir).unwrap();
     lib.fake.remove_dir(&lib.key, "Music");
     let r = lib.scan();
-    assert!(matches!(r.outcome, ScanOutcome::RootMissing { .. }), "{:?}", r.outcome);
+    assert!(
+        matches!(r.outcome, ScanOutcome::RootMissing { .. }),
+        "{:?}",
+        r.outcome
+    );
     assert_eq!(r.missing_path.as_deref(), Some(lib.root_dir.as_path()));
     assert_eq!(s.count_audio().unwrap(), audio);
     assert_eq!(s.get_root(lib.root).unwrap().map(|r| r.id), Some(lib.root));
@@ -588,22 +671,41 @@ fn cancel_mid_scan_then_resume_embeds_only_what_is_missing() {
     let cancel = Arc::new(AtomicBool::new(false));
     let lib = Lib::with_embedder(Some((2, Arc::clone(&cancel))));
     for i in 0..12 {
-        lib.write(&format!("Hits/Hit {i:02} Solo.wav"), &sine(1000.0 + 37.0 * i as f32, 1.0));
+        lib.write(
+            &format!("Hits/Hit {i:02} Solo.wav"),
+            &sine(1000.0 + 37.0 * i as f32, 1.0),
+        );
     }
     lib.zip(
         "Pack.zip",
         (0..6)
-            .map(|i| Item::File(Box::leak(format!("P/Z{i}.wav").into_boxed_str()), sine(2000.0 + 41.0 * i as f32, 1.0)))
+            .map(|i| {
+                Item::File(
+                    Box::leak(format!("P/Z{i}.wav").into_boxed_str()),
+                    sine(2000.0 + 41.0 * i as f32, 1.0),
+                )
+            })
             .collect(),
     );
     lib.write("Hits/Gone.wav", &sine(3000.0, 1.0));
     completed_or_cancelled(&lib.scan_with(&cancel), true);
     let s = lib.store();
-    let committed_first = s.list_groups().unwrap().iter().filter(|g| s.has_embeddings(g.members[0].audio_id, MODEL).unwrap()).count();
-    assert!(committed_first < 19, "the cancel must stop the scan early ({committed_first} committed)");
+    let committed_first = s
+        .list_groups()
+        .unwrap()
+        .iter()
+        .filter(|g| s.has_embeddings(g.members[0].audio_id, MODEL).unwrap())
+        .count();
+    assert!(
+        committed_first < 19,
+        "the cancel must stop the scan early ({committed_first} committed)"
+    );
     // Cancelled: nothing is pruned even though a file vanished meanwhile.
     fs::remove_file(lib.path("Hits/Gone.wav")).unwrap();
-    let gone_still_there = s.find_loose_location(lib.root, "Hits/Gone.wav").unwrap().is_some();
+    let gone_still_there = s
+        .find_loose_location(lib.root, "Hits/Gone.wav")
+        .unwrap()
+        .is_some();
 
     cancel.store(false, Ordering::SeqCst);
     // From now on the embedder no longer cancels (its counter is past the threshold, but the flag is ours).
@@ -619,10 +721,26 @@ fn cancel_mid_scan_then_resume_embeds_only_what_is_missing() {
         .filter(|g| s.has_embeddings(g.members[0].audio_id, MODEL).unwrap())
         .count();
     assert_eq!(embedded_total, 18, "12 loose + 6 zip entries");
-    assert_eq!(r.progress.embedded as usize, 18 - committed_first, "committed tracks are not embedded again");
-    assert_eq!(s.find_loose_location(lib.root, "Hits/Gone.wav").unwrap(), None);
+    assert_eq!(
+        r.progress.embedded as usize,
+        18 - committed_first,
+        "committed tracks are not embedded again"
+    );
+    assert_eq!(
+        s.find_loose_location(lib.root, "Hits/Gone.wav").unwrap(),
+        None
+    );
     if gone_still_there {
-        assert!(matches!(prune, PruneOutcome::Pruned { locations_removed: 1, .. }), "{prune:?}");
+        assert!(
+            matches!(
+                prune,
+                PruneOutcome::Pruned {
+                    locations_removed: 1,
+                    ..
+                }
+            ),
+            "{prune:?}"
+        );
     }
     lib.assert_index_fresh();
 }
@@ -645,21 +763,33 @@ fn corrupt_files_are_counted_and_recorded_without_stopping_the_scan() {
         "Mixed.zip",
         vec![
             // Not the same bytes as the loose corrupt file (identical content would be tried once only).
-            Item::File("M/broken.mp3", [clip("corrupt_garbage.mp3"), b"!".to_vec()].concat()),
+            Item::File(
+                "M/broken.mp3",
+                [clip("corrupt_garbage.mp3"), b"!".to_vec()].concat(),
+            ),
             Item::File("M/ok.wav", sine(450.0, 1.0)),
             Item::Encrypted("M/secret.wav", sine(460.0, 1.0)),
         ],
     );
     let r = lib.scan();
     completed(&r);
-    assert_eq!(r.progress.errors, 4, "{:?}", lib.store().list_scan_errors(lib.root).unwrap());
+    assert_eq!(
+        r.progress.errors,
+        4,
+        "{:?}",
+        lib.store().list_scan_errors(lib.root).unwrap()
+    );
     assert_eq!(r.progress.embedded, 2);
     assert_eq!(r.progress.files_done, r.progress.files_found);
     let s = lib.store();
     let errors = s.list_scan_errors(lib.root).unwrap();
     let in_zip = errors.iter().filter(|e| e.container_id.is_some()).count();
     assert_eq!((errors.len(), in_zip), (4, 2));
-    assert!(errors.iter().any(|e| e.location == "Mixed.zip > M/secret.wav" && e.error.contains("encrypted")));
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.location == "Mixed.zip > M/secret.wav" && e.error.contains("encrypted"))
+    );
 
     // A rescan skips the unchanged zip but keeps its errors; loose errors are re-checked, not duplicated.
     let r = lib.scan();
@@ -686,21 +816,32 @@ fn junk_and_non_audio_are_ignored_silently_everywhere() {
     );
     let r = lib.scan();
     completed(&r);
-    assert_eq!((r.progress.files_found, r.progress.errors), (1, 0), "{:?}", r.progress);
+    assert_eq!(
+        (r.progress.files_found, r.progress.errors),
+        (1, 0),
+        "{:?}",
+        r.progress
+    );
 }
 
 #[test]
 fn too_deep_and_spool_cleanup() {
     let lib = Lib::new();
     let deepest = zip_bytes(vec![Item::File("d.wav", sine(470.0, 1.0))]);
-    let inner = zip_bytes(vec![Item::File("i.wav", sine(480.0, 1.0)), Item::File("deep.zip", deepest)]);
+    let inner = zip_bytes(vec![
+        Item::File("i.wav", sine(480.0, 1.0)),
+        Item::File("deep.zip", deepest),
+    ]);
     lib.zip("Outer.zip", vec![Item::File("inner.zip", inner)]);
     let r = lib.scan();
     completed(&r);
     assert_eq!(r.progress.embedded, 1);
     assert_eq!(r.progress.errors, 1);
     let errors = lib.store().list_scan_errors(lib.root).unwrap();
-    assert!(errors[0].location.ends_with("inner.zip > deep.zip"), "{errors:?}");
+    assert!(
+        errors[0].location.ends_with("inner.zip > deep.zip"),
+        "{errors:?}"
+    );
     let spool = lib.ctx.spool.dir();
     let left = fs::read_dir(spool).map(|d| d.count()).unwrap_or(0);
     assert_eq!(left, 0, "spooled inner zips are deleted after use");
@@ -715,12 +856,15 @@ fn queue_runs_one_scan_at_a_time_without_duplicates() {
     fs::create_dir_all(&other_dir).unwrap();
     fs::write(other_dir.join("x.wav"), sine(1500.0, 1.0)).unwrap();
     lib.fake.mkdir(&lib.key, "Other");
-    let other = match volumes::add_root(&lib.store(), lib.fake.as_ref(), &other_dir, now()).unwrap() {
+    let other = match volumes::add_root(&lib.store(), lib.fake.as_ref(), &other_dir, now()).unwrap()
+    {
         RootAdded::Added { root_id, .. } => root_id,
         other => panic!("{other:?}"),
     };
 
-    let Lib { ctx, root, _tmp, .. } = lib;
+    let Lib {
+        ctx, root, _tmp, ..
+    } = lib;
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
     let queue = ScanQueue::start(ctx, move |e| {
@@ -728,7 +872,10 @@ fn queue_runs_one_scan_at_a_time_without_duplicates() {
     });
     assert_eq!(queue.enqueue(root), Enqueued::Queued);
     let second = queue.enqueue(root);
-    assert!(matches!(second, Enqueued::AlreadyQueued | Enqueued::Running), "{second:?}");
+    assert!(
+        matches!(second, Enqueued::AlreadyQueued | Enqueued::Running),
+        "{second:?}"
+    );
     assert_eq!(queue.enqueue(other), Enqueued::Queued);
     let mut finished = Vec::new();
     let mut running_seen = HashSet::new();
@@ -742,8 +889,15 @@ fn queue_runs_one_scan_at_a_time_without_duplicates() {
             ScanEvent::Progress(_) => {}
         }
     }
-    assert_eq!(finished.iter().map(|r| r.root_id).collect::<Vec<_>>(), [root, other]);
-    assert!(finished.iter().all(|r| matches!(r.outcome, ScanOutcome::Completed { .. })));
+    assert_eq!(
+        finished.iter().map(|r| r.root_id).collect::<Vec<_>>(),
+        [root, other]
+    );
+    assert!(
+        finished
+            .iter()
+            .all(|r| matches!(r.outcome, ScanOutcome::Completed { .. }))
+    );
     assert_eq!(running_seen, [root, other].into());
     let snap = queue.snapshot();
     assert_eq!((snap.running, snap.pending.len()), (None, 0));
@@ -757,7 +911,9 @@ fn queue_holds_a_missing_root_for_confirmation_then_removes_it() {
     completed(&lib.scan());
     fs::remove_dir_all(&lib.root_dir).unwrap();
     lib.fake.remove_dir(&lib.key, "Music");
-    let Lib { ctx, root, _tmp, .. } = lib;
+    let Lib {
+        ctx, root, _tmp, ..
+    } = lib;
     let db = ctx.db_path.clone();
     let index = ctx.index.clone().unwrap();
     let (tx, rx) = mpsc::channel();
@@ -773,7 +929,10 @@ fn queue_holds_a_missing_root_for_confirmation_then_removes_it() {
     let snap = queue.snapshot();
     assert_eq!(snap.awaiting_confirmation.len(), 1);
     assert_eq!(snap.awaiting_confirmation[0].root_id, root);
-    assert!(Store::open(&db).unwrap().count_audio().unwrap() > 0, "nothing deleted before confirmation");
+    assert!(
+        Store::open(&db).unwrap().count_audio().unwrap() > 0,
+        "nothing deleted before confirmation"
+    );
 
     let gc = queue.resolve_missing_root(root, true).unwrap().unwrap();
     assert_eq!(gc.audio_deleted, 11, "7 loose files and 4 zip entries");

@@ -1,0 +1,321 @@
+import { create } from "zustand";
+import { commands } from "./bindings";
+import type { FiltersDto, KindFilterDto, PackDto, ResultRowDto, RootDto, SearchResponseDto, TrackKindDto } from "./bindings";
+import { describe } from "./store";
+import { useToastStore } from "./toast";
+
+/** The preset chips (PLAN §5). */
+export const PRESETS = [
+  "Summery upbeat acoustic",
+  "Rainy day in a graveyard",
+  "Tense sci-fi synth pulse",
+  "Cozy lo-fi coffee shop",
+  "Epic orchestral boss battle",
+] as const;
+
+/** How many rows to ask for. */
+export const TOP_K = 100;
+/** Filter changes re-run an active search after this pause; Enter and chips search at once. */
+export const FILTER_DEBOUNCE_MS = 250;
+
+/** Duration presets: only a mapping of labels to the bounds the backend filters by. */
+export const DURATIONS = [
+  { id: "any", label: "Any", min: null, max: null },
+  { id: "short", label: "Under 10 s", min: null, max: 10 },
+  { id: "medium", label: "10 s – 1 min", min: 10, max: 60 },
+  { id: "long", label: "1 – 3 min", min: 60, max: 180 },
+  { id: "full", label: "Over 3 min", min: 180, max: null },
+] as const;
+export type DurationId = (typeof DURATIONS)[number]["id"];
+
+/** What a row action asks the player (VC-18) to do. Latest one wins; `seq` makes repeats distinguishable. */
+export interface PlayerIntent {
+  seq: number;
+  action: "play" | "pause" | "reveal" | "drag";
+  audioId: number;
+  groupId: number;
+  /** Where to start (best window) for `play`; null = from the start. */
+  startSec: number | null;
+}
+
+export type SearchMode = { type: "vibe" } | { type: "similar"; groupId: number; name: string };
+
+interface SearchState {
+  query: string;
+  tagText: string;
+  kind: KindFilterDto;
+  duration: DurationId;
+  pack: string | null;
+  rootId: number | null;
+  onlineOnly: boolean;
+  mode: SearchMode;
+
+  response: SearchResponseDto | null;
+  loading: boolean;
+  error: string | null;
+  /** Group ids with the version / take rows open. */
+  expanded: number[];
+  /** Keyboard cursor into `response.rows`; -1 = none. */
+  activeIndex: number;
+
+  packs: PackDto[];
+  roots: RootDto[];
+  /** Drive names of offline audio, by audio id (from `check_location_online`). */
+  driveLabels: Record<number, string>;
+
+  /** Audio the player was last told to play (null after pause). VC-18 replaces this with real playback state. */
+  playing: { audioId: number; groupId: number } | null;
+  intent: PlayerIntent | null;
+
+  setQuery: (query: string) => void;
+  setTagText: (text: string) => void;
+  setKind: (kind: KindFilterDto) => void;
+  setDuration: (duration: DurationId) => void;
+  setPack: (pack: string | null) => void;
+  setRoot: (rootId: number | null) => void;
+  setOnlineOnly: (on: boolean) => void;
+  /** Enter / chip click: search now. */
+  submit: (query?: string) => void;
+  moreLikeThis: (row: ResultRowDto) => void;
+  clearSimilar: () => void;
+  refreshLists: () => Promise<void>;
+  /** The library changed (scan, pack override, roots): refresh lists and quietly re-run the current search. */
+  libraryChanged: () => void;
+  toggleExpanded: (groupId: number) => void;
+  setActive: (index: number) => void;
+  moveActive: (delta: number) => void;
+  /** Play or pause (toggle) one audio. Offline audio shows the "Connect {drive} to play" toast instead. */
+  play: (row: ResultRowDto, audioId: number, startSec: number | null) => void;
+  reveal: (row: ResultRowDto, audioId: number) => void;
+  drag: (row: ResultRowDto, audioId: number) => void;
+  toggleStar: (row: ResultRowDto) => void;
+  overridePack: (pack: string, kind: TrackKindDto | null) => Promise<void>;
+}
+
+/** True once there is something to refresh when a filter changes. */
+function hasActiveSearch(s: Pick<SearchState, "response" | "mode">): boolean {
+  return s.response !== null || s.mode.type === "similar";
+}
+
+export function buildFilters(s: Pick<SearchState, "kind" | "duration" | "pack" | "rootId" | "onlineOnly">): FiltersDto {
+  const d = DURATIONS.find((x) => x.id === s.duration) ?? DURATIONS[0];
+  return {
+    min_duration_sec: d.min,
+    max_duration_sec: d.max,
+    root_ids: s.rootId === null ? null : [s.rootId],
+    packs: s.pack === null ? null : [s.pack],
+    kind: s.kind,
+    online_only: s.onlineOnly,
+  };
+}
+
+function isSuperseded(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "kind" in error && error.kind === "superseded";
+}
+
+export const useSearchStore = create<SearchState>((set, get) => {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let requestSeq = 0;
+  let intentSeq = 0;
+
+  const cancelTimer = () => {
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+  };
+  const schedule = (ms: number) => {
+    cancelTimer();
+    timer = setTimeout(() => {
+      timer = null;
+      void run();
+    }, ms);
+  };
+  /** Re-runs after a filter change, only when a search is already on screen. */
+  const refilter = () => {
+    if (hasActiveSearch(get())) schedule(FILTER_DEBOUNCE_MS);
+  };
+
+  const fetchDriveLabel = async (audioId: number): Promise<{ online: boolean; label: string | null }> => {
+    try {
+      const r = await commands.checkLocationOnline(audioId);
+      if (!r.online && r.volume_label) set((s) => ({ driveLabels: { ...s.driveLabels, [audioId]: r.volume_label as string } }));
+      return { online: r.online, label: r.volume_label ?? null };
+    } catch {
+      return { online: false, label: null };
+    }
+  };
+
+  async function run() {
+    const s = get();
+    const filters = buildFilters(s);
+    const tag_text = s.tagText.trim() === "" ? null : s.tagText.trim();
+    let call: Promise<SearchResponseDto>;
+    if (s.mode.type === "similar") {
+      call = commands.moreLikeThis({ group_id: s.mode.groupId, audio_id: null, tag_text, filters, top_k: TOP_K });
+    } else if (s.query.trim() !== "") {
+      call = commands.search({ query: s.query.trim(), tag_text, filters, top_k: TOP_K });
+    } else {
+      return;
+    }
+    const mine = ++requestSeq;
+    set({ loading: true, error: null });
+    try {
+      const response = await call;
+      if (mine !== requestSeq) return;
+      set({ response, loading: false, activeIndex: response.rows.length > 0 ? 0 : -1 });
+      for (const row of response.rows) {
+        if (!row.online && get().driveLabels[row.audio_id] === undefined) void fetchDriveLabel(row.audio_id);
+      }
+    } catch (error) {
+      if (isSuperseded(error) || mine !== requestSeq) return;
+      set({ loading: false, error: describe(error) });
+    }
+  }
+
+  const emit = (action: PlayerIntent["action"], row: ResultRowDto, audioId: number, startSec: number | null) => {
+    set({ intent: { seq: ++intentSeq, action, audioId, groupId: row.group_id, startSec } });
+  };
+
+  return {
+    query: "",
+    tagText: "",
+    kind: "all",
+    duration: "any",
+    pack: null,
+    rootId: null,
+    onlineOnly: false,
+    mode: { type: "vibe" },
+    response: null,
+    loading: false,
+    error: null,
+    expanded: [],
+    activeIndex: -1,
+    packs: [],
+    roots: [],
+    driveLabels: {},
+    playing: null,
+    intent: null,
+
+    setQuery: (query) => set({ query }),
+    setTagText: (tagText) => {
+      set({ tagText });
+      refilter();
+    },
+    setKind: (kind) => {
+      set({ kind });
+      refilter();
+    },
+    setDuration: (duration) => {
+      set({ duration });
+      refilter();
+    },
+    setPack: (pack) => {
+      set({ pack });
+      refilter();
+    },
+    setRoot: (rootId) => {
+      set({ rootId });
+      refilter();
+    },
+    setOnlineOnly: (onlineOnly) => {
+      set({ onlineOnly });
+      refilter();
+    },
+
+    submit: (query) => {
+      cancelTimer();
+      set((s) => ({ query: query ?? s.query, mode: { type: "vibe" }, expanded: [] }));
+      void run();
+    },
+
+    moreLikeThis: (row) => {
+      cancelTimer();
+      // A version has no vectors; the row's own audio is the Main (or best take), which is what the backend uses.
+      set({ mode: { type: "similar", groupId: row.group_id, name: row.name }, expanded: [] });
+      void run();
+    },
+
+    clearSimilar: () => {
+      cancelTimer();
+      requestSeq++;
+      set({ mode: { type: "vibe" }, response: null, loading: false, error: null, activeIndex: -1, expanded: [] });
+      if (get().query.trim() !== "") void run();
+    },
+
+    refreshLists: async () => {
+      try {
+        const [packs, roots] = await Promise.all([commands.packsList(), commands.rootsList()]);
+        set((s) => ({
+          packs,
+          roots,
+          // A filter on a pack / folder that no longer exists would silently hide everything.
+          pack: s.pack !== null && !packs.some((p) => p.pack === s.pack) ? null : s.pack,
+          rootId: s.rootId !== null && !roots.some((r) => r.id === s.rootId) ? null : s.rootId,
+        }));
+      } catch {
+        // Lists are optional decoration for the filters; the search itself reports real errors.
+      }
+    },
+
+    libraryChanged: () => {
+      void get().refreshLists();
+      if (hasActiveSearch(get())) schedule(500);
+    },
+
+    toggleExpanded: (groupId) =>
+      set((s) => ({ expanded: s.expanded.includes(groupId) ? s.expanded.filter((g) => g !== groupId) : [...s.expanded, groupId] })),
+
+    setActive: (activeIndex) => set({ activeIndex }),
+    moveActive: (delta) =>
+      set((s) => {
+        const n = s.response?.rows.length ?? 0;
+        if (n === 0) return {};
+        return { activeIndex: Math.min(n - 1, Math.max(0, (s.activeIndex < 0 ? (delta > 0 ? -1 : n) : s.activeIndex) + delta)) };
+      }),
+
+    play: (row, audioId, startSec) => {
+      const playing = get().playing;
+      if (playing?.audioId === audioId) {
+        set({ playing: null });
+        emit("pause", row, audioId, null);
+        return;
+      }
+      const go = () => {
+        set({ playing: { audioId, groupId: row.group_id } });
+        emit("play", row, audioId, startSec);
+      };
+      if (row.online) return go();
+      void fetchDriveLabel(audioId).then(({ online, label }) => {
+        if (online) go();
+        else useToastStore.getState().show(`Connect ${label ?? get().driveLabels[audioId] ?? "the drive"} to play`);
+      });
+    },
+    reveal: (row, audioId) => emit("reveal", row, audioId, null),
+    drag: (row, audioId) => emit("drag", row, audioId, null),
+
+    toggleStar: (row) => {
+      const next = !row.starred;
+      const setStarred = (starred: boolean) =>
+        set((s) =>
+          s.response
+            ? { response: { ...s.response, rows: s.response.rows.map((r) => (r.group_id === row.group_id ? { ...r, starred } : r)) } }
+            : {},
+        );
+      setStarred(next);
+      (next ? commands.star(row.group_id) : commands.unstar(row.group_id)).catch((error) => {
+        setStarred(!next);
+        useToastStore.getState().show(describe(error));
+      });
+    },
+
+    overridePack: async (pack, kind) => {
+      try {
+        await commands.packKindOverride(pack, kind);
+      } catch (error) {
+        useToastStore.getState().show(describe(error));
+        return;
+      }
+      await get().refreshLists();
+      if (hasActiveSearch(get())) schedule(0);
+    },
+  };
+});

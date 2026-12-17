@@ -22,9 +22,18 @@ export function mockBindings() {
     tokenClear: vi.fn(() => Promise.resolve(null)),
     openModelPage: vi.fn(() => Promise.resolve(null)),
     openModelsFolder: vi.fn(() => Promise.resolve(null)),
+    search: vi.fn(),
+    moreLikeThis: vi.fn(),
+    star: vi.fn(() => Promise.resolve(null)),
+    unstar: vi.fn(() => Promise.resolve(null)),
+    packsList: vi.fn((): Promise<unknown> => Promise.resolve([])),
+    rootsList: vi.fn((): Promise<unknown> => Promise.resolve([])),
+    packKindOverride: vi.fn(() => Promise.resolve(null)),
+    checkLocationOnline: vi.fn((_id: number): Promise<unknown> => Promise.resolve({ online: false, volume_label: null })),
   };
   const events = {
     modelStatusChanged: event("model-status-changed"),
+    libraryChanged: event("library-changed"),
     modelDownloadProgress: event("model-download-progress"),
     engineStateChanged: event("engine-state-changed"),
   };

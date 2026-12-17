@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { Toaster } from "./components/Toaster";
 import { useAppStore } from "./store";
 import { Settings } from "./screens/Settings";
 import { Setup } from "./screens/Setup";
@@ -16,6 +17,15 @@ export function App() {
     };
   }, [connect]);
 
+  return (
+    <>
+      {screen(view)}
+      <Toaster />
+    </>
+  );
+}
+
+function screen(view: ReturnType<typeof useAppStore.getState>["view"]) {
   switch (view) {
     case "setup":
       return <Setup />;

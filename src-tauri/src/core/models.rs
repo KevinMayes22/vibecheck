@@ -72,6 +72,27 @@ impl Core {
         })
     }
 
+    /// Opens the model's Hugging Face page (where its terms are accepted) in the browser.
+    pub fn open_model_page(&self, id: &str) -> Result<(), AppError> {
+        let url = self
+            .models
+            .manifest()
+            .model(id)?
+            .model_page_url
+            .clone()
+            .ok_or_else(|| AppError::invalid(format!("{id} has no model page")))?;
+        self.host
+            .open_url(&url)
+            .map_err(|e| AppError::other(format!("cannot open the model page: {e}")))
+    }
+
+    /// Opens the models folder in Explorer.
+    pub fn open_models_folder(&self) -> Result<(), AppError> {
+        self.host
+            .open_folder(&self.paths.models())
+            .map_err(|e| AppError::other(format!("cannot open the models folder: {e}")))
+    }
+
     /// Status of one model.
     pub fn model_status(&self, id: &str) -> Result<ModelStatusDto, AppError> {
         Ok(self.models.status(id)?.into())

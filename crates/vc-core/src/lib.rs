@@ -4,6 +4,7 @@ pub mod archive;
 pub mod audio;
 pub mod model;
 pub mod models;
+pub mod search;
 pub mod store;
 pub mod volumes;
 

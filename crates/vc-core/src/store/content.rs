@@ -128,6 +128,28 @@ pub struct GcReport {
     /// Songs whose main audio was deleted, demoted to takes/single with every member now flagged
     /// embedded (their vectors still have to be computed; see [`Store::audio_missing_embeddings`]).
     pub demoted_group_ids: Vec<GroupId>,
+    /// Audio that lost a location in this operation but survived (it still has another one), so
+    /// in-memory copies of its locations (roots, online state) can be refreshed. Sorted, unique.
+    pub touched_audio_ids: Vec<AudioId>,
+}
+
+/// The facts about one audio that search rows show and filter on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioFacts {
+    /// Row id.
+    pub id: AudioId,
+    /// Duration, when known.
+    pub duration_sec: Option<f64>,
+    /// Tag title.
+    pub title: Option<String>,
+    /// Tag artist.
+    pub artist: Option<String>,
+    /// Tag album.
+    pub album: Option<String>,
+    /// Tagged BPM.
+    pub bpm: Option<f64>,
+    /// Roots holding at least one location of the audio (sorted, unique).
+    pub roots: Vec<RootId>,
 }
 
 /// CTE `tree(id)`: container `?1` and every inner container below it.
@@ -770,9 +792,18 @@ impl Store {
                 params![root, completed],
             )?);
         }
+        let deleted: std::collections::HashSet<AudioId> = audio_ids.iter().copied().collect();
+        let mut touched_audio_ids: Vec<AudioId> = candidates
+            .iter()
+            .copied()
+            .filter(|id| !deleted.contains(id))
+            .collect();
+        touched_audio_ids.sort();
+        touched_audio_ids.dedup();
         let mut report = GcReport {
             audio_deleted: audio_ids.len(),
             audio_ids,
+            touched_audio_ids,
             ..GcReport::default()
         };
         if report.audio_deleted > 0 {
@@ -804,7 +835,78 @@ impl Store {
                 audio_ids,
                 group_ids,
                 demoted_group_ids,
+                touched_audio_ids: Vec::new(),
             })
         })
     }
+
+    // ---- search facts -----------------------------------------------------------------------
+
+    /// Search facts of every audio, ordered by id.
+    pub fn list_audio_facts(&self) -> Result<Vec<AudioFacts>> {
+        self.atomic(|s| {
+            let mut facts: Vec<AudioFacts> = {
+                let mut stmt = s
+                    .conn()
+                    .prepare(&format!("{AUDIO_FACTS_SQL} ORDER BY id"))?;
+                stmt.query_map([], audio_facts_from_row)?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            let mut stmt = s.conn().prepare(
+                "SELECT DISTINCT audio_id, root_id FROM locations ORDER BY audio_id, root_id",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut i = 0;
+            while let Some(row) = rows.next()? {
+                let audio: AudioId = row.get(0)?;
+                while i < facts.len() && facts[i].id < audio {
+                    i += 1;
+                }
+                if let Some(f) = facts.get_mut(i).filter(|f| f.id == audio) {
+                    f.roots.push(row.get(1)?);
+                }
+            }
+            Ok(facts)
+        })
+    }
+
+    /// Search facts of these audio, in the given order; ids that do not exist are left out.
+    pub fn audio_facts(&self, ids: &[AudioId]) -> Result<Vec<AudioFacts>> {
+        self.atomic(|s| {
+            let mut out = Vec::with_capacity(ids.len());
+            let mut audio = s
+                .conn()
+                .prepare_cached(&format!("{AUDIO_FACTS_SQL} WHERE id = ?1"))?;
+            let mut roots = s.conn().prepare_cached(
+                "SELECT DISTINCT root_id FROM locations WHERE audio_id = ?1 ORDER BY root_id",
+            )?;
+            for &id in ids {
+                let Some(mut facts) = audio
+                    .query_row(params![id], audio_facts_from_row)
+                    .optional()?
+                else {
+                    continue;
+                };
+                facts.roots = roots
+                    .query_map(params![id], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                out.push(facts);
+            }
+            Ok(out)
+        })
+    }
+}
+
+const AUDIO_FACTS_SQL: &str = "SELECT id, duration_sec, title, artist, album, bpm FROM audio";
+
+fn audio_facts_from_row(row: &Row<'_>) -> rusqlite::Result<AudioFacts> {
+    Ok(AudioFacts {
+        id: row.get(0)?,
+        duration_sec: row.get(1)?,
+        title: row.get(2)?,
+        artist: row.get(3)?,
+        album: row.get(4)?,
+        bpm: row.get(5)?,
+        roots: Vec::new(),
+    })
 }

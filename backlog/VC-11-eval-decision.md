@@ -32,3 +32,4 @@ Choose the shipped model, query template and windowing with evidence.
 
 ## Log
 - 2026-12-16 created.
+- 2026-12-17 coordinator (VC-09 review on the E:\ smoke DB C:\Users\xbox\AppData\Local\Temp\vc09\smoke.db): **template matters a lot** — exact query: 'sword hit', 'explosion', 'footsteps on gravel' return only SFX (explosion → Pot Fire 0.74, Pot Explosion 0.70); with 'This is a piece of music that sounds like: …' every query flips to music and 'Abstract Experimental Track #1' tops everything (hub vector). Evaluate raw vs templated vs kind-specific templates (e.g. a sound-effect template for SFX) and hubness mitigation. Kind heuristic: '≥ 30 s = Music' labels short music as SFX ('Logos Pack – Action Games > Logo', 'Motivational Uplifting Indie Pop (Short2 Looped)', 'Cinematic Heroical Loops > Hope') — revisit or rely on pack overrides. Throughput: two DML sessions, static batch; decode pool can hold threads × ~46 MB while waiting for the window budget.

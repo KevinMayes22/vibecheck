@@ -23,3 +23,4 @@ Manage library roots and watch scans.
 
 ## Log
 - 2026-12-16 created.
+- 2026-12-17 coordinator (VC-13a review): look-alike-drive prompts at startup are only logged and the watcher's first poll is silent → prompt from roots_list entries with state "unconfirmed" (they carry rebind), not only from root-unconfirmed events.

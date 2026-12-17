@@ -38,6 +38,19 @@ pub enum ArchiveError {
         /// Method name or number.
         method: String,
     },
+    /// The entry declares a huge size that compresses implausibly well (> 50:1 above 64 MiB): a likely zip bomb.
+    /// Skipped without reading it.
+    #[error(
+        "{entry}: implausible compression ratio ({size} bytes from {compressed_size} compressed; skipped)"
+    )]
+    SuspiciousRatio {
+        /// Entry path.
+        entry: String,
+        /// Declared uncompressed size.
+        size: u64,
+        /// Compressed size.
+        compressed_size: u64,
+    },
     /// The decompressed bytes do not match the CRC32 recorded in the central directory.
     #[error("{entry}: CRC32 mismatch (expected {expected:08x}, got {actual:08x})")]
     CrcMismatch {
@@ -97,11 +110,15 @@ pub enum ArchiveError {
 }
 
 impl ArchiveError {
-    /// True for entries PLAN section 4 says to skip and list as scan errors (encrypted, too deep, unsupported method).
+    /// True for entries PLAN section 4 says to skip and list as scan errors (encrypted, too deep, unsupported method),
+    /// plus implausibly compressed entries.
     pub fn is_skipped(&self) -> bool {
         matches!(
             self,
-            Self::Encrypted { .. } | Self::TooDeep { .. } | Self::UnsupportedCompression { .. }
+            Self::Encrypted { .. }
+                | Self::TooDeep { .. }
+                | Self::UnsupportedCompression { .. }
+                | Self::SuspiciousRatio { .. }
         )
     }
 }

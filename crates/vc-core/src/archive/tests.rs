@@ -626,6 +626,28 @@ fn corrupt_inner_zip_leaves_no_spool_file() {
 }
 
 #[test]
+fn panic_mid_spool_leaves_no_part_file() {
+    let lib = temp();
+    let zip = fixture::nested(lib.path());
+    let spool_dir = temp();
+    let spool = Spool::new(spool_dir.path()).with_headroom(0);
+    let mut reader = ZipReader::open(&zip).unwrap();
+    let entry = reader.list().unwrap().inner_zips().next().unwrap().clone();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = spool.spool(&mut reader, &entry, &mut |done| {
+            if done > 0 {
+                panic!("cancelled mid-copy");
+            }
+        });
+    }));
+    assert!(result.is_err());
+    assert!(
+        files_in(spool_dir.path()).is_empty(),
+        "guard removed the .part file"
+    );
+}
+
+#[test]
 fn clear_stale_only_removes_spool_files() {
     let dir = temp();
     let spool = Spool::new(dir.path());
@@ -826,6 +848,138 @@ fn cache_hit_refreshes_lru_and_clear_empties() {
     assert_eq!(cache.limit(), DEFAULT_CACHE_LIMIT);
 }
 
+/// A zip whose only entry `a.wav` fails its CRC32 check.
+fn corrupt_zip(dir: &Path) -> PathBuf {
+    let wav = fixture::sine_wav(440.0, 0.5);
+    let mut bytes = fixture::zip_bytes(vec![Item::File("a.wav", wav.clone(), fixture::S)]);
+    let needle = &wav[2000..2032];
+    let pos = bytes
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .unwrap();
+    bytes[pos + 5] ^= 0xFF;
+    let zip = dir.join("bad.zip");
+    fs::write(&zip, &bytes).unwrap();
+    zip
+}
+
+#[test]
+fn cache_failed_fill_leaves_nothing() {
+    let lib = temp();
+    let zip = corrupt_zip(lib.path());
+    let cache_dir = temp();
+    let cache = open_cache(cache_dir.path(), DEFAULT_CACHE_LIMIT);
+    let loc = ArchiveLocation::zip(&zip, "a.wav");
+    let err = cache.get(&loc, &mut ignore).unwrap_err();
+    assert!(matches!(err, ArchiveError::CrcMismatch { .. }), "{err:?}");
+    assert!(
+        files_in(&cache_dir.path().join("audio")).is_empty(),
+        "no empty content dir"
+    );
+    assert!(
+        files_in(&cache_dir.path().join("tmp")).is_empty(),
+        "no partial file"
+    );
+    // Same for a fill refused for lack of space (nothing to evict).
+    let ok = fixture::flat(lib.path());
+    let cache = open_cache(cache_dir.path(), DEFAULT_CACHE_LIMIT).with_headroom(u64::MAX / 2);
+    let err = cache
+        .get(
+            &ArchiveLocation::zip(&ok, "Flat Pack/guitar.wav"),
+            &mut ignore,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, ArchiveError::InsufficientSpace { .. }),
+        "{err:?}"
+    );
+    assert!(files_in(&cache_dir.path().join("audio")).is_empty());
+    assert!(files_in(&cache_dir.path().join("tmp")).is_empty());
+}
+
+#[test]
+fn cache_eviction_prunes_empty_content_dirs() {
+    let cache_dir = temp();
+    let audio = cache_dir.path().join("audio");
+    fs::create_dir_all(audio.join("1-00000000")).unwrap();
+    fs::create_dir_all(audio.join("2-00000001")).unwrap();
+    fs::write(audio.join("2-00000001").join("x.wav"), b"xx").unwrap();
+    let cache = open_cache(cache_dir.path(), DEFAULT_CACHE_LIMIT);
+    let report = cache.evict_to_limit().unwrap();
+    assert_eq!(report.removed, 0);
+    assert!(!audio.join("1-00000000").exists());
+    assert!(audio.join("2-00000001").join("x.wav").exists());
+}
+
+/// Simulated drive size for [`cache_evicts_to_make_room`]: free space is this minus what the cache holds.
+static DRIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn dir_size(dir: &Path) -> u64 {
+    files_in(dir)
+        .iter()
+        .map(|p| {
+            if p.is_dir() {
+                dir_size(p)
+            } else {
+                fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+            }
+        })
+        .sum()
+}
+
+/// Free space probe: the probed dir is the cache's `tmp/`.
+fn simulated_space(dir: &Path) -> std::io::Result<u64> {
+    let used = dir_size(dir.parent().unwrap());
+    Ok(DRIVE
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .saturating_sub(used))
+}
+
+#[test]
+fn cache_evicts_to_make_room() {
+    let lib = temp();
+    let zip = fixture::ovani(lib.path());
+    let cache_dir = temp();
+    let take = |l: &str| format!("Combos Crits and Fails Sound FX Pack/Sword/Sword Combo {l}.wav");
+    let one = fixture::sine_wav(500.0, 0.3).len() as u64;
+    // Room for two and a half files; the size limit alone would never evict.
+    DRIVE.store(one * 5 / 2, std::sync::atomic::Ordering::Relaxed);
+    let cache = open_cache(cache_dir.path(), DEFAULT_CACHE_LIMIT).with_space_probe(simulated_space);
+    let a = cache
+        .get(&ArchiveLocation::zip(&zip, take("A")), &mut ignore)
+        .unwrap();
+    let b = cache
+        .get(&ArchiveLocation::zip(&zip, take("B")), &mut ignore)
+        .unwrap();
+    let old = SystemTime::now() - Duration::from_secs(3600);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&a)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let c = cache
+        .get(&ArchiveLocation::zip(&zip, take("C")), &mut ignore)
+        .unwrap();
+    assert!(!a.exists(), "least recently used evicted to make room");
+    assert!(b.exists() && c.exists());
+
+    // When evicting everything still would not make room, nothing is evicted and the fill fails cleanly.
+    let cache = open_cache(cache_dir.path(), DEFAULT_CACHE_LIMIT)
+        .with_headroom(one * 10)
+        .with_space_probe(simulated_space);
+    let err = cache
+        .get(&ArchiveLocation::zip(&zip, take("A")), &mut ignore)
+        .unwrap_err();
+    assert!(
+        matches!(err, ArchiveError::InsufficientSpace { .. }),
+        "{err:?}"
+    );
+    assert!(b.exists() && c.exists());
+    assert_eq!(files_in(&cache_dir.path().join("audio")).len(), 2);
+    assert!(files_in(&cache_dir.path().join("tmp")).is_empty());
+}
+
 #[test]
 fn cache_open_clears_partial_files() {
     let dir = temp();
@@ -927,25 +1081,31 @@ fn ovani_style_zip_groups_into_song_takes_and_singles() {
             (GroupType::Single, "Hooves Grass Loop", 1),
         ]
     );
-    let fallback = zip.file_name().unwrap().to_str().unwrap();
+    let zip_name = zip.file_name().unwrap().to_str().unwrap();
     let mut kinds = Vec::new();
     for g in &groups {
         let lead = &audio[g.lead().index];
-        let pack = grouping::pack_for_path(&lead.path, g.group_type == GroupType::Song, fallback);
+        let ancestors = grouping::ancestors(&[zip_name, &inner_entry.path, &lead.path]);
+        let pack = grouping::pack_of(&ancestors, g.group_type == GroupType::Song, "Library");
         let analyzed = spooled
             .reader()
             .analyze_entry(lead, &AudioOptions::default())
             .unwrap();
         kinds.push((
-            pack.clone(),
-            grouping::kind_for(&pack, analyzed.info.duration_secs),
+            pack,
+            grouping::kind_for(&ancestors, analyzed.info.duration_secs),
         ));
     }
     assert_eq!(kinds[0].0, "80s Music Pack Vol. 2");
     // The fixture Main is an 8 s clip, so the duration rule makes it SFX; real Ovani Mains are minutes long.
     assert_eq!(kinds[0].1, TrackKind::Sfx);
-    assert_eq!(kinds[1], ("Sword".to_owned(), TrackKind::Sfx));
-    assert_eq!(kinds[2], ("Sword".to_owned(), TrackKind::Sfx));
+    // Not the `Sword` category folder: the nearest `... Pack` above it.
+    let sfx_pack = (
+        "Combos Crits and Fails Sound FX Pack".to_owned(),
+        TrackKind::Sfx,
+    );
+    assert_eq!(kinds[1], sfx_pack);
+    assert_eq!(kinds[2], sfx_pack);
     let song = &groups[0];
     assert_eq!(song.members[0].role, Role::Main);
     assert!(song.members[1..].iter().all(|m| !m.embedded()));

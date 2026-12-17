@@ -11,8 +11,10 @@
 //!
 //! # LRU
 //! A file's modification time is its "last used" time; every hit refreshes it. After each insert the cache evicts
-//! least recently used files (audio and packs alike) until the total is at most the limit (default 10 GiB). Files
-//! being written or read by a request are never evicted.
+//! least recently used files (audio and packs alike) until the total is at most the limit (default 10 GiB), and
+//! removes empty content directories. When the drive is short of space for a new file, least recently used files are
+//! evicted first to make room; the fill only fails if that is not enough. Files being written or read by a request
+//! are never evicted.
 //!
 //! # Concurrency
 //! The cache is `Sync`: share one instance (e.g. in an `Arc`). Requests for the same file are serialised (the second
@@ -31,7 +33,8 @@ use super::entry::{EntryIdentity, EntryKind, ZipEntry, ZipReader};
 use super::error::ArchiveError;
 use super::names::{numbered, safe_file_name};
 use super::spool::{
-    DEFAULT_HEADROOM, copy_entry_to_new_file, default_app_dir, ensure_free_space, temp_path,
+    DEFAULT_HEADROOM, check_free_space, copy_entry_to_new_file, default_app_dir, ensure_free_space,
+    temp_path,
 };
 
 /// Default size limit of the extract cache: 10 GiB.
@@ -122,12 +125,16 @@ pub struct EvictReport {
     pub remaining: u64,
 }
 
+/// Measures the free space (bytes) on the volume of a directory.
+type SpaceProbe = fn(&Path) -> io::Result<u64>;
+
 /// The extract cache. See the module docs.
 #[derive(Debug)]
 pub struct ExtractCache {
     dir: PathBuf,
     limit: AtomicU64,
     headroom: u64,
+    space: SpaceProbe,
     busy: Mutex<HashSet<String>>,
     freed: Condvar,
 }
@@ -152,6 +159,7 @@ impl ExtractCache {
             dir: dir.into(),
             limit: AtomicU64::new(limit),
             headroom: DEFAULT_HEADROOM,
+            space: |dir| fs4::available_space(dir),
             busy: Mutex::new(HashSet::new()),
             freed: Condvar::new(),
         };
@@ -170,6 +178,13 @@ impl ExtractCache {
     /// Sets the free-space reserve kept on the cache drive beyond the bytes being written.
     pub fn with_headroom(mut self, bytes: u64) -> Self {
         self.headroom = bytes;
+        self
+    }
+
+    /// Replaces the free-space measurement (tests simulate a small drive).
+    #[cfg(test)]
+    pub(crate) fn with_space_probe(mut self, probe: SpaceProbe) -> Self {
+        self.space = probe;
         self
     }
 
@@ -303,38 +318,41 @@ impl ExtractCache {
 
     /// Total bytes in the cache (audio and packs; partial files excluded).
     pub fn usage(&self) -> io::Result<u64> {
-        Ok(self.files()?.iter().map(|f| f.len).sum())
+        Ok(self.files()?.0.iter().map(|f| f.len).sum())
     }
 
-    /// Evicts least recently used files until the cache is within its limit.
+    /// Evicts least recently used files until the cache is within its limit, and removes empty content directories.
     pub fn evict_to_limit(&self) -> io::Result<EvictReport> {
-        self.evict(&[])
+        self.evict(&[], 0)
     }
 
     /// Deletes every cached file not currently in use.
     pub fn clear(&self) -> io::Result<EvictReport> {
         let limit = self.limit();
         self.set_limit(0);
-        let report = self.evict(&[]);
+        let report = self.evict(&[], 0);
         self.set_limit(limit);
         report
     }
 
     fn evict_protecting(&self, protect: &[&Path]) {
         // Eviction failures (a file held open by another program) never fail the request that triggered them.
-        let _ = self.evict(protect);
+        let _ = self.evict(protect, 0);
     }
 
-    fn evict(&self, protect: &[&Path]) -> io::Result<EvictReport> {
-        let mut files = self.files()?;
+    /// Evicts least recently used files (never `protect`ed or busy ones) until the cache is within its limit and at
+    /// least `free_at_least` bytes were freed, then removes empty content directories.
+    fn evict(&self, protect: &[&Path], free_at_least: u64) -> io::Result<EvictReport> {
+        let (mut files, empty_dirs) = self.files()?;
         let mut total: u64 = files.iter().map(|f| f.len).sum();
         let mut report = EvictReport::default();
         let limit = self.limit();
-        if total > limit {
+        let done = |total: u64, freed: u64| total <= limit && freed >= free_at_least;
+        if !done(total, 0) {
             files.sort_by_key(|f| f.used);
             let protected: HashSet<String> = protect.iter().map(|p| key_of(p)).collect();
             for f in files {
-                if total <= limit {
+                if done(total, report.freed) {
                     break;
                 }
                 let key = key_of(&f.path);
@@ -356,6 +374,11 @@ impl ExtractCache {
                     }
                 }
             }
+        }
+        for dir in empty_dirs {
+            // Left by an older version or an interrupted fill. Only succeeds while still empty; a fill that creates
+            // its directory concurrently retries its rename (see `fill`).
+            let _ = fs::remove_dir(dir);
         }
         report.remaining = total;
         Ok(report)
@@ -386,6 +409,8 @@ impl ExtractCache {
     }
 
     /// Writes `entry` to `dest` through a verified temp file and an atomic rename. The caller holds `dest`'s key.
+    /// Nothing is left behind on failure: the temp file is deleted, and `dest`'s directory is only created right
+    /// before the rename (and removed again if the rename fails and it is empty).
     fn fill<R: Read + Seek>(
         &self,
         reader: &mut ZipReader<R>,
@@ -394,12 +419,9 @@ impl ExtractCache {
         stage: ProgressStage,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<(), ArchiveError> {
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let tmp_dir = self.tmp_dir();
         fs::create_dir_all(&tmp_dir)?;
-        ensure_free_space(&tmp_dir, entry.size, self.headroom)?;
+        self.make_room(&tmp_dir, entry.size)?;
         let total = entry.size;
         progress(Progress {
             stage,
@@ -414,12 +436,49 @@ impl ExtractCache {
             }
         };
         let tmp = temp_path(&tmp_dir, &format!("{:08x}", entry.crc32));
-        copy_entry_to_new_file(reader, entry, &tmp, &mut report)?;
-        if let Err(e) = fs::rename(&tmp, dest) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e.into());
+        // The guard deletes the temp file on every path out unless it was renamed into place.
+        let file = copy_entry_to_new_file(reader, entry, &tmp, &mut report)?;
+        let parent = dest.parent().unwrap_or(self.dir.as_path());
+        let mut attempt = 0;
+        let renamed = loop {
+            attempt += 1;
+            match fs::create_dir_all(parent).and_then(|()| fs::rename(file.path(), dest)) {
+                // An eviction pass may remove the (still empty) directory between the two calls; try again.
+                Err(e) if e.kind() == io::ErrorKind::NotFound && attempt < 3 => {}
+                other => break other,
+            }
+        };
+        match renamed {
+            Ok(()) => {
+                file.keep();
+                Ok(())
+            }
+            Err(e) => {
+                drop(file);
+                if parent.starts_with(self.dir.join("audio")) {
+                    // Only succeeds when the content directory is empty.
+                    let _ = fs::remove_dir(parent);
+                }
+                Err(e.into())
+            }
         }
-        Ok(())
+    }
+
+    /// Fails with [`ArchiveError::InsufficientSpace`] unless `dir`'s drive has room for `bytes` plus the headroom,
+    /// after evicting least recently used files to make room if needed.
+    fn make_room(&self, dir: &Path, bytes: u64) -> Result<(), ArchiveError> {
+        let check = || check_free_space(dir, bytes, self.headroom, (self.space)(dir)?);
+        match check() {
+            Err(ArchiveError::InsufficientSpace {
+                needed, available, ..
+            }) if self.usage().is_ok_and(|u| u >= needed - available) => {
+                // Busy files (the one being filled, a nested request's pack, other requests' files) are skipped, so
+                // this can still fall short.
+                let _ = self.evict(&[], needed - available);
+                check()
+            }
+            other => other,
+        }
     }
 
     fn audio_path(&self, id: EntryIdentity, name: &str) -> PathBuf {
@@ -467,23 +526,29 @@ impl ExtractCache {
         Some(Busy { cache: self, key })
     }
 
-    /// Every complete cached file with its size and last-used time.
-    fn files(&self) -> io::Result<Vec<CachedFile>> {
+    /// Every complete cached file with its size and last-used time, and the empty content directories.
+    fn files(&self) -> io::Result<(Vec<CachedFile>, Vec<PathBuf>)> {
         let mut out = Vec::new();
+        let mut empty = Vec::new();
         let audio = self.dir.join("audio");
         for dir in read_dir_or_empty(&audio)? {
             let dir = dir?;
             if !dir.file_type()?.is_dir() {
                 continue;
             }
+            let mut any = false;
             for file in fs::read_dir(dir.path())? {
                 push_file(&mut out, file?, true)?;
+                any = true;
+            }
+            if !any {
+                empty.push(dir.path());
             }
         }
         for file in read_dir_or_empty(&self.dir.join("packs"))? {
             push_file(&mut out, file?, false)?;
         }
-        Ok(out)
+        Ok((out, empty))
     }
 }
 

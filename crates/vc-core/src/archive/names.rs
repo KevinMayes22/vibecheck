@@ -3,8 +3,10 @@
 //! Only the last path component is ever used, so entry names with `..`, drive letters or absolute paths can never
 //! escape the target directory.
 
-/// Longest file name produced, in characters (NTFS allows 255 UTF-16 units; leave room for ` (N)` suffixes).
-const MAX_NAME_CHARS: usize = 180;
+/// Longest file name produced, in characters. NTFS allows 255, but DAWs limited to `MAX_PATH` (260) need room for
+/// the cache directory (`%LOCALAPPDATA%\VibeCheck\extracted\audio\<size>-<crc>\`, ~75 characters for a typical
+/// user name) and ` (N)` suffixes.
+const MAX_NAME_CHARS: usize = 120;
 
 /// A safe file name derived from the last component of `entry_path`: characters Windows forbids become `_`,
 /// trailing dots/spaces are dropped, reserved device names (`CON`, `NUL`, `COM1`, ...) get a `_` prefix, and long
@@ -58,17 +60,20 @@ fn shorten(name: &str) -> String {
     format!("{}{ext}", stem.trim_end())
 }
 
+/// Windows device names: `CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, and `COM`/`LPT` followed by a digit or a
+/// superscript 1-3 (`COM¹`), any case.
 fn is_reserved(stem: &str) -> bool {
-    const NAMES: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
+    const NAMES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
     if NAMES.iter().any(|n| n.eq_ignore_ascii_case(stem)) {
         return true;
     }
-    let b = stem.as_bytes();
-    b.len() == 4
-        && b[3].is_ascii_digit()
-        && stem
-            .get(..3)
-            .is_some_and(|p| p.eq_ignore_ascii_case("COM") || p.eq_ignore_ascii_case("LPT"))
+    let mut chars = stem.chars();
+    let prefix: String = chars.by_ref().take(3).collect();
+    let device = prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT");
+    let digit = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_digit() || matches!(c, '\u{b9}' | '\u{b2}' | '\u{b3}'));
+    device && digit && chars.next().is_none()
 }
 
 #[cfg(test)]
@@ -98,6 +103,14 @@ mod tests {
         assert_eq!(safe_file_name("con.wav"), "_con.wav");
         assert_eq!(safe_file_name("COM1.wav"), "_COM1.wav");
         assert_eq!(safe_file_name("COMET.wav"), "COMET.wav");
+        assert_eq!(safe_file_name("conin$.wav"), "_conin$.wav");
+        assert_eq!(safe_file_name("CONOUT$.wav"), "_CONOUT$.wav");
+        assert_eq!(safe_file_name("CONIN.wav"), "CONIN.wav");
+        assert_eq!(safe_file_name("COM\u{b9}.wav"), "_COM\u{b9}.wav");
+        assert_eq!(safe_file_name("lpt\u{b3}.wav"), "_lpt\u{b3}.wav");
+        assert_eq!(safe_file_name("LPT\u{b4}.wav"), "LPT\u{b4}.wav");
+        assert_eq!(safe_file_name("COM\u{b2}x.wav"), "COM\u{b2}x.wav");
+        assert_eq!(safe_file_name("lpt0.wav"), "_lpt0.wav");
         assert_eq!(safe_file_name("name. . "), "name");
         assert_eq!(safe_file_name(""), "audio");
         assert_eq!(safe_file_name("dir/"), "dir");

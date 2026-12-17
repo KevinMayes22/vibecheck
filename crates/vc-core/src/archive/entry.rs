@@ -13,6 +13,13 @@ use crate::audio::{
     self, AnalyzedAudio, AudioError, AudioOptions, LoadedSource, extension_of, is_junk_path,
 };
 
+/// Entries declaring more than this many uncompressed bytes must not compress better than [`MAX_RATIO`].
+pub const RATIO_CHECK_MIN_SIZE: u64 = 64 << 20;
+
+/// Largest uncompressed/compressed ratio accepted for entries above [`RATIO_CHECK_MIN_SIZE`]. Audio and zips of
+/// audio compress by 1-3x; anything near 50x that large is a zip bomb, not a pack.
+pub const MAX_RATIO: u64 = 50;
+
 /// What a listed entry is. Everything else (directories, junk, non-audio files) is left out of the listing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EntryKind {
@@ -74,10 +81,16 @@ impl ZipEntry {
             .unwrap_or(&self.path)
     }
 
-    /// The typed "skipped" error reading this entry would produce, if any (encrypted / unsupported compression).
-    /// Nesting depth is checked by [`ZipReader::check_inner`].
+    /// The typed "skipped" error reading this entry would produce, if any (encrypted / unsupported compression /
+    /// suspicious compression ratio). Nesting depth is checked by [`ZipReader::check_inner`].
     pub fn skip_error(&self) -> Option<ArchiveError> {
-        if self.encrypted {
+        if self.size > RATIO_CHECK_MIN_SIZE && self.size / MAX_RATIO > self.compressed_size {
+            Some(ArchiveError::SuspiciousRatio {
+                entry: self.path.clone(),
+                size: self.size,
+                compressed_size: self.compressed_size,
+            })
+        } else if self.encrypted {
             Some(ArchiveError::Encrypted {
                 entry: self.path.clone(),
             })
@@ -560,6 +573,31 @@ mod tests {
         ));
         e.encrypted = true;
         assert!(e.skip_error().is_some_and(|e| e.is_skipped()));
+    }
+
+    #[test]
+    fn compression_ratio_cap() {
+        let mut e = fake_entry(RATIO_CHECK_MIN_SIZE + 1, 0);
+        // Stored, or the 1-3x of real audio: fine.
+        e.compressed_size = e.size;
+        assert!(e.skip_error().is_none());
+        e.compressed_size = e.size / 3;
+        assert!(e.skip_error().is_none());
+        e.compressed_size = e.size / MAX_RATIO;
+        assert!(e.skip_error().is_none());
+        // Over 50:1 and over 64 MiB declared: refused, as a skipped entry.
+        e.compressed_size = e.size / MAX_RATIO - 1;
+        let err = e.skip_error().unwrap();
+        assert!(matches!(err, ArchiveError::SuspiciousRatio { .. }) && err.is_skipped());
+        e.compressed_size = 0;
+        assert!(e.skip_error().is_some());
+        e.size = 4 << 40;
+        e.compressed_size = 1 << 20;
+        assert!(e.skip_error().is_some());
+        // Small entries may compress as well as they like (silence, test tones).
+        let mut small = fake_entry(RATIO_CHECK_MIN_SIZE, 0);
+        small.compressed_size = 1;
+        assert!(small.skip_error().is_none());
     }
 
     #[test]

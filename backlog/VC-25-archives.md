@@ -73,3 +73,26 @@ provide the pure grouping rules (songs, takes, pack, kind) the scanner uses.
   zip/fs4). Gates on the merged tree: fmt ok, clippy ok, cargo test --workspace ok (vc-core 182 passed, 2 ignored =
   archive smoke + VC-07 real-path probe; audio integration 19), pnpm build ok, pnpm test 1 passed.
 - 2026-12-16 coordinator: owner chose **vendor pack** (PLAN §4 updated): pack = the (inner) zip the file came from, or for loose files the nearest ancestor folder named like a pack ('… Pack', '… Pack Vol. N'), else old rule; never a category sub-folder; kind SFX if any ancestor folder/zip name contains SFX / Sound FX / VO. Goes into the fix round.
+- 2026-12-17 builder (fix round 1): B1 `parse_take` slices after the separator's UTF-8 length (NBSP/U+2003/U+3000
+  tested in `parse_take` and `group_folder`). F2 `#` is no longer a take separator (`Happy Acoustic #1..#16` stay 16
+  singles). Owner decision: `grouping::ancestors` + `pack_of` (song -> parent of song folder; else nearest ancestor named
+  `... Pack` or SFX-named; else top folder inside the innermost zip, that zip, the file's folder, the root name;
+  timestamps stripped) and `kind_for(ancestors, secs)` (any SFX-named ancestor -> SFX, else duration);
+  `pack_for_path` removed. F1 cache fills create `audio/<size>-<crc>/` only right before the rename (removed again if
+  the rename fails) and eviction prunes empty content dirs. F4 entries > 64 MiB declared with > 50:1 ratio ->
+  `ArchiveError::SuspiciousRatio` (skipped). F5 a fill short of space evicts LRU files first (only if the cache holds
+  enough to cover the shortfall), then re-checks. F7 `TempFile` guard exists before the copy starts (panic mid-copy
+  leaves no `.part`). F9 `MAX_NAME_CHARS` 120; `CONIN$`, `CONOUT$`, `COM¹²³`/`LPT¹²³` reserved.
+- 2026-12-17 builder: pack rule note: PLAN says "the inner zip for nested entries", the brief says "nearest pack-like or
+  SFX-named ancestor"; both agree on nearest-of-either, so nested Ovani SFX packs are named by their inner zip
+  (`Fire SFX`, not the store name `Fire Sound FX Pack Vol. 1`). Nested and `Extracted\` copies of a pack always agree.
+- 2026-12-17 builder: E:\ smoke (read-only, spool in %TEMP%, empty after): 130 zips + 47 inner zips, 0 failures, 0
+  suspicious-ratio entries; 145 distinct pack names; every on-disk Ovani zip and its `Extracted\` copy maps to exactly
+  one pack (only the loose non-Ovani `Game Music\` bundles map to several). Kinds (WAV-header durations): on-disk zips
+  9,822 files = 7,223 SFX by name / 1,951 Music / 648 SFX by duration; nested 5,506 = 3,758 / 1,100 / 648; loose 5,028 =
+  3,465 / 1,383 / 36 (+144 non-WAV, duration not estimated). Groups: zips 391 songs (+1,558), 1,864 take groups
+  (6,493), 1,380 singles; nested 220 (+878), 1,056 (3,650), 758; loose 171 (+680), 815 (2,877), 1,300 (24 fewer take
+  groups than before: `#` dropped). Open for the owner: Ovani footstep plugins resolve to their inner zip's top folder
+  (`Content` for Unreal, `AutoFootStepsPlugin_0.0.5` for Godot); loose non-Ovani `Game Music\<bundle>\<pack>\WAV\`
+  gives format folders (`WAV`, `WAVE (Looped)`, `NEW VERSION`) as packs, and `cosmosmusicpack`-style names do not
+  count as `... Pack` (one word).

@@ -33,7 +33,16 @@ pub fn default_spool_dir() -> Option<PathBuf> {
 /// Fails with [`ArchiveError::InsufficientSpace`] unless `dir`'s volume has `bytes + headroom` free for this user.
 /// `dir` must exist.
 pub fn ensure_free_space(dir: &Path, bytes: u64, headroom: u64) -> Result<(), ArchiveError> {
-    let available = fs4::available_space(dir)?;
+    check_free_space(dir, bytes, headroom, fs4::available_space(dir)?)
+}
+
+/// [`ensure_free_space`] with the free space already measured (`available` bytes).
+pub(crate) fn check_free_space(
+    dir: &Path,
+    bytes: u64,
+    headroom: u64,
+    available: u64,
+) -> Result<(), ArchiveError> {
     let needed = bytes.saturating_add(headroom);
     if available < needed {
         return Err(ArchiveError::InsufficientSpace {
@@ -51,25 +60,48 @@ pub(crate) fn temp_path(dir: &Path, tag: &str) -> PathBuf {
     dir.join(format!("{PREFIX}{}-{n}-{tag}.part", std::process::id()))
 }
 
-/// Copies `entry` of `source` into a new file at `dest` (which must not exist), verifying size and CRC32. On any
-/// failure the partial file is removed.
+/// A temporary file that is deleted when dropped (including while unwinding from a panic) unless
+/// [`TempFile::keep`] was called.
+#[derive(Debug)]
+pub(crate) struct TempFile(Option<PathBuf>);
+
+impl TempFile {
+    pub(crate) fn path(&self) -> &Path {
+        self.0.as_deref().unwrap_or(Path::new(""))
+    }
+
+    /// Stops deleting the file (it was renamed into place).
+    pub(crate) fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Copies `entry` of `source` into a new file at `dest` (which must not exist), verifying size and CRC32. The file
+/// is guarded from the moment it is created: on any failure, or a panic mid-copy, it is removed. On success the
+/// returned guard owns it.
 pub(crate) fn copy_entry_to_new_file<R: Read + Seek>(
     source: &mut ZipReader<R>,
     entry: &ZipEntry,
     dest: &Path,
     progress: &mut dyn FnMut(u64),
-) -> Result<(), ArchiveError> {
+) -> Result<TempFile, ArchiveError> {
     let file = OpenOptions::new().write(true).create_new(true).open(dest)?;
-    let result = (|| {
-        let mut out = BufWriter::with_capacity(1 << 20, file);
-        source.copy_entry(entry, &mut out, progress)?;
-        out.flush()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(dest);
-    }
-    result
+    // Declared before the writer so the handle is closed before the guard deletes the file (Windows cannot delete an
+    // open file).
+    let guard = TempFile(Some(dest.to_path_buf()));
+    let mut out = BufWriter::with_capacity(1 << 20, file);
+    source.copy_entry(entry, &mut out, progress)?;
+    out.flush()?;
+    drop(out);
+    Ok(guard)
 }
 
 /// The spool directory.
@@ -132,10 +164,9 @@ impl Spool {
         fs::create_dir_all(&self.dir)?;
         ensure_free_space(&self.dir, entry.size, self.headroom)?;
         let path = temp_path(&self.dir, &format!("{:08x}", entry.crc32));
-        copy_entry_to_new_file(outer, entry, &path, progress)?;
-        // From here on the guard owns the file and deletes it on every path out.
-        let file = SpoolFile(path);
-        let reader = ZipReader::open_with(&file.0, true)?;
+        // The guard owns the file from its creation and deletes it on every path out.
+        let file = copy_entry_to_new_file(outer, entry, &path, progress)?;
+        let reader = ZipReader::open_with(file.path(), true)?;
         Ok(SpooledZip {
             reader,
             file,
@@ -150,7 +181,7 @@ pub struct SpooledZip {
     // Field order matters: fields drop in declaration order, so the reader (and its file handle) is closed before
     // `file` deletes the copy. Windows cannot delete a file that is still open without share-delete.
     reader: FileZipReader,
-    file: SpoolFile,
+    file: TempFile,
     entry: ZipEntry,
 }
 
@@ -162,21 +193,11 @@ impl SpooledZip {
 
     /// Where the copy lives (inside the spool directory).
     pub fn path(&self) -> &Path {
-        &self.file.0
+        self.file.path()
     }
 
     /// The outer-zip entry this inner zip came from.
     pub fn entry(&self) -> &ZipEntry {
         &self.entry
-    }
-}
-
-/// Deletes the spooled copy when dropped.
-#[derive(Debug)]
-struct SpoolFile(PathBuf);
-
-impl Drop for SpoolFile {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
     }
 }

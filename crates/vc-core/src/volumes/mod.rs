@@ -62,7 +62,7 @@ pub use platform::{SystemVolumes, suppress_error_dialogs};
 pub use roots::{
     PendingRebind, RootAdded, RootState, RootStatus, RootsSnapshot, SerialMatch, VolumeMatch,
     VolumeRefresh, add_root, add_root_with, confirm_rebind, match_volumes, refresh_volumes,
-    root_status, root_statuses,
+    root_status, root_statuses, roots_absorbed_by,
 };
 pub use watch::{
     DEFAULT_POLL_INTERVAL, MIN_POLL_INTERVAL, OFFLINE_AFTER_POLLS, RootEvent, RootTracker,

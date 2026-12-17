@@ -14,6 +14,7 @@ mod engine;
 mod library;
 mod models;
 mod playback;
+mod rescan;
 mod scan;
 #[cfg(test)]
 mod tests;
@@ -159,6 +160,13 @@ pub struct Core {
     pub(crate) play_seq: AtomicU64,
     /// The file `start_drag_out` will hand to the OS, prepared by `drag_out_prepare` (audio id, path).
     pub(crate) drag_ready: Mutex<Option<(i64, PathBuf)>>,
+    /// Debounce of the automatic re-scans (startup, drive reconnect).
+    pub(crate) rescan: Mutex<rescan::RescanGate>,
+    /// Roots being removed or merged into another: no scan of them may be queued meanwhile.
+    pub(crate) removing: Mutex<HashSet<RootId>>,
+    /// Whether queueing a scan loads the audio encoder first (so a missing model is a typed error). Tests that scan
+    /// empty folders without the model turn it off.
+    pub(crate) preload_encoder: AtomicBool,
 }
 
 impl Core {
@@ -210,6 +218,9 @@ impl Core {
             playing_pin: Mutex::new(None),
             play_seq: AtomicU64::new(0),
             drag_ready: Mutex::new(None),
+            rescan: Mutex::new(rescan::RescanGate::default()),
+            removing: Mutex::new(HashSet::new()),
+            preload_encoder: AtomicBool::new(true),
         });
         core.start_scan_queue();
         Ok(core)

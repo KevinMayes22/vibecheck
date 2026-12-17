@@ -20,6 +20,8 @@ pub(crate) type GroupKey = u64;
 pub(crate) struct ItemError {
     pub message: String,
     pub retry: bool,
+    /// The content itself cannot be decoded (corrupt or unsupported), as opposed to an I/O or model problem.
+    pub bad_content: bool,
 }
 
 impl ItemError {
@@ -27,11 +29,20 @@ impl ItemError {
         Self {
             message: message.into(),
             retry,
+            bad_content: false,
         }
     }
 
+    /// Marks the error as caused by the content (see [`ItemError::bad_content`]).
+    pub fn content(mut self) -> Self {
+        self.bad_content = true;
+        self
+    }
+
     pub fn from_audio(e: &crate::audio::AudioError) -> Self {
-        Self::new(e.to_string(), matches!(e, crate::audio::AudioError::Io(_)))
+        let io = matches!(e, crate::audio::AudioError::Io(_));
+        let error = Self::new(e.to_string(), io);
+        if io { error } else { error.content() }
     }
 
     pub fn from_archive(e: &crate::archive::ArchiveError) -> Self {

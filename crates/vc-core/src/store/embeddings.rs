@@ -122,8 +122,25 @@ impl Store {
                     blob
                 ])?;
             }
+            // It decoded after all (e.g. the file was fixed in place): forget the failure.
+            s.conn().execute(
+                "DELETE FROM decode_failures WHERE (size, crc32) =
+                    (SELECT size, crc32 FROM audio WHERE id = ?1)",
+                params![audio_id],
+            )?;
             Ok(())
         })
+    }
+
+    /// Remembers that the content `(size, crc32)` cannot be decoded, so its copies without vectors do not make an
+    /// unchanged zip look unfinished on every rescan. Cleared when the content is embedded.
+    pub fn record_decode_failure(&self, size: i64, crc32: u32, error: &str, at: i64) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO decode_failures (size, crc32, error, at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (size, crc32) DO UPDATE SET error = excluded.error, at = excluded.at",
+            params![size, crc32, error, at],
+        )?;
+        Ok(())
     }
 
     /// The windows of one audio for a model, in window order.
@@ -164,6 +181,9 @@ impl Store {
             "SELECT m.audio_id FROM group_members m
              WHERE m.embedded = 1 AND NOT EXISTS
                 (SELECT 1 FROM embeddings e WHERE e.audio_id = m.audio_id AND e.model_id = ?1)
+               AND NOT EXISTS
+                (SELECT 1 FROM audio a JOIN decode_failures f ON f.size = a.size AND f.crc32 = a.crc32
+                 WHERE a.id = m.audio_id)
              ORDER BY m.audio_id",
         )?;
         let rows = stmt.query_map(params![model_id], |row| row.get(0))?;
@@ -190,6 +210,9 @@ impl Store {
                 WHERE l.container_id IN (SELECT id FROM tree)
                   AND NOT EXISTS (SELECT 1 FROM embeddings e
                                   WHERE e.audio_id = l.audio_id AND e.model_id = ?2)
+                  AND NOT EXISTS (SELECT 1 FROM audio a JOIN decode_failures f
+                                  ON f.size = a.size AND f.crc32 = a.crc32
+                                  WHERE a.id = l.audio_id)
              )",
             params![id, model_id],
             |row| row.get(0),

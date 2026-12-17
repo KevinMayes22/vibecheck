@@ -2403,7 +2403,7 @@ fn migration_v4_rebuilds_tables_keeping_rows_and_references() {
         .unwrap();
     }
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 4);
+    assert_eq!(s.schema_version().unwrap(), migrations::latest_version());
     let fk: bool = s
         .conn()
         .pragma_query_value(None, "foreign_keys", |row| row.get(0))
@@ -2541,4 +2541,88 @@ fn zip_scan_errors_survive_loose_clearing_and_go_with_their_zip() {
     let z2 = zip(&s, r, "q.zip", g1);
     s.add_scan_error_in(r, Some(z2), "q.zip", "bad", 1).unwrap();
     assert_eq!(s.clear_container_scan_errors(z2).unwrap(), 1);
+}
+
+// ---- schema v5 (VC-20) ------------------------------------------------------------------------
+
+#[test]
+fn root_ids_are_never_reused() {
+    let s = store();
+    let v = volume(&s, "g1");
+    let first = root(&s, v, "A");
+    let second = root(&s, v, "B");
+    s.remove_root(second).unwrap();
+    let third = root(&s, v, "C");
+    assert!(
+        third > second && second > first,
+        "{first:?} {second:?} {third:?}"
+    );
+}
+
+#[test]
+fn migration_v5_keeps_roots_and_never_reuses_their_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        for sql in [
+            include_str!("schema_v1.sql"),
+            include_str!("schema_v2.sql"),
+            include_str!("schema_v3.sql"),
+            include_str!("schema_v4.sql"),
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 4).unwrap();
+        conn.execute_batch(
+            "INSERT INTO volumes (id, volume_guid, label, last_seen_at) VALUES (1, 'g', 'L', 1);
+             INSERT INTO roots (id, volume_id, rel_path, display_path, added_at, last_scanned_at, completed_gen)
+                 VALUES (1, 1, 'A', 'E:/A', 1, 5, 2), (7, 1, 'B', 'E:/B', 1, NULL, NULL);
+             INSERT INTO audio (id, size, crc32) VALUES (5, 10, 1);
+             INSERT INTO locations (id, audio_id, root_id, kind, rel_path, size, mtime)
+                 VALUES (1, 5, 7, 'loose', 'a.wav', 10, 1);
+             INSERT INTO scan_errors (root_id, location, error, at) VALUES (7, 'x', 'bad', 1);",
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.schema_version().unwrap(), migrations::latest_version());
+    let roots = s.list_roots().unwrap();
+    assert_eq!(
+        roots
+            .iter()
+            .map(|r| (r.id, r.last_scanned_at))
+            .collect::<Vec<_>>(),
+        vec![(RootId(1), Some(5)), (RootId(7), None)]
+    );
+    assert_eq!(s.list_scan_errors(RootId(7)).unwrap().len(), 1);
+    assert_eq!(s.count_locations(RootId(7)).unwrap(), 1);
+    // The highest id survives a removal, and references still cascade.
+    s.remove_root(RootId(7)).unwrap();
+    assert_eq!(s.count_audio().unwrap(), 0);
+    let v = s.list_volumes().unwrap()[0].id;
+    let next = s.add_root(v, "C", "E:/C", 2).unwrap().root_id;
+    assert_eq!(next, RootId(8));
+}
+
+#[test]
+fn a_decode_failure_is_remembered_until_the_content_is_embedded() {
+    let s = store();
+    let v = volume(&s, "g1");
+    let r = root(&s, v, "R");
+    let g = s.begin_generation().unwrap();
+    let (a, _) = track(&s, r, "a.wav", 1, g);
+    let group = s.upsert_group(&single(a, "a")).unwrap();
+    assert_eq!(s.audio_missing_embeddings(MODEL).unwrap(), vec![a]);
+    let audio = s.get_audio(a).unwrap().unwrap().spec;
+    s.record_decode_failure(audio.size, audio.crc32, "bad", 1)
+        .unwrap();
+    assert!(s.audio_missing_embeddings(MODEL).unwrap().is_empty());
+    let _ = group;
+    embed(&s, a, 1.0);
+    let left: i64 = s
+        .conn()
+        .query_row("SELECT COUNT(*) FROM decode_failures", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(left, 0);
 }

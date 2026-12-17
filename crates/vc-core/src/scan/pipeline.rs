@@ -81,7 +81,7 @@ pub(crate) fn decode_worker(
             let done =
                 fit_window(&w.samples).and_then(|(fitted, _)| mel.extract_into(&fitted, out));
             if let Err(e) = done {
-                failed = Some(ItemError::new(format!("features: {e}"), false));
+                failed = Some(ItemError::new(format!("features: {e}"), false).content());
                 break;
             }
         }

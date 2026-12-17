@@ -12,7 +12,7 @@ use crate::dto::{
     AppError, DeviceInfoDto, EngineStateDto, EnqueuedDto, EvictReportDto, ExtractCacheInfoDto,
     ImportOutcomeDto, LocationOnlineDto, ModelStatusDto, ModelsOverviewDto, MoreLikeThisRequestDto,
     PackDto, PreparedAudioDto, RootAddDto, RootDto, ScanErrorDto, ScanQueueDto, SearchRequestDto,
-    SearchResponseDto, SerialMatchDto, ShortlistEntryDto, TrackKindDto, WindowScoreDto,
+    SearchResponseDto, SerialMatchDto, ShortlistEntryDto, TrackKindDto, WindowStripDto,
     path_string,
 };
 use crate::settings::{DeviceSetting, Settings};
@@ -301,14 +301,20 @@ pub async fn more_like_this(
     blocking(&core, move |c| c.more_like_this(&request)).await
 }
 
-/// Match of every stored window of the playing track against the query of `search_id`.
+/// The splice strip of the playing track: the match of every stored window against the query of `search_id`, whether
+/// they are the Main's (`main_audio_id` = the row's own audio, for a version), and the best window's start. `null` =
+/// no strip (a plain scrubber).
 #[tauri::command]
 pub async fn window_scores(
     core: CoreState<'_>,
     search_id: u32,
     audio_id: i64,
-) -> Result<Option<Vec<WindowScoreDto>>, AppError> {
-    blocking(&core, move |c| c.window_scores(search_id, audio_id)).await
+    main_audio_id: Option<i64>,
+) -> Result<Option<WindowStripDto>, AppError> {
+    blocking(&core, move |c| {
+        c.window_scores(search_id, audio_id, main_audio_id)
+    })
+    .await
 }
 
 // ---- playback ---------------------------------------------------------------------------------------------------
@@ -323,6 +329,17 @@ pub async fn prepare_audio(
     audio_id: i64,
 ) -> Result<PreparedAudioDto, AppError> {
     blocking(&core, move |c| c.prepare_audio(&request_id, audio_id)).await
+}
+
+/// Stops the `prepare_audio` call with this `request_id` while it is still copying a nested pack (it then fails with
+/// `cancelled`; partial files are removed). Does nothing for an unknown or finished request.
+#[tauri::command]
+pub async fn cancel_prepare(core: CoreState<'_>, request_id: String) -> Result<(), AppError> {
+    blocking(&core, move |c| {
+        c.cancel_prepare(&request_id);
+        Ok(())
+    })
+    .await
 }
 
 /// Gets the track ready for a native drag (a stable copy for a zip entry). Call it when the pointer goes down on a

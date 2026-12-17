@@ -19,7 +19,7 @@ import { Button } from "../components/Button";
 import { DragGrip } from "../components/DragGrip";
 import { ProgressBar } from "../components/ProgressBar";
 import { formatClock, percent } from "../format";
-import { STRIP_LENGTH_TOLERANCE_SEC, bestStartSec, usePlayerStore } from "../player-store";
+import { usePlayerStore } from "../player-store";
 import type { PlayerTrack } from "../player-store";
 import { useSearchStore } from "../search-store";
 import { CAPTION } from "../ui";
@@ -137,18 +137,13 @@ export function PlayerBar() {
   const currentSec = usePlayerStore((s) => s.currentSec);
   const durationSec = usePlayerStore((s) => s.durationSec);
   const windows = usePlayerStore((s) => s.windows);
-  const windowsFromMain = usePlayerStore((s) => s.windowsFromMain);
+  const best = usePlayerStore((s) => s.bestStartSec);
   const glide = usePlayerStore((s) => s.glide);
   const extracting = usePlayerStore((s) => s.extracting);
   const { toggle, step, seek, fromStart, jumpToBest, reveal, extract } = usePlayerStore.getState();
   const queue = useSearchStore((s) => s.response?.rows.length ?? 0);
 
   const ready = phase === "ready";
-  const best = track ? bestStartSec(track, windows) : null;
-  // A version of another length cannot reuse the Main's windows: it gets the plain scrubber.
-  const mainLength = track?.rowDurationSec ?? null;
-  const sameLength = !windowsFromMain || mainLength === null || durationSec === null || Math.abs(durationSec - mainLength) <= STRIP_LENGTH_TOLERANCE_SEC;
-  const strip = sameLength ? windows : null;
   const PlayIcon = paused ? Play : Pause;
 
   return (
@@ -186,7 +181,7 @@ export function PlayerBar() {
           <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2.5">
             <time className="text-meta tabular-nums text-bone-300">{formatClock(ready ? currentSec : null)}</time>
             <SpliceStrip
-              windows={ready ? strip : null}
+              windows={ready ? windows : null}
               durationSec={ready ? durationSec : null}
               currentSec={currentSec}
               bestStartSec={best}

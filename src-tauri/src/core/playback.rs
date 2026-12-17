@@ -8,8 +8,10 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use vc_core::archive::{
-    ArchiveLocation, Progress, ProgressStage, ensure_free_space, numbered, safe_file_name,
+    ArchiveLocation, EntryIdentity, Progress, ProgressStage, ensure_free_space, needs_playback_wav,
+    numbered, safe_file_name,
 };
+use vc_core::models::CancelToken;
 use vc_core::store::{Audio, AudioId, ContainerId, ContainerSource, LocationKind, RootId, Store};
 use vc_core::volumes::{RootStatus, join_rel};
 
@@ -242,9 +244,12 @@ impl Core {
         }
     }
 
-    /// A real file path for the track: the loose file in the library, or (for a zip entry) a copy in the extract
-    /// cache. The first play from a nested pack prepares the inner zip with `prepare-pack` progress events tagged
-    /// with `request_id`; later plays are instant. Blocking.
+    /// A real file path for the track the player can read: the loose file in the library, or (for a zip entry) a copy
+    /// in the extract cache. AIFF, which WebView2 cannot play, is transcoded to a WAV in the extract cache (native
+    /// rate and channels, reused for the same content); drag-out, Reveal and "Extract to..." keep the original. The
+    /// first play from a nested pack prepares the inner zip with `prepare-pack` progress events tagged with
+    /// `request_id`; later plays are instant. [`Core::cancel_prepare`] with the same `request_id` stops it
+    /// (`AppError::Cancelled`). Blocking.
     ///
     /// This is the player's call: an extract-cache file is pinned (never evicted) while it is the one being played, and
     /// the previously played one is released.
@@ -256,6 +261,14 @@ impl Core {
         self.prepare(request_id, audio_id, true)
     }
 
+    /// Stops the `prepare_audio` call with this `request_id`, if it is still copying: the partial file is removed and
+    /// nothing is left pinned. Does nothing for an unknown or finished request.
+    pub fn cancel_prepare(&self, request_id: &str) {
+        if let Some(token) = lock(&self.prepares).get(request_id) {
+            token.cancel();
+        }
+    }
+
     fn prepare(
         &self,
         request_id: &str,
@@ -264,26 +277,65 @@ impl Core {
     ) -> Result<PreparedAudioDto, AppError> {
         // Numbered before any slow work, so a play that started later always wins the pin.
         let play_no = self.play_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let (_, source) = self.resolve(AudioId(audio_id), &self.statuses()?)?;
-        let (path, source) = match source {
+        let cancel = CancelToken::new();
+        if play {
+            lock(&self.prepares).insert(request_id.to_owned(), cancel.clone());
+        }
+        let result = self.prepare_inner(request_id, audio_id, play.then_some(play_no), &cancel);
+        if play {
+            lock(&self.prepares).remove(request_id);
+            if matches!(result, Err(AppError::Cancelled)) {
+                // The player stopped waiting: it plays nothing now, so the old file's pin goes (unless a newer play
+                // has started since, which owns the pin).
+                self.set_playing_pin(play_no, None);
+            }
+        }
+        result
+    }
+
+    /// `play_no` is `Some` for a play (the file is pinned and becomes the playing pin) and `None` otherwise.
+    fn prepare_inner(
+        &self,
+        request_id: &str,
+        audio_id: i64,
+        play_no: Option<u64>,
+        cancel: &CancelToken,
+    ) -> Result<PreparedAudioDto, AppError> {
+        let (audio, source) = self.resolve(AudioId(audio_id), &self.statuses()?)?;
+        let identity = u64::try_from(audio.spec.size)
+            .ok()
+            .map(|size| EntryIdentity {
+                size,
+                crc32: audio.spec.crc32,
+            });
+        let mut sink = self.progress_sink(request_id, audio_id);
+        let (path, source, pinned) = match source {
             Source::Loose(path) => {
-                if play {
-                    self.set_playing_pin(play_no, None);
+                let name = file_name_of(&path);
+                if play_no.is_some() && needs_playback_wav(&name) {
+                    let wav = self.extract.playable_wav(&path, identity, &name, true)?;
+                    (wav, PreparedSourceDto::ExtractCache, true)
+                } else {
+                    (path, PreparedSourceDto::Loose, false)
                 }
-                (path, PreparedSourceDto::Loose)
             }
             Source::Archive(location) => {
-                let mut sink = self.progress_sink(request_id, audio_id);
-                let path = if play {
-                    let path = self.extract.get_pinned(&location, &mut sink)?;
-                    self.set_playing_pin(play_no, Some(path.clone()));
-                    path
-                } else {
-                    self.extract.get(&location, &mut sink)?
+                let wav = play_no.is_some() && needs_playback_wav(&location.entry);
+                let path = match (play_no.is_some(), wav) {
+                    (true, true) => self
+                        .extract
+                        .playable_wav_for(&location, &mut sink, cancel)?,
+                    (true, false) => self
+                        .extract
+                        .get_cancellable(&location, &mut sink, true, cancel)?,
+                    (false, _) => self.extract.get(&location, &mut sink)?,
                 };
-                (path, PreparedSourceDto::ExtractCache)
+                (path, PreparedSourceDto::ExtractCache, play_no.is_some())
             }
         };
+        if let Some(play_no) = play_no {
+            self.set_playing_pin(play_no, pinned.then(|| path.clone()));
+        }
         Ok(PreparedAudioDto {
             audio_id,
             path: path_string(&path),
@@ -363,7 +415,10 @@ impl Core {
             Source::Archive(location) => {
                 let dir = self.paths.dragout().join(audio_id.to_string());
                 match existing_copy(&dir, audio.spec.size) {
-                    Some(path) => path,
+                    Some(path) => {
+                        super::dragout::touch(&path);
+                        path
+                    }
                     None => {
                         let mut sink = self.progress_sink(request_id, audio_id);
                         self.extract.extract_to(&location, &dir, &mut sink)?
@@ -371,6 +426,8 @@ impl Core {
                 }
             }
         };
+        // Old copies and anything above the size cap go, but never the one about to be dragged.
+        self.prune_dragout(Some(&path));
         *lock(&self.drag_ready) = Some((audio_id, path));
         Ok(())
     }
@@ -436,6 +493,13 @@ impl Core {
             .open_folder(&self.paths.logs())
             .map_err(|e| AppError::other(format!("cannot open the logs folder: {e}")))
     }
+}
+
+/// The last component of `path` as text (empty if it has none).
+fn file_name_of(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// A file of exactly `size` bytes already in `dir` (an earlier drag-out copy of the same audio).

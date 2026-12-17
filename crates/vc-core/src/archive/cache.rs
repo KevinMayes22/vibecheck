@@ -411,7 +411,11 @@ impl ExtractCache {
             return Ok(hit);
         }
         let original = self.get_inner(loc, progress, true, Some(cancel))?;
-        let wav = self.playable_wav(&original, loc.expected, &name, true);
+        let wav = if cancel.is_cancelled() {
+            Err(ArchiveError::Cancelled)
+        } else {
+            self.playable_wav(&original, loc.expected, &name, true)
+        };
         self.unpin(&original);
         wav
     }

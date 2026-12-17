@@ -15,7 +15,7 @@ use vc_core::store::{AudioId, GroupId, RootId};
 use super::{Core, RECENT_SEARCHES, RecentSearch, lock, read};
 use crate::dto::{
     ActiveDeviceDto, AppError, DeviceInfoDto, EnginePhase, EngineStage, FiltersDto,
-    MoreLikeThisRequestDto, SearchRequestDto, SearchResponseDto, WindowScoreDto,
+    MoreLikeThisRequestDto, SearchRequestDto, SearchResponseDto, WindowStripDto,
 };
 use crate::events::{AppEvent, ModelStatusChanged};
 
@@ -23,6 +23,8 @@ use crate::events::{AppEvent, ModelStatusChanged};
 const DEFAULT_TOP_K: u32 = 100;
 /// Most rows one search returns.
 const MAX_TOP_K: u32 = 1000;
+/// A song version borrows the Main's splice strip only when it is within this many seconds of the Main's length.
+const STRIP_LENGTH_TOLERANCE_SEC: f64 = 1.5;
 
 impl Core {
     /// Startup: hash any model file that was placed by hand (so `Verifying` settles), then load the engine.
@@ -258,13 +260,16 @@ impl Core {
         Ok(self.finish_results(results))
     }
 
-    /// Every stored window of `audio_id` scored against the query of `search_id` (the splice strip of the playing
-    /// track). `None` when the audio has no vectors (a song version).
+    /// The splice strip of the playing track: every stored window of `audio_id` scored against the query of
+    /// `search_id`, plus where the best one starts. A song version has no windows of its own: with `main_audio_id`
+    /// (the row's own audio) it borrows the Main's strip (`borrowed_from_main`) when it is about as long as the Main
+    /// (within [`STRIP_LENGTH_TOLERANCE_SEC`]; an unknown length counts as fitting). `None` = show a plain scrubber.
     pub fn window_scores(
         &self,
         search_id: u32,
         audio_id: i64,
-    ) -> Result<Option<Vec<WindowScoreDto>>, AppError> {
+        main_audio_id: Option<i64>,
+    ) -> Result<Option<WindowStripDto>, AppError> {
         let (query, scale) = {
             let recent = lock(&self.recent);
             let found = recent
@@ -276,11 +281,36 @@ impl Core {
         if !self.index_loaded.load(Ordering::SeqCst) {
             return Err(self.not_ready());
         }
-        Ok(self
-            .index
-            .read()
-            .window_scores(AudioId(audio_id), &query, scale)
-            .map(|scores| scores.into_iter().map(Into::into).collect()))
+        let scores = |id: i64| {
+            self.index
+                .read()
+                .window_scores(AudioId(id), &query, scale)
+                .map(|scores| scores.into_iter().map(Into::into).collect::<Vec<_>>())
+        };
+        if let Some(own) = scores(audio_id) {
+            return Ok(Some(WindowStripDto::new(own, false)));
+        }
+        let Some(main) = main_audio_id.filter(|&m| m != audio_id) else {
+            return Ok(None);
+        };
+        if !self.similar_length(audio_id, main)? {
+            return Ok(None);
+        }
+        Ok(scores(main).map(|windows| WindowStripDto::new(windows, true)))
+    }
+
+    /// Whether two audios are within [`STRIP_LENGTH_TOLERANCE_SEC`] of each other (true if either length is unknown).
+    fn similar_length(&self, a: i64, b: i64) -> Result<bool, AppError> {
+        let store = lock(&self.store);
+        let duration = |id: i64| -> Result<Option<f64>, AppError> {
+            Ok(store
+                .get_audio(AudioId(id))?
+                .and_then(|audio| audio.spec.duration_sec))
+        };
+        Ok(match (duration(a)?, duration(b)?) {
+            (Some(a), Some(b)) => (a - b).abs() <= STRIP_LENGTH_TOLERANCE_SEC,
+            _ => true,
+        })
     }
 
     fn search_options(

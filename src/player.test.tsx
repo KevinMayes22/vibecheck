@@ -59,6 +59,11 @@ function windows(): WindowScoreDto[] {
   return Array.from({ length: 20 }, (_, i) => ({ start_sec: i * 10, len_sec: 10, s: i === 10 ? 1 : 0.2 + (i % 5) * 0.1, cosine: 0.3 }));
 }
 
+/** What `window_scores` answers: the windows, whether they are the Main's, and the best start. */
+function strip(borrowed = false, best: number | null = 100) {
+  return { windows: windows(), borrowed_from_main: borrowed, best_start_sec: best };
+}
+
 /** Plays the way the `<audio>` would once the file is loaded: metadata in, then playing. */
 async function loaded(duration = 200) {
   await waitFor(() => expect(audio.src).not.toBe(""));
@@ -97,7 +102,7 @@ beforeEach(() => {
   usePlayerStore.setState(playerInitial, true);
   useToastStore.setState({ toast: null });
   useSearchStore.setState({ response: { search_id: 7, rows: ROWS, scale: { min: 0.1, max: 0.4 } }, activeIndex: 0 });
-  commands.windowScores.mockImplementation(() => Promise.resolve(windows()));
+  commands.windowScores.mockImplementation(() => Promise.resolve(strip()));
   audio.removeAttribute("src");
   audio.currentTime = 0;
   Object.defineProperty(audio, "paused", { configurable: true, value: true });
@@ -119,7 +124,7 @@ describe("playing", () => {
     expect(screen.getByText(/Nothing playing/)).toBeTruthy();
     playRow(second);
     expect(commands.prepareAudio).toHaveBeenCalledWith(expect.stringMatching(/^play-/), 20);
-    expect(commands.windowScores).toHaveBeenCalledWith(7, 20);
+    expect(commands.windowScores).toHaveBeenCalledWith(7, 20, 20);
     await loaded();
     expect(audio.src).toBe("http://asset.localhost/C%3A%5CLib%5CHollow%20Chapel.wav");
     expect(audio.currentTime).toBe(100);
@@ -216,7 +221,9 @@ describe("Preparing pack", () => {
     render(<PlayerBar />);
     playRow(second);
     act(() => emit("prepare-pack-progress", { request_id: "x", audio_id: 20, stage: "preparing_pack", done: 10, total: 100 }));
+    const request = commands.prepareAudio.mock.calls.at(-1)?.[0];
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(commands.cancelPrepare).toHaveBeenCalledWith(request);
     expect(screen.getByText(/Nothing playing/)).toBeTruthy();
     expect(useSearchStore.getState().playing).toBeNull();
     finish({ audio_id: 20, path: "C:\\cache\\a.wav", source: "extract_cache" });
@@ -230,6 +237,7 @@ describe("Preparing pack", () => {
     playRow(second);
     playRow(second); // the row toggles: pause intent
     expect(screen.getByText(/Nothing playing/)).toBeTruthy();
+    expect(commands.cancelPrepare).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -252,7 +260,7 @@ describe("splice strip", () => {
   });
 
   it("a short clip is one window filling the strip", async () => {
-    commands.windowScores.mockResolvedValue([{ start_sec: 0, len_sec: 4, s: 1, cosine: 0.4 }]);
+    commands.windowScores.mockResolvedValue({ windows: [{ start_sec: 0, len_sec: 4, s: 1, cosine: 0.4 }], borrowed_from_main: false, best_start_sec: 0 });
     const clip = row({ group_id: 5, duration_sec: 4, best_start_sec: 0 });
     useSearchStore.setState({ response: { search_id: 7, rows: [clip], scale: null } });
     render(<PlayerBar />);
@@ -262,21 +270,31 @@ describe("splice strip", () => {
     expect(document.querySelector<HTMLElement>("[data-window]")?.style.width).toContain("100%");
   });
 
-  it("a version borrows the Main's strip when it is as long, and gets a plain scrubber when it is not", async () => {
-    commands.windowScores.mockImplementation((_s, id) => Promise.resolve(id === 10 ? windows() : null));
+  it("asks the backend for the strip of a version with the row's own audio, and shows what it lends", async () => {
+    // The backend decides: the Main's windows for a version of the Main's length, nothing for a much shorter cut.
+    commands.windowScores.mockImplementation((_s, id) => Promise.resolve(id === 11 ? strip(true, 100) : null));
     render(<PlayerBar />);
     playRow(song, 11, null);
     await loaded(200);
-    await waitFor(() => expect(commands.windowScores).toHaveBeenCalledWith(7, 10));
-    expect(commands.windowScores).toHaveBeenCalledWith(7, 11);
+    await waitFor(() => expect(commands.windowScores).toHaveBeenCalledWith(7, 11, 10));
     await waitFor(() => expect(document.querySelectorAll("[data-window]")).toHaveLength(20));
     expect(screen.getByRole("button", { name: /Jump to best window at 1:40/ })).toBeTruthy();
 
-    playRow(song, 12, null); // Cut 30: 30 s long
+    playRow(song, 12, null); // Cut 30: the backend sends nothing
     await loaded(30);
-    await waitFor(() => expect(commands.windowScores).toHaveBeenCalledWith(7, 12));
+    await waitFor(() => expect(commands.windowScores).toHaveBeenCalledWith(7, 12, 10));
     expect(document.querySelectorAll("[data-window]")).toHaveLength(0);
     expect(screen.getByRole("slider", { name: "Seek" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Jump to best window" })).toBeTruthy();
+  });
+
+  it("marks the best window by tolerance, not float equality", async () => {
+    commands.windowScores.mockResolvedValue(strip(false, 100.0000001));
+    render(<PlayerBar />);
+    playRow(second, 20, null);
+    await loaded();
+    await waitFor(() => expect(document.querySelector("[data-best-tick]")).not.toBeNull());
+    expect(document.querySelector<HTMLElement>("[data-best-tick]")?.style.left).toBe("50%");
   });
 
   it("falls back to a plain scrubber when there are no scores", async () => {

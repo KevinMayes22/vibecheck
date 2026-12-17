@@ -66,6 +66,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::check_location_online,
             commands::extract_cache_info,
             commands::extract_cache_clear,
+            commands::open_model_page,
+            commands::open_models_folder,
             commands::pick_folder,
             commands::pick_files,
         ])

@@ -297,6 +297,21 @@ fn open_logs_folder_asks_the_host() {
     assert_eq!(opened, vec![AppPaths::under(e.tmp.path()).logs()]);
 }
 
+#[test]
+fn open_model_page_and_models_folder_ask_the_host() {
+    let e = env();
+    e.core.open_model_page("xenova-clap-htsat-unfused").unwrap();
+    let urls = e.host.urls.lock().unwrap().clone();
+    assert_eq!(
+        urls,
+        vec!["https://huggingface.co/Xenova/clap-htsat-unfused"]
+    );
+    assert!(e.core.open_model_page("nope").is_err());
+    e.core.open_models_folder().unwrap();
+    let opened = e.host.opened.lock().unwrap().clone();
+    assert_eq!(opened, vec![AppPaths::under(e.tmp.path()).models()]);
+}
+
 // ---- roots ------------------------------------------------------------------------------------------------------
 
 #[test]

@@ -84,6 +84,10 @@ export const commands = {
 	extractCacheInfo: (options?: InvokeOptions) => __TAURI_INVOKE<ExtractCacheInfoDto>("extract_cache_info", undefined, options),
 	/** Empties the extract cache. */
 	extractCacheClear: (options?: InvokeOptions) => __TAURI_INVOKE<EvictReportDto>("extract_cache_clear", undefined, options),
+	/** Opens a model's Hugging Face page in the browser (the Setup screen's "Open model page"). */
+	openModelPage: (modelId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_model_page", { modelId }, options),
+	/** Opens the models folder in Explorer. */
+	openModelsFolder: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_models_folder", undefined, options),
 	/** Native folder picker (add folder, extract to...). `None` when cancelled. */
 	pickFolder: (title: string | null, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("pick_folder", { title }, options),
 	/** Native multi-file picker (model import). `None` when cancelled. */

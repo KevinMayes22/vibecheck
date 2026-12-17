@@ -19,6 +19,8 @@ pub trait Host: Send + Sync + 'static {
     fn reveal(&self, path: &Path) -> Result<(), String>;
     /// Opens a folder in Explorer.
     fn open_folder(&self, dir: &Path) -> Result<(), String>;
+    /// Opens a web page in the default browser (only ever a manifest's model page).
+    fn open_url(&self, url: &str) -> Result<(), String>;
 }
 
 /// [`Host`] on a running Tauri app.
@@ -78,6 +80,13 @@ impl<R: Runtime> Host for TauriHost<R> {
             .open_path(dir.to_string_lossy(), None::<&str>)
             .map_err(|e| e.to_string())
     }
+
+    fn open_url(&self, url: &str) -> Result<(), String> {
+        self.app
+            .opener()
+            .open_url(url, None::<&str>)
+            .map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -94,6 +103,7 @@ pub(crate) mod testing {
         pub allowed: Mutex<Vec<PathBuf>>,
         pub revealed: Mutex<Vec<PathBuf>>,
         pub opened: Mutex<Vec<PathBuf>>,
+        pub urls: Mutex<Vec<String>>,
     }
 
     impl TestHost {
@@ -125,6 +135,13 @@ pub(crate) mod testing {
         fn open_folder(&self, dir: &Path) -> Result<(), String> {
             if let Ok(mut o) = self.opened.lock() {
                 o.push(dir.to_path_buf());
+            }
+            Ok(())
+        }
+
+        fn open_url(&self, url: &str) -> Result<(), String> {
+            if let Ok(mut u) = self.urls.lock() {
+                u.push(url.to_string());
             }
             Ok(())
         }

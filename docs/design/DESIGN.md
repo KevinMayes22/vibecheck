@@ -265,6 +265,8 @@ All hex values are the sRGB rendering of the canonical `oklch()` values in `them
 - Settings: 140 px section index, form ≤ 760 px, each section `180px | 1fr`. Setup: 720 px column, help text ≤ 62ch.
 
 ### Responsive (window < 1024 px)
+The one breakpoint is Tailwind's default `lg` (64rem = 1024 px). Build narrow-first: base classes are the rail layout, `lg:` adds the wide shelf.
+
 - Shelf collapses to the 56 px icon rail: labels hide; root and nav icons show count badges and, on scanning roots, an amber spinner.
 - Results drop Rank, Kind and Best: grid becomes `36px 1fr 44px 76px 92px`. Rank is implied by order; Kind stays visible via the Music/SFX filter and the pack name; Best stays one click away via "Jump to best" in the player.
 - Preset chips beyond the third and the Pack/Folder filters hide.

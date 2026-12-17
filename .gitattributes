@@ -12,6 +12,8 @@
 *.zip binary
 *.npy binary
 *.onnx binary
+*.woff2 binary
+*.woff binary
 # Hashed test fixture (SHA-256 asserted in tests): never normalise its line endings.
 fixtures/tokenizer/tokenizer.json binary
 *.ps1 text eol=crlf

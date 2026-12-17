@@ -4,6 +4,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use tempfile::TempDir;
 use vc_core::audio::WindowConfig;
@@ -834,8 +835,13 @@ fn zip_entries_play_from_the_extract_cache_and_reveal_and_extract_work() {
 
 /// An entry "Song/Main.wav" of `pack.zip` in the test library; returns its audio id.
 fn zipped_track(e: &Env, root: i64, content: &[u8]) -> i64 {
+    zipped_track_in(e, root, "pack.zip", content)
+}
+
+/// An entry "Song/Main.wav" of the zip `zip_name` in the test library; returns its audio id.
+fn zipped_track_in(e: &Env, root: i64, zip_name: &str, content: &[u8]) -> i64 {
     write_zip(
-        &e.mount.join("Music").join("pack.zip"),
+        &e.mount.join("Music").join(zip_name),
         &[("Song/Main.wav", content)],
     );
     let container = {
@@ -845,7 +851,7 @@ fn zipped_track(e: &Env, root: i64, content: &[u8]) -> i64 {
             .ensure_container(
                 RootId(root),
                 &ContainerSource::OnDisk {
-                    rel_path: "pack.zip".into(),
+                    rel_path: zip_name.into(),
                 },
                 generation,
             )
@@ -959,4 +965,39 @@ fn extract_to_refuses_library_folders_and_copies_loose_files() {
     assert_eq!(fs::read(copy).unwrap(), b"RIFFaaaa");
     // The original is untouched.
     assert!(e.mount.join("Music").join("a.wav").is_file());
+}
+
+#[test]
+fn older_prepare_finishing_later_does_not_displace_the_newer_pin() {
+    let e = env();
+    let root = e.add_root();
+    let a = zipped_track_in(&e, root, "a.zip", b"RIFF-track-a");
+    let b = zipped_track_in(&e, root, "b.zip", b"RIFF-track-b-longer");
+
+    // Play A starts (slow: preparing its pack) and takes its number...
+    let seq_a = e.core.play_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let (_, source) = e
+        .core
+        .resolve(AudioId(a), &e.core.statuses().unwrap())
+        .unwrap();
+    let Source::Archive(location) = source else {
+        panic!("a zip entry resolves to an archive location");
+    };
+    let path_a = e.core.extract.get_pinned(&location, &mut |_| {}).unwrap();
+    // ...the user plays B meanwhile, and B finishes first and is pinned...
+    let path_b = PathBuf::from(e.core.prepare_audio("rb", b).unwrap().path);
+    assert!(e.core.extract.is_pinned(&path_b));
+    // ...then A finishes late: it must release itself and leave B pinned.
+    e.core.set_playing_pin(seq_a, Some(path_a.clone()));
+    assert!(
+        e.core.extract.is_pinned(&path_b),
+        "the newer play keeps its pin"
+    );
+    assert!(
+        !e.core.extract.is_pinned(&path_a),
+        "the stale play is released"
+    );
+    e.core.extract_cache_clear().unwrap();
+    assert!(path_b.exists(), "the playing file survives eviction");
+    assert!(!path_a.exists());
 }

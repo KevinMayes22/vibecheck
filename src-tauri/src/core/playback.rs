@@ -4,6 +4,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use vc_core::archive::{
@@ -261,11 +262,13 @@ impl Core {
         audio_id: i64,
         play: bool,
     ) -> Result<PreparedAudioDto, AppError> {
+        // Numbered before any slow work, so a play that started later always wins the pin.
+        let play_no = self.play_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let (_, source) = self.resolve(AudioId(audio_id), &self.statuses()?)?;
         let (path, source) = match source {
             Source::Loose(path) => {
                 if play {
-                    self.set_playing_pin(None);
+                    self.set_playing_pin(play_no, None);
                 }
                 (path, PreparedSourceDto::Loose)
             }
@@ -273,7 +276,7 @@ impl Core {
                 let mut sink = self.progress_sink(request_id, audio_id);
                 let path = if play {
                     let path = self.extract.get_pinned(&location, &mut sink)?;
-                    self.set_playing_pin(Some(path.clone()));
+                    self.set_playing_pin(play_no, Some(path.clone()));
                     path
                 } else {
                     self.extract.get(&location, &mut sink)?
@@ -288,10 +291,17 @@ impl Core {
         })
     }
 
-    /// Makes `path` the pinned playing file and releases the one before it. `get_pinned` already pinned `path`.
-    fn set_playing_pin(&self, path: Option<PathBuf>) {
-        let previous = std::mem::replace(&mut *lock(&self.playing_pin), path);
-        if let Some(previous) = previous {
+    /// Makes `path` the pinned playing file and releases the one before it, unless a newer play has started since
+    /// `play_no` was taken: then `path` (already pinned by `get_pinned`) is released and the newer pin is left alone.
+    fn set_playing_pin(&self, play_no: u64, path: Option<PathBuf>) {
+        let mut pin = lock(&self.playing_pin);
+        if self.play_seq.load(Ordering::SeqCst) != play_no {
+            if let Some(path) = path {
+                self.extract.unpin(&path);
+            }
+            return;
+        }
+        if let Some(previous) = std::mem::replace(&mut *pin, path) {
             self.extract.unpin(&previous);
         }
     }

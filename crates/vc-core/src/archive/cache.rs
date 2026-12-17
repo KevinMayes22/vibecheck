@@ -420,6 +420,10 @@ impl ExtractCache {
                 let Some(_busy) = self.try_acquire(key) else {
                     continue;
                 };
+                // A fill pins while holding the busy guard, so a pin taken after the snapshot above is visible now.
+                if self.is_pinned(&f.path) {
+                    continue;
+                }
                 if fs::remove_file(&f.path).is_ok() {
                     total -= f.len;
                     report.removed += 1;

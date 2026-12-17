@@ -1122,3 +1122,16 @@ fn changed_outer_zip_does_not_respool_an_unchanged_inner_zip() {
     assert_eq!(nested, 1);
     lib.assert_index_fresh();
 }
+
+#[test]
+fn a_missing_root_noted_by_the_watcher_goes_through_the_same_decision() {
+    let m = awaiting_missing();
+    // Already awaiting: noting it again changes nothing.
+    assert!(!m.queue.note_missing_root(m.root, PathBuf::from("gone")));
+    m.queue.resolve_missing_root(m.root, false).unwrap();
+    assert!(m.queue.snapshot().awaiting_confirmation.is_empty());
+    // Not awaiting (the watcher saw it, not a scan): noted, then resolved like any other.
+    assert!(m.queue.note_missing_root(m.root, PathBuf::from("gone")));
+    assert_eq!(m.queue.snapshot().awaiting_confirmation.len(), 1);
+    m.queue.resolve_missing_root(m.root, false).unwrap();
+}

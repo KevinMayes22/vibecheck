@@ -1,4 +1,4 @@
-import { CircleAlert, CircleStop, Download, ShieldCheck, Upload } from "lucide-react";
+import { CircleAlert, CircleStop, Download, FolderPlus, ShieldCheck, Upload } from "lucide-react";
 import type { ModelStatusDto } from "../bindings";
 import { AccessPrompt } from "../components/AccessPrompt";
 import { Button } from "../components/Button";
@@ -6,6 +6,8 @@ import { DeviceBadge } from "../components/DeviceBadge";
 import { ModelTable, OverallProgress } from "../components/ModelTable";
 import { Wordmark } from "../components/Wordmark";
 import { formatApproxMb } from "../format";
+import { LibraryNotices } from "../library/LibrarySection";
+import { useLibraryStore } from "../library-store";
 import { defaultModel, useAppStore } from "../store";
 
 function headline(model: ModelStatusDto, downloading: boolean, needsAccess: boolean) {
@@ -39,7 +41,7 @@ export function Setup() {
   const access = useAppStore((s) => s.access);
   const importOutcome = useAppStore((s) => s.importOutcome);
   const error = useAppStore((s) => s.error);
-  const { download, cancel, importFiles, saveTokenAndRetry, dismissAccess, openModelPage, goto } = useAppStore.getState();
+  const { download, cancel, importFiles, saveTokenAndRetry, dismissAccess, openModelPage } = useAppStore.getState();
 
   const model = defaultModel(overview);
   if (!model) {
@@ -79,6 +81,7 @@ export function Setup() {
         onRedownload={() => void download(model.id)}
       />
       {importOutcome && <ImportResult outcome={importOutcome} />}
+      {model.state === "ready" && <LibraryNotices />}
       <div className="flex items-center gap-2">
         {downloading ? (
           <Button large onClick={() => void cancel(model.id)}>
@@ -86,9 +89,7 @@ export function Setup() {
             Cancel download
           </Button>
         ) : model.state === "ready" ? (
-          <Button variant="primary" large onClick={() => goto("workspace")}>
-            Continue
-          </Button>
+          <AddFolderStep />
         ) : model.bytes_to_download > 0 ? (
           <Button variant="primary" large disabled={busy} onClick={() => void download(model.id)}>
             <Download aria-hidden size={16} strokeWidth={1.75} />
@@ -111,6 +112,34 @@ export function Setup() {
         )}
       </div>
     </SetupFrame>
+  );
+}
+
+/** The last Setup step once the models are ready: pick the library folder (its scan starts at once), or skip. */
+function AddFolderStep() {
+  const adding = useLibraryStore((s) => s.adding);
+  const hasRoots = useLibraryStore((s) => s.roots.length > 0);
+  const goto = useAppStore((s) => s.goto);
+  const addFolder = useLibraryStore((s) => s.addFolder);
+  return (
+    <>
+      <Button
+        variant="primary"
+        large
+        disabled={adding}
+        onClick={() =>
+          void addFolder().then((added) => {
+            if (added) goto("workspace");
+          })
+        }
+      >
+        <FolderPlus aria-hidden size={16} strokeWidth={1.75} />
+        Add music folder…
+      </Button>
+      <Button variant={hasRoots ? "default" : "ghost"} large onClick={() => goto("workspace")}>
+        {hasRoots ? "Continue" : "Skip for now"}
+      </Button>
+    </>
   );
 }
 

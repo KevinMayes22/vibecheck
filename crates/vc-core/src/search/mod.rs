@@ -67,8 +67,8 @@ use half::slice::HalfFloatSliceExt;
 use crate::audio::WindowConfig;
 use crate::model::{ModelError, TextEncoder, apply_template};
 use crate::store::{
-    AudioId, EMBEDDING_DIM, GcReport, GroupId, GroupType, RootId, Store, StoreError, TrackKind,
-    WindowEmbedding,
+    AudioId, EMBEDDING_DIM, EmbeddingMatrix, GcReport, GroupId, GroupType, RootId, Store,
+    StoreError, TrackKind, WindowEmbedding,
 };
 
 pub use catalog::CatalogDelta;
@@ -416,6 +416,20 @@ impl SearchIndex {
             catalog,
             generation: 0,
         })
+    }
+
+    /// An index with no vectors and no catalog (the app starts with one while the real one loads in the background).
+    pub fn empty(model_id: &str, windows: WindowConfig) -> Self {
+        Self {
+            model_id: model_id.to_owned(),
+            windows,
+            matrix: Matrix::from_embedding_matrix(EmbeddingMatrix {
+                dim: EMBEDDING_DIM,
+                ..EmbeddingMatrix::default()
+            }),
+            catalog: Catalog::default(),
+            generation: 0,
+        }
     }
 
     /// Update counter: every `&mut` method increments it.

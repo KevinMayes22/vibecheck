@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use vc_core::model::{DEFAULT_QUERY_TEMPLATE, ModelFiles, TextEncoder};
+use vc_core::model::{ModelFiles, TextEncoder};
 use vc_core::models::Manifest;
 use vc_core::search::{
     Filters, KindFilter, ResultRow, SearchIndex, SearchOptions, encode_text_query,
@@ -254,11 +254,7 @@ fn search(
         ));
     }
     let mut text = TextEncoder::load(&files.text, &files.tokenizer, preference(model.device))?;
-    let template = if q.raw {
-        None
-    } else {
-        Some(q.template.as_deref().unwrap_or(DEFAULT_QUERY_TEMPLATE))
-    };
+    let template = if q.raw { None } else { q.template.as_deref() };
     let qv = encode_text_query(&mut text, query, template)?;
     let opts = SearchOptions {
         top_k: q.top_k,

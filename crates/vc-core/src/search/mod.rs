@@ -2,7 +2,7 @@
 //! RAM as float16, returning one render-ready row per song / take group / single.
 //!
 //! # Scoring
-//! * Query: a text query is wrapped in the caption template (or used raw for the "exact query" toggle) and embedded
+//! * Query: a text query is embedded as typed (raw, the default) or wrapped in the opt-in caption template
 //!   ([`encode_text_query`]); more-like-this uses the mean window vector of the row's representative audio
 //!   ([`SearchIndex::more_like_this`]). Queries are L2-normalised ([`QueryVector`]); stored rows already are, so a
 //!   dot product is the cosine.
@@ -150,7 +150,7 @@ impl QueryVector {
 }
 
 /// Embeds a text query. `template` is the caption template with `{query}` (e.g.
-/// [`crate::model::DEFAULT_QUERY_TEMPLATE`]); `None` uses the query as typed (the "exact query" setting).
+/// [`crate::model::DEFAULT_QUERY_TEMPLATE`]); `None` uses the query as typed, which is the app's default; the template is opt-in.
 pub fn encode_text_query(
     encoder: &mut TextEncoder,
     query: &str,

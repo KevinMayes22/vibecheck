@@ -273,7 +273,8 @@ fn settings_persist_clamp_and_drive_the_cache_limit() {
         .core
         .settings_set(Settings {
             device: DeviceSetting::Cpu,
-            exact_query: true,
+            caption_template: true,
+            query_template: "Music like {query}".to_owned(),
             auto_rescan: false,
             extract_cache_limit_mb: 1,
         })

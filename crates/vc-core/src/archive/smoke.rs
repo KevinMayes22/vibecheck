@@ -138,8 +138,8 @@ fn kind_of(
     ancestors: &[Ancestor<'_>],
     secs: impl FnOnce() -> Option<f64>,
 ) -> Option<(TrackKind, bool)> {
-    if ancestors.iter().any(|a| grouping::pack_is_sfx(a.name())) {
-        return Some((TrackKind::Sfx, true));
+    if let Some(kind) = grouping::kind_by_name(ancestors) {
+        return Some((kind, true));
     }
     secs().map(|s| (grouping::kind_for(ancestors, s), false))
 }

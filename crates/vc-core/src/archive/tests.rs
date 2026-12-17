@@ -1333,8 +1333,8 @@ fn ovani_style_zip_groups_into_song_takes_and_singles() {
         ));
     }
     assert_eq!(kinds[0].0, "80s Music Pack Vol. 2");
-    // The fixture Main is an 8 s clip, so the duration rule makes it SFX; real Ovani Mains are minutes long.
-    assert_eq!(kinds[0].1, TrackKind::Sfx);
+    // The fixture Main is an 8 s clip, but `Music` in the pack name makes it Music.
+    assert_eq!(kinds[0].1, TrackKind::Music);
     // Not the `Sword` category folder: the nearest `... Pack` above it.
     let sfx_pack = (
         "Combos Crits and Fails Sound FX Pack".to_owned(),

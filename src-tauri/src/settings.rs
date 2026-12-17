@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use vc_core::archive::DEFAULT_CACHE_LIMIT;
-use vc_core::model::DevicePreference;
+use vc_core::model::{DEFAULT_QUERY_TEMPLATE, DevicePreference};
 
 /// Smallest extract-cache limit the settings accept (MiB).
 pub const MIN_CACHE_MB: u32 = 256;
@@ -42,8 +42,11 @@ impl From<DeviceSetting> for DevicePreference {
 pub struct Settings {
     /// Device override.
     pub device: DeviceSetting,
-    /// "Exact query": search with the query as typed instead of wrapping it in the caption template.
-    pub exact_query: bool,
+    /// Wrap the query in the caption template (PLAN section 4). Off by default: the query is embedded as typed.
+    pub caption_template: bool,
+    /// The caption template, with `{query}` where the query goes. Used only when `caption_template` is on; empty or
+    /// without `{query}` falls back to [`DEFAULT_QUERY_TEMPLATE`] (see [`Settings::sanitized`]).
+    pub query_template: String,
     /// Rescan roots on app start and when a root's volume reconnects (read by VC-13b / VC-20).
     pub auto_rescan: bool,
     /// Extract-cache size limit in MiB (default 10 GiB).
@@ -54,7 +57,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             device: DeviceSetting::Auto,
-            exact_query: false,
+            caption_template: false,
+            query_template: DEFAULT_QUERY_TEMPLATE.to_owned(),
             auto_rescan: true,
             extract_cache_limit_mb: u32::try_from(DEFAULT_CACHE_LIMIT >> 20).unwrap_or(10 * 1024),
         }
@@ -66,7 +70,8 @@ impl Default for Settings {
 #[derive(Deserialize)]
 struct Stored {
     device: Option<DeviceSetting>,
-    exact_query: Option<bool>,
+    caption_template: Option<bool>,
+    query_template: Option<String>,
     auto_rescan: Option<bool>,
     extract_cache_limit_mb: Option<u32>,
 }
@@ -76,7 +81,10 @@ impl From<Stored> for Settings {
         let d = Self::default();
         Self {
             device: s.device.unwrap_or(d.device),
-            exact_query: s.exact_query.unwrap_or(d.exact_query),
+            // The old `exact_query` field (true or false) is ignored: raw is the default now, and `false` only
+            // meant "the default at the time", so no old file turns the template on.
+            caption_template: s.caption_template.unwrap_or(d.caption_template),
+            query_template: s.query_template.unwrap_or(d.query_template),
             auto_rescan: s.auto_rescan.unwrap_or(d.auto_rescan),
             extract_cache_limit_mb: s.extract_cache_limit_mb.unwrap_or(d.extract_cache_limit_mb),
         }
@@ -87,6 +95,9 @@ impl Settings {
     /// Pulls out-of-range values back into range.
     #[must_use]
     pub fn sanitized(mut self) -> Self {
+        if !self.query_template.contains("{query}") {
+            self.query_template = DEFAULT_QUERY_TEMPLATE.to_owned();
+        }
         self.extract_cache_limit_mb = self
             .extract_cache_limit_mb
             .clamp(MIN_CACHE_MB, MAX_CACHE_MB);
@@ -150,18 +161,45 @@ mod tests {
         let path = tmp.path().join("nested").join("settings.json");
         let s = Settings {
             device: DeviceSetting::Cpu,
-            exact_query: true,
+            caption_template: true,
+            query_template: "Music like {query}".to_owned(),
             auto_rescan: false,
             extract_cache_limit_mb: 2048,
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
 
-        fs::write(&path, r#"{"exact_query": true, "future_field": 1}"#).unwrap();
+        fs::write(&path, r#"{"caption_template": true, "future_field": 1}"#).unwrap();
         let loaded = Settings::load(&path);
-        assert!(loaded.exact_query);
+        assert!(loaded.caption_template);
+        assert_eq!(loaded.query_template, DEFAULT_QUERY_TEMPLATE);
         assert_eq!(loaded.device, DeviceSetting::Auto);
         assert!(loaded.auto_rescan);
+    }
+
+    #[test]
+    fn old_exact_query_files_migrate_to_the_raw_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+        for old in [
+            r#"{"exact_query": true}"#,
+            r#"{"exact_query": false}"#,
+            r#"{"exact_query": "x"}"#,
+        ] {
+            fs::write(&path, old).unwrap();
+            let loaded = Settings::load(&path);
+            assert!(!loaded.caption_template, "{old}");
+            assert_eq!(loaded.query_template, DEFAULT_QUERY_TEMPLATE);
+        }
+    }
+
+    #[test]
+    fn a_template_without_the_query_slot_falls_back() {
+        let s = Settings {
+            query_template: "no slot".to_owned(),
+            ..Settings::default()
+        };
+        assert_eq!(s.sanitized().query_template, DEFAULT_QUERY_TEMPLATE);
     }
 
     #[test]

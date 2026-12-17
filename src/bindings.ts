@@ -985,8 +985,13 @@ export type SerialMatchDto =
 export type Settings = {
 	/**  Device override. */
 	device: DeviceSetting,
-	/**  "Exact query": search with the query as typed instead of wrapping it in the caption template. */
-	exact_query: boolean,
+	/**  Wrap the query in the caption template (PLAN section 4). Off by default: the query is embedded as typed. */
+	caption_template: boolean,
+	/**
+	 *  The caption template, with `{query}` where the query goes. Used only when `caption_template` is on; empty or
+	 *  without `{query}` falls back to [`DEFAULT_QUERY_TEMPLATE`] (see [`Settings::sanitized`]).
+	 */
+	query_template: string,
 	/**  Rescan roots on app start and when a root's volume reconnects (read by VC-13b / VC-20). */
 	auto_rescan: boolean,
 	/**  Extract-cache size limit in MiB (default 10 GiB). */

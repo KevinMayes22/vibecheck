@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use crate::audio::WindowConfig;
-use crate::model::{DEFAULT_QUERY_TEMPLATE, DevicePreference, ModelFiles, TextEncoder};
+use crate::model::{DevicePreference, ModelFiles, TextEncoder};
 use crate::search::{SearchIndex, SearchOptions, encode_text_query};
 use crate::volumes::{RootAdded, SystemVolumes, add_root};
 
@@ -137,7 +137,7 @@ fn smoke_scan_real_library() {
         "sword hit",
         "cozy lo-fi coffee shop",
     ] {
-        let query = encode_text_query(&mut text, q, Some(DEFAULT_QUERY_TEMPLATE)).unwrap();
+        let query = encode_text_query(&mut text, q, None).unwrap();
         let t = Instant::now();
         let r = idx.search(&query, &opts);
         println!("search {q:?} ({:.1?}):", t.elapsed());

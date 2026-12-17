@@ -942,3 +942,45 @@ fn queue_holds_a_missing_root_for_confirmation_then_removes_it() {
     assert_eq!(index.read().audio_count(), 0);
     assert!(queue.snapshot().awaiting_confirmation.is_empty());
 }
+
+#[test]
+fn changed_outer_zip_does_not_respool_an_unchanged_inner_zip() {
+    let mut lib = Lib::new();
+    let inner = zip_bytes(vec![Item::File("In/Deep.wav", sine(1200.0, 1.0))]);
+    lib.zip(
+        "Outer.zip",
+        vec![
+            Item::File("Inner.zip", inner.clone()),
+            Item::File("A.wav", sine(1210.0, 1.0)),
+        ],
+    );
+    completed(&lib.scan());
+    lib.zip(
+        "Outer.zip",
+        vec![
+            Item::File("Inner.zip", inner),
+            Item::File("A.wav", sine(1210.0, 1.0)),
+            Item::File("B.wav", sine(1220.0, 1.0)),
+        ],
+    );
+    lib.bump_mtime("Outer.zip");
+    // Spooling would now fail (the spool "directory" is a file): any attempt shows up as an error.
+    let blocker = lib.root_dir.parent().unwrap().join("spool-blocker");
+    fs::write(&blocker, b"x").unwrap();
+    lib.ctx.spool = Spool::new(&blocker);
+    let r = lib.scan();
+    assert_eq!(pruned(&r), (0, 0, 0));
+    let p = &r.progress;
+    assert_eq!((p.errors, p.embedded, p.zips_opened), (0, 1, 1), "{p:?}");
+    let s = lib.store();
+    let nested = s
+        .list_groups()
+        .unwrap()
+        .iter()
+        .flat_map(|g| g.members.iter().map(|m| m.audio_id).collect::<Vec<_>>())
+        .flat_map(|a| s.locations_for_audio(a).unwrap())
+        .filter(|l| l.kind == LocationKind::Nested)
+        .count();
+    assert_eq!(nested, 1);
+    lib.assert_index_fresh();
+}

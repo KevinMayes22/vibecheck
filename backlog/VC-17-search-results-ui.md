@@ -28,3 +28,4 @@ The main search experience.
 
 ## Log
 - 2026-12-16 created.
+- 2026-12-17 coordinator (VC-08 review): tag text is a **filter**, a separate field from the vibe query (all words must match title/artist/album/name); there is no text-only mode yet (search needs a query vector) — show the vibe box as required or decide a browse fallback with the coordinator; 'unknown duration fails a duration bound'; match_percent = pill, cosine = tooltip; members → '+N versions/takes'; more_like_this on a version returns NoVectors → call it on the Main.

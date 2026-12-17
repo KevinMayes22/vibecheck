@@ -30,4 +30,4 @@ Friends can install and use it without asking.
   - Not built yet (VC-20): automatic rescan on start / drive reconnect. The guide says so under "Not in this build yet".
   - Settings has no UI for `extract_cache_limit_mb` (settings.json only); the guide says so.
   - Unverified here: the **Releases** link is relative (`../../releases`) since none is published; the shipped model's licence (VC-03 recorded Apache-2.0 only for larger_clap_general), so the README does not state it; "concrete descriptions work best" is not measured in EVAL (EVAL tested plain vs templated), so the README states plain wording only; drag-out and Reveal were not exercised by the VC-22 smoke test; the SmartScreen wording is from Windows, not from a test on a fresh machine.
-  - Gates: see the next entry.
+  - Gates (docs only, no Rust or UI change): `cargo fmt --all --check` ok; `pnpm install --frozen-lockfile` ok; `pnpm build` ok; `pnpm test` 103 passed (8 files). Clippy and cargo test not re-run (no Rust change). Not merged, not pushed.

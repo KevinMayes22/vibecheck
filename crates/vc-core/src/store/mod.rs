@@ -61,6 +61,7 @@ mod migrations;
 mod prune;
 pub mod relpath;
 mod roots;
+mod stats;
 #[cfg(test)]
 mod tests;
 
@@ -72,12 +73,14 @@ use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ToSql, Value
 
 pub use content::{
     Audio, AudioFacts, AudioSpec, Container, ContainerSource, GcReport, Location, LocationSource,
+    RecordedTrack,
 };
 pub use embeddings::{EMBEDDING_DIM, EmbeddingMatrix, WindowEmbedding};
 pub use groups::{Group, GroupMember, GroupMemberSpec, GroupSpec};
 pub use meta::ScanError;
 pub use prune::{PruneReport, RootAvailability};
 pub use roots::{AddRootOutcome, Root, Volume};
+pub use stats::LibraryStats;
 
 /// Result alias for store operations.
 pub type Result<T, E = StoreError> = std::result::Result<T, E>;

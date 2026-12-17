@@ -1,0 +1,37 @@
+# Example query file over the repository's audio fixtures (fixtures/audio, ten short synthetic clips; see
+# fixtures/audio/SOURCES.md). The real set (eval/queries.toml, VC-11) has the same shape over the owner's library.
+#
+# library : optional folder to scan; relative to this file. `vc-cli eval --library DIR` overrides it.
+# [[query]]
+#   text   : the query as a user types it
+#   kind   : "music" | "sfx"  (decides the caption template and the Music / SFX split of the report)
+#   expect : rows that should come back, by pack + song / take-group name. Names ignore case and punctuation;
+#            `pack` is optional and only has to be contained in the row's pack. A zip and its extracted copy are the
+#            same row, so the expectation does not depend on where the file lives.
+#   also   : optional acceptable alternatives; they count as hits for recall@k and MRR (the best rank wins)
+#   notes  : optional free text
+library = "../fixtures/audio"
+
+[[query]]
+text = "slow ambient synth pad"
+kind = "sfx"          # every clip under 30 s counts as SFX
+expect = [{ pack = "audio", name = "ambient_pad_20s_mono_48k_16bit" }]
+also = [{ pack = "audio", name = "ambient_pad_6s_mono_48k_24bit" }]
+notes = "same pad at two lengths"
+
+[[query]]
+text = "dark moody hip hop beat"
+kind = "sfx"
+expect = [{ pack = "audio", name = "synth_hiphop_20s_stereo_48k" }]
+also = [{ name = "synth_hiphop_6s_mono_44k1_16bit" }]
+
+[[query]]
+text = "cinematic orchestra with strings"
+kind = "music"
+expect = [{ pack = "audio", name = "orchestra_75s_mono_44k1" }]
+also = [{ name = "orchestra_20s_stereo_44k1" }]
+
+[[query]]
+text = "solo acoustic guitar"
+kind = "sfx"
+expect = [{ name = "guitar_solo_8s_mono_44k1_16bit" }]

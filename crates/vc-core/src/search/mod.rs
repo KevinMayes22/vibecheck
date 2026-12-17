@@ -45,9 +45,15 @@
 //! | re-embedding for another model, model swap | a new [`SearchIndex::load`] |
 //!
 //! Volume changes (online / offline, rebinding) need nothing: online state is passed in per search.
+//!
+//! **Ordering.** A delta must be read *after* its store commit and applied before any other update of the index:
+//! every `&mut` method bumps a generation that the `*_delta` methods stamp into the delta, and
+//! [`SearchIndex::apply_delta`] refuses a delta read at another generation ([`SearchError::StaleDelta`]). In the app,
+//! run every update through one [`SharedIndex`] (store commit, then its updater: set vectors, read the delta, apply).
 
 mod catalog;
 mod matrix;
+mod shared;
 #[cfg(test)]
 mod tests;
 
@@ -69,6 +75,7 @@ pub use catalog::CatalogDelta;
 use catalog::{AudioMeta, Catalog, DeltaKind, GroupMeta};
 pub use matrix::MatrixBytes;
 use matrix::{AudioScore, Matrix};
+pub use shared::SharedIndex;
 
 /// Errors from the search engine.
 #[derive(Debug, thiserror::Error)]
@@ -85,6 +92,15 @@ pub enum SearchError {
     /// The group has no embedded audio with vectors (more-like-this).
     #[error("group {0} has no embedded audio to search with")]
     NoVectors(i64),
+    /// A catalog delta was read against another state of the index than the one it is applied to (an update ran
+    /// in between). Deltas must be read and applied under one serialized updater (see [`SharedIndex`]).
+    #[error("stale catalog delta (read at generation {delta}, index is at {index})")]
+    StaleDelta {
+        /// Generation the delta was read at.
+        delta: u64,
+        /// Current generation of the index.
+        index: u64,
+    },
     /// Text encoding failed (e.g. the query is too long).
     #[error(transparent)]
     Model(#[from] ModelError),
@@ -364,6 +380,8 @@ pub struct SearchIndex {
     windows: WindowConfig,
     matrix: Matrix,
     catalog: Catalog,
+    /// Bumped by every `&mut` method; stamped into deltas (see the module docs, Ordering).
+    generation: u64,
 }
 
 /// The candidate a group ranks by.
@@ -396,7 +414,20 @@ impl SearchIndex {
             windows,
             matrix,
             catalog,
+            generation: 0,
         })
+    }
+
+    /// Update counter: every `&mut` method increments it.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn stamp(&self, kind: DeltaKind) -> CatalogDelta {
+        CatalogDelta {
+            kind,
+            generation: self.generation,
+        }
     }
 
     /// The model whose vectors this index holds.
@@ -427,6 +458,7 @@ impl SearchIndex {
 
     /// Threads used to score a query (default `min(available cores, 8)`: scoring is memory-bandwidth bound).
     pub fn set_search_threads(&mut self, threads: usize) {
+        self.generation += 1;
         self.matrix.set_threads(threads);
     }
 
@@ -435,6 +467,7 @@ impl SearchIndex {
     /// Replace the vectors of one audio (what the writer just stored for this model). Empty removes them.
     /// Vectors with the wrong length or a non-finite value are refused and nothing changes. No I/O.
     pub fn set_vectors(&mut self, audio: AudioId, windows: &[WindowEmbedding]) -> Result<()> {
+        self.generation += 1;
         if let Some(bad) = windows.iter().find(|w| w.vector.len() != self.matrix.dim()) {
             return Err(SearchError::InvalidVector(format!(
                 "{} values, expected {}",
@@ -459,12 +492,12 @@ impl SearchIndex {
     /// Reads the catalog facts (tags, duration, locations, group membership) of these audio and of every group they
     /// belong or belonged to. Audio no longer in the store is removed (with its vectors) when applied.
     pub fn audio_delta(&self, store: &Store, ids: &[AudioId]) -> Result<CatalogDelta> {
-        Ok(self.catalog.read_delta(store, &[], ids, &[])?)
+        Ok(self.stamp(self.catalog.read_delta(store, &[], ids, &[])?))
     }
 
     /// Reads these groups (e.g. demoted songs); a group that no longer exists is dropped when applied.
     pub fn groups_delta(&self, store: &Store, ids: &[GroupId]) -> Result<CatalogDelta> {
-        Ok(self.catalog.read_delta(store, &[], &[], ids)?)
+        Ok(self.stamp(self.catalog.read_delta(store, &[], &[], ids)?))
     }
 
     /// Reads what a store garbage collection changed: deleted audio go (vectors and facts), deleted groups go,
@@ -473,19 +506,30 @@ impl SearchIndex {
     pub fn gc_delta(&self, store: &Store, report: &GcReport) -> Result<CatalogDelta> {
         let mut groups = report.group_ids.clone();
         groups.extend(&report.demoted_group_ids);
-        Ok(self
-            .catalog
-            .read_delta(store, &report.audio_ids, &report.touched_audio_ids, &groups)?)
+        Ok(self.stamp(self.catalog.read_delta(
+            store,
+            &report.audio_ids,
+            &report.touched_audio_ids,
+            &groups,
+        )?))
     }
 
     /// Reads the whole catalog (after a pack override change or a root being added/absorbed). Vectors are kept.
-    pub fn reload_delta(store: &Store) -> Result<CatalogDelta> {
-        Ok(CatalogDelta(DeltaKind::Full(Catalog::load(store)?)))
+    pub fn reload_delta(&self, store: &Store) -> Result<CatalogDelta> {
+        Ok(self.stamp(DeltaKind::Full(Catalog::load(store)?)))
     }
 
-    /// Applies a delta read by one of the `*_delta` methods. No I/O.
-    pub fn apply_delta(&mut self, delta: CatalogDelta) {
-        match delta.0 {
+    /// Applies a delta read by one of the `*_delta` methods. No I/O. Refused with [`SearchError::StaleDelta`]
+    /// (nothing changes) if the index was updated since the delta was read.
+    pub fn apply_delta(&mut self, delta: CatalogDelta) -> Result<()> {
+        if delta.generation != self.generation {
+            return Err(SearchError::StaleDelta {
+                delta: delta.generation,
+                index: self.generation,
+            });
+        }
+        self.generation += 1;
+        match delta.kind {
             DeltaKind::Full(catalog) => self.catalog = catalog,
             DeltaKind::Partial {
                 removed_audio,
@@ -502,26 +546,25 @@ impl SearchIndex {
                 }
             }
         }
+        Ok(())
     }
 
     /// [`SearchIndex::audio_delta`] + [`SearchIndex::apply_delta`].
     pub fn refresh_audio(&mut self, store: &Store, ids: &[AudioId]) -> Result<()> {
         let delta = self.audio_delta(store, ids)?;
-        self.apply_delta(delta);
-        Ok(())
+        self.apply_delta(delta)
     }
 
     /// [`SearchIndex::groups_delta`] + [`SearchIndex::apply_delta`].
     pub fn refresh_groups(&mut self, store: &Store, ids: &[GroupId]) -> Result<()> {
         let delta = self.groups_delta(store, ids)?;
-        self.apply_delta(delta);
-        Ok(())
+        self.apply_delta(delta)
     }
 
     /// [`SearchIndex::reload_delta`] + [`SearchIndex::apply_delta`].
     pub fn reload_catalog(&mut self, store: &Store) -> Result<()> {
-        self.apply_delta(Self::reload_delta(store)?);
-        Ok(())
+        let delta = self.reload_delta(store)?;
+        self.apply_delta(delta)
     }
 
     /// [`SearchIndex::gc_delta`] + [`SearchIndex::apply_delta`]. Needed after every call returning a
@@ -529,13 +572,13 @@ impl SearchIndex {
     /// location, so their roots changed.
     pub fn apply_gc(&mut self, store: &Store, report: &GcReport) -> Result<()> {
         let delta = self.gc_delta(store, report)?;
-        self.apply_delta(delta);
-        Ok(())
+        self.apply_delta(delta)
     }
 
     /// Forget audio (vectors, facts and group membership; a group left empty is dropped). No I/O; after a store
     /// deletion prefer [`SearchIndex::gc_delta`], which also re-reads the affected groups.
     pub fn remove_audio(&mut self, ids: &[AudioId]) {
+        self.generation += 1;
         for &id in ids {
             self.matrix.remove(id);
             self.catalog.remove_audio(id);

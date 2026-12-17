@@ -1,0 +1,117 @@
+//! [`SharedIndex`]: one search index shared by searchers (read lock) and updaters (the scan writer, the app after a
+//! pack override / root change / removal), with every update serialized through one updater mutex.
+//!
+//! An update is: the caller commits to the store, then calls one method here, which takes the updater mutex and
+//! (1) sets vectors under the write lock, (2) reads the catalog delta under the read lock (searches keep running
+//! while SQLite is read), (3) applies it under the write lock. Because every mutation goes through the updater, a
+//! delta is never read before its commit, never applied out of order and never held across another update (the
+//! index's generation guard turns a violation into [`SearchError::StaleDelta`] instead of a silent corruption).
+//!
+//! Lock order: the caller's store (if it is shared behind a mutex) → updater → index. Never call these methods while
+//! holding a read guard from [`SharedIndex::read`].
+
+use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use super::{Result, SearchIndex};
+use crate::audio::WindowConfig;
+use crate::store::{AudioId, GcReport, GroupId, Store, WindowEmbedding};
+
+/// A [`SearchIndex`] behind a read/write lock with a serialized updater (see the module docs).
+#[derive(Debug)]
+pub struct SharedIndex {
+    updater: Mutex<()>,
+    index: RwLock<SearchIndex>,
+}
+
+impl SharedIndex {
+    /// Wraps a loaded index.
+    pub fn new(index: SearchIndex) -> Self {
+        Self {
+            updater: Mutex::new(()),
+            index: RwLock::new(index),
+        }
+    }
+
+    /// Read access for searching. Keep the guard short; never update while holding it.
+    pub fn read(&self) -> RwLockReadGuard<'_, SearchIndex> {
+        self.index.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, SearchIndex> {
+        self.index.write().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn lock_updater(&self) -> MutexGuard<'_, ()> {
+        self.updater.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The model whose vectors the index holds.
+    pub fn model_id(&self) -> String {
+        self.read().model_id().to_owned()
+    }
+
+    /// Replaces the whole index with one loaded elsewhere. Prefer [`SharedIndex::reload`] while a scan may be
+    /// committing: an index loaded before taking the updater can miss a commit that lands in between.
+    pub fn replace(&self, index: SearchIndex) {
+        let _updater = self.lock_updater();
+        *self.write() = index;
+    }
+
+    /// Loads a fresh index of `model_id` from the store **under the updater** (model swap, full reload), so every
+    /// commit is either in the loaded snapshot or applied after it. Searches keep using the old index meanwhile.
+    pub fn reload(&self, store: &Store, model_id: &str, windows: WindowConfig) -> Result<()> {
+        let _updater = self.lock_updater();
+        let index = SearchIndex::load(store, model_id, windows)?;
+        *self.write() = index;
+        Ok(())
+    }
+
+    /// After tracks were committed: sets the vectors of `vectors` (ignored unless `model_id` is the index's model),
+    /// then refreshes the catalog of `audio` (pass every member of each upserted group, and any audio a re-pointed
+    /// location held before) and of the groups they belong or belonged to. Vectors refused by the index (wrong
+    /// length, non-finite) are reported after the catalog was refreshed.
+    pub fn commit_tracks(
+        &self,
+        store: &Store,
+        model_id: &str,
+        vectors: &[(AudioId, &[WindowEmbedding])],
+        audio: &[AudioId],
+    ) -> Result<()> {
+        let _updater = self.lock_updater();
+        let mut refused = None;
+        {
+            let mut index = self.write();
+            if index.model_id() == model_id {
+                for (id, windows) in vectors {
+                    if let Err(e) = index.set_vectors(*id, windows) {
+                        refused.get_or_insert(e);
+                    }
+                }
+            }
+        }
+        let delta = self.read().audio_delta(store, audio)?;
+        self.write().apply_delta(delta)?;
+        refused.map_or(Ok(()), Err)
+    }
+
+    /// After a store call returned a [`GcReport`] (prune, removal, `gc_orphans`), even one that deleted nothing.
+    pub fn commit_gc(&self, store: &Store, report: &GcReport) -> Result<()> {
+        let _updater = self.lock_updater();
+        let delta = self.read().gc_delta(store, report)?;
+        self.write().apply_delta(delta)
+    }
+
+    /// After groups changed without new audio.
+    pub fn commit_groups(&self, store: &Store, groups: &[GroupId]) -> Result<()> {
+        let _updater = self.lock_updater();
+        let delta = self.read().groups_delta(store, groups)?;
+        self.write().apply_delta(delta)
+    }
+
+    /// After a pack override change or a root being added / absorbed: re-reads the whole catalog (vectors kept).
+    pub fn reload_catalog(&self, store: &Store) -> Result<()> {
+        let _updater = self.lock_updater();
+        let delta = self.read().reload_delta(store)?;
+        self.write().apply_delta(delta)
+    }
+}

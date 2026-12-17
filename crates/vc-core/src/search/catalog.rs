@@ -71,9 +71,12 @@ pub(crate) struct Catalog {
 
 /// Catalog changes read from the store, to be applied to the index with
 /// [`SearchIndex::apply_delta`](super::SearchIndex::apply_delta). Opaque; build it with the `SearchIndex::*_delta`
-/// methods.
+/// methods. It is stamped with the index generation it was read against and only applies to that exact state.
 #[derive(Debug, Clone, PartialEq)]
-pub struct CatalogDelta(pub(crate) DeltaKind);
+pub struct CatalogDelta {
+    pub(crate) kind: DeltaKind,
+    pub(crate) generation: u64,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum DeltaKind {
@@ -119,7 +122,7 @@ impl Catalog {
         removed_audio: &[AudioId],
         audio: &[AudioId],
         groups: &[GroupId],
-    ) -> Result<CatalogDelta> {
+    ) -> Result<DeltaKind> {
         store.atomic(|s| {
             let mut wanted: Vec<GroupId> = groups.to_vec();
             wanted.extend(
@@ -137,13 +140,13 @@ impl Catalog {
             for &g in &wanted {
                 found.extend(s.get_group(g)?);
             }
-            Ok(CatalogDelta(DeltaKind::Partial {
+            Ok(DeltaKind::Partial {
                 removed_audio: removed_audio.to_vec(),
                 audio: audio.to_vec(),
                 facts: s.audio_facts(audio)?,
                 groups: wanted,
                 found,
-            }))
+            })
         })
     }
 

@@ -386,20 +386,29 @@ impl Store {
                 StoreError::Invalid(format!("group '{}' would become invalid: {msg}", spec.name))
             })?;
 
-            // Other holders that were emptied by the move: keep their star on the target.
-            for other in holders.iter().map(|h| h.id).filter(|g| *g != target) {
-                let remaining: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM group_members WHERE group_id = ?1",
-                    params![other],
-                    |row| row.get(0),
-                )?;
-                if remaining == 0 {
+            // Other holders that were emptied by the move: keep their star on the target. A song
+            // left with only its main (every version moved here: its Main changed content in
+            // place) is on its way out too, so its star is copied (it stays starred itself until
+            // its main is collected, in case the old Main turns up again).
+            for other in holders.iter().filter(|h| h.id != target) {
+                let remaining: Vec<AudioId> = conn
+                    .prepare_cached("SELECT audio_id FROM group_members WHERE group_id = ?1")?
+                    .query_map(params![other.id], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                let emptied = remaining.is_empty();
+                let husk = other.is_song_with_main()
+                    && other.members.len() > 1
+                    && remaining.len() == 1
+                    && other.main == remaining.first().copied();
+                if emptied || husk {
                     conn.execute(
                         "INSERT OR IGNORE INTO stars (group_id, starred_at)
                          SELECT ?2, starred_at FROM stars WHERE group_id = ?1",
-                        params![other, target],
+                        params![other.id, target],
                     )?;
-                    conn.execute("DELETE FROM groups WHERE id = ?1", params![other])?;
+                }
+                if emptied {
+                    conn.execute("DELETE FROM groups WHERE id = ?1", params![other.id])?;
                 }
             }
             Ok(target)

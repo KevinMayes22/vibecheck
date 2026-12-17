@@ -191,7 +191,8 @@ fn text_queries_rank_matching_fixtures() {
     }
 }
 
-/// 1.2M windows (50k tracks x 24) through `store::load_embedding_matrix`, then ms/query.
+/// 1.2M windows (50k tracks x 24) through `store::load_embedding_matrix`, then ms/query at the default thread cap and
+/// on all cores; then the same matrix built incrementally (one `set_vectors` per track) to check growth.
 #[test]
 #[ignore = "benchmark: writes a ~1.4 GB SQLite file to the temp dir"]
 fn bench_1_2m_windows() {
@@ -268,24 +269,68 @@ fn bench_1_2m_windows() {
     }
     let db_bytes = std::fs::metadata(&path).unwrap().len();
     let store = Store::open(&path).unwrap();
+    let mib = |b: usize| b as f64 / 1048576.0;
     let t = Instant::now();
-    let index = SearchIndex::load(&store, model, WindowConfig::default()).unwrap();
+    let mut index = SearchIndex::load(&store, model, WindowConfig::default()).unwrap();
     let load = t.elapsed();
     assert_eq!(index.window_count(), TRACKS * WINDOWS);
+    let bytes = index.matrix_bytes();
     eprintln!(
-        "load: {:.2} s for {} windows / {} audio; matrix {:.0} MiB; db file {:.0} MiB",
+        "load: {:.2} s for {} windows / {} audio; matrix live {:.0} MiB, capacity {:.0} MiB ({:.3}x); db file {:.0} MiB",
         load.as_secs_f64(),
         index.window_count(),
         index.audio_count(),
-        index.matrix_bytes() as f64 / 1048576.0,
-        db_bytes as f64 / 1048576.0
+        mib(bytes.live),
+        mib(bytes.capacity),
+        bytes.capacity as f64 / bytes.live as f64,
+        mib(db_bytes as usize)
     );
+    let all_threads = std::thread::available_parallelism().map_or(1, usize::from);
+    bench_queries(&index, "loaded, default threads (min(cores, 8))");
+    index.set_search_threads(all_threads);
+    bench_queries(&index, &format!("loaded, {all_threads} threads"));
+    index.set_search_threads(8);
+    bench_queries(&index, "loaded, 8 threads");
+    drop(index);
+
+    // Built incrementally, as a scan from empty does: catalog first, then one set_vectors per track.
+    let t = Instant::now();
+    let mut index = SearchIndex::load(&store, "no-vectors", WindowConfig::default()).unwrap();
+    let ids: Vec<_> = store
+        .list_groups()
+        .unwrap()
+        .iter()
+        .map(|g| g.members[0].audio_id)
+        .collect();
+    let mut peak_capacity = 0;
+    for id in ids {
+        let windows = store.embedding_windows(id, model).unwrap();
+        index.set_vectors(id, &windows).unwrap();
+        peak_capacity = peak_capacity.max(index.matrix_bytes().capacity);
+    }
+    let bytes = index.matrix_bytes();
+    eprintln!(
+        "incremental: {:.2} s for {} windows; matrix live {:.0} MiB, capacity {:.0} MiB ({:.3}x), peak capacity {:.0} MiB",
+        t.elapsed().as_secs_f64(),
+        index.window_count(),
+        mib(bytes.live),
+        mib(bytes.capacity),
+        bytes.capacity as f64 / bytes.live as f64,
+        mib(peak_capacity)
+    );
+    assert_eq!(index.window_count(), TRACKS * WINDOWS);
+    bench_queries(&index, "incremental, default threads");
+    index.set_search_threads(all_threads);
+    bench_queries(&index, &format!("incremental, {all_threads} threads"));
+}
+
+fn bench_queries(index: &SearchIndex, label: &str) {
     let opts = SearchOptions {
         top_k: 100,
         ..SearchOptions::default()
     };
     let mut times = Vec::new();
-    for i in 0..20 {
+    for i in 0..30 {
         let q = QueryVector::new(
             (0..EMBEDDING_DIM)
                 .map(|d| ((d * 31 + i * 7) as f32).sin())
@@ -299,11 +344,10 @@ fn bench_1_2m_windows() {
     }
     times.sort_by(f64::total_cmp);
     eprintln!(
-        "search (top 100 of {} rows): median {:.1} ms, min {:.1} ms, max {:.1} ms; threads {}",
-        TRACKS,
+        "search {label}: top 100 of {} rows: median {:.1} ms, min {:.1} ms, max {:.1} ms",
+        index.audio_count(),
         times[times.len() / 2],
         times[0],
         times[times.len() - 1],
-        std::thread::available_parallelism().map_or(1, usize::from)
     );
 }

@@ -769,3 +769,331 @@ fn parallel_scoring_matches_scalar() {
         assert!((scores[i] - want).abs() < 1e-5);
     }
 }
+
+// ---- fix round 1 ----------------------------------------------------------------------------------------------
+
+/// The incrementally maintained catalog equals a freshly loaded one, and so do the results.
+fn assert_matches_fresh(lib: &Lib, idx: &SearchIndex, opts: &SearchOptions) {
+    let fresh = lib.index();
+    assert_eq!(
+        idx.catalog, fresh.catalog,
+        "catalog differs from a fresh load"
+    );
+    assert_eq!(idx.search(&e0(), opts), fresh.search(&e0(), opts));
+}
+
+#[test]
+fn gc_of_one_take_or_version_leaves_no_ghost_member() {
+    let mut lib = Lib::new();
+    let t1 = lib.audio(30.0, &[0.9]);
+    let t2 = lib.audio(30.0, &[0.5]);
+    let takes = lib.group(
+        GroupType::Takes,
+        "P",
+        "takes",
+        TrackKind::Music,
+        None,
+        &[(t1, "A", true), (t2, "B", true)],
+    );
+    let main = lib.audio(60.0, &[0.7]);
+    let version = lib.audio(60.0, &[]);
+    lib.group(
+        GroupType::Song,
+        "P",
+        "song",
+        TrackKind::Music,
+        Some(main),
+        &[(main, "Main", true), (version, "Intensity 1", false)],
+    );
+    let mut idx = lib.index();
+    for gone in [t1, version] {
+        let loc = lib.store.locations_for_audio(gone).unwrap()[0].id;
+        let report = lib.store.remove_location(loc).unwrap();
+        assert_eq!(report.audio_ids, [gone]);
+        assert!(report.group_ids.is_empty(), "the group survives");
+        idx.apply_gc(&lib.store, &report).unwrap();
+    }
+    let r = idx.search(&e0(), &lib.opts());
+    let takes_row = r.rows.iter().find(|r| r.group_id == takes).unwrap();
+    assert_eq!(takes_row.members.len(), 1);
+    assert_eq!(takes_row.audio_id, t2);
+    let song_row = r.rows.iter().find(|r| r.name == "song").unwrap();
+    assert_eq!(song_row.members.len(), 1, "the deleted version is gone");
+    assert!(
+        r.rows
+            .iter()
+            .flat_map(|r| &r.members)
+            .all(|m| m.duration_sec.is_some())
+    );
+    assert_matches_fresh(&lib, &idx, &lib.opts());
+
+    // The I/O-free removal drops the membership too.
+    let mut idx = lib.index();
+    idx.remove_audio(&[t2]);
+    assert!(
+        !idx.catalog.groups.contains_key(&takes),
+        "emptied group dropped"
+    );
+    assert!(!idx.catalog.audio_group.contains_key(&t2));
+}
+
+#[test]
+fn non_finite_vectors_never_poison_the_scale() {
+    let mut lib = Lib::new();
+    lib.single("good", &[0.8]);
+    lib.single("other", &[0.4, 0.2]);
+    let (_, bad) = lib.single("bad", &[0.6]);
+    // A corrupt stored row (the store keeps what it is given).
+    let mut v = w(0.6, 9);
+    v[5] = f32::NAN;
+    lib.store
+        .replace_embeddings(
+            bad,
+            MODEL,
+            &[
+                WindowEmbedding::from_f32(0.0, &v),
+                WindowEmbedding::from_f32(10.0, &w(0.3, 4)),
+            ],
+        )
+        .unwrap();
+    let mut idx = lib.index();
+    assert_eq!(idx.invalid_windows(), 1);
+    assert_eq!(
+        idx.window_count(),
+        4,
+        "the bad row is skipped, its sibling kept"
+    );
+    let r = idx.search(&e0(), &lib.opts());
+    assert_eq!(names(&r), ["good", "other", "bad"]);
+    assert!(r.rows.iter().all(|r| r.match_percent.is_finite()));
+    assert!(close(r.rows[2].cosine, 0.3));
+    assert_eq!(idx.window_scores(bad, &r.query, r.scale).unwrap().len(), 1);
+
+    let nan = [WindowEmbedding::from_f32(0.0, &v)];
+    assert!(matches!(
+        idx.set_vectors(bad, &nan),
+        Err(SearchError::InvalidVector(_))
+    ));
+    assert_eq!(idx.window_count(), 4, "refused vectors change nothing");
+    let inf_start = [WindowEmbedding::from_f32(f32::INFINITY, &w(0.1, 1))];
+    assert!(idx.set_vectors(bad, &inf_start).is_err());
+
+    let s = MatchScale::from_cosines([0.2, f32::NAN, 0.6, f32::INFINITY]).unwrap();
+    assert_eq!((s.min, s.max), (0.2, 0.6));
+    assert_eq!(MatchScale::from_cosines([f32::NAN]), None);
+}
+
+#[test]
+fn losing_a_location_on_one_root_updates_roots_and_online() {
+    let mut lib = Lib::new();
+    let other = lib.add_root("{vol-b}", "Other");
+    let root = lib.root;
+    let a = lib.audio_in(root, 30.0, &[0.9], None);
+    let add_location = |lib: &Lib, root: RootId, rel: &str| {
+        let gen_ = lib.store.begin_generation().unwrap();
+        lib.store
+            .upsert_location(
+                a,
+                root,
+                &LocationSource::Loose {
+                    rel_path: rel.into(),
+                },
+                1001,
+                1,
+                gen_,
+            )
+            .unwrap();
+    };
+    add_location(&lib, other, "copy.wav");
+    lib.single_of(a, "P", "two-roots", TrackKind::Music);
+    let mut idx = lib.index();
+    let in_root = |root: RootId| {
+        lib.opts_with(Filters {
+            roots: Some(HashSet::from([root])),
+            ..Filters::default()
+        })
+    };
+    let online_only = lib.opts_with(Filters {
+        online_only: true,
+        ..Filters::default()
+    });
+    assert_eq!(idx.search(&e0(), &in_root(root)).rows.len(), 1);
+    assert_eq!(idx.search(&e0(), &online_only).rows.len(), 1);
+
+    // Remove the copy in the online root: the audio survives in `other` only (offline).
+    let loc = lib
+        .store
+        .locations_for_audio(a)
+        .unwrap()
+        .into_iter()
+        .find(|l| l.root_id == root)
+        .unwrap()
+        .id;
+    let report = lib.store.remove_location(loc).unwrap();
+    assert!(report.audio_ids.is_empty());
+    assert_eq!(report.touched_audio_ids, [a]);
+    idx.apply_gc(&lib.store, &report).unwrap();
+    assert!(idx.search(&e0(), &in_root(root)).rows.is_empty());
+    assert_eq!(idx.search(&e0(), &in_root(other)).rows.len(), 1);
+    assert!(idx.search(&e0(), &online_only).rows.is_empty());
+    let row = &idx.search(&e0(), &lib.opts()).rows[0];
+    assert!(!row.online && !row.members[0].online);
+    assert_matches_fresh(&lib, &idx, &lib.opts());
+
+    // Back in the first root, then the whole `other` root is removed.
+    add_location(&lib, root, "back.wav");
+    idx.refresh_audio(&lib.store, &[a]).unwrap();
+    assert_eq!(idx.search(&e0(), &in_root(other)).rows.len(), 1);
+    let report = lib.store.remove_root(other).unwrap();
+    assert_eq!(report.touched_audio_ids, [a]);
+    idx.apply_gc(&lib.store, &report).unwrap();
+    assert!(idx.search(&e0(), &in_root(other)).rows.is_empty());
+    assert_eq!(idx.search(&e0(), &online_only).rows.len(), 1);
+    assert_matches_fresh(&lib, &idx, &lib.opts());
+}
+
+#[test]
+fn deltas_are_read_with_shared_access_and_applied_without_io() {
+    let mut lib = Lib::new();
+    lib.single("old", &[0.5]);
+    let mut idx = lib.index();
+    let a = lib.audio(20.0, &[0.9]);
+    lib.single_of(a, "P", "new", TrackKind::Music);
+    let windows = lib.store.embedding_windows(a, MODEL).unwrap();
+    let delta = {
+        let shared: &SearchIndex = &idx; // what a read lock gives
+        shared.audio_delta(&lib.store, &[a]).unwrap()
+    };
+    idx.set_vectors(a, &windows).unwrap();
+    idx.apply_delta(delta);
+    assert_eq!(names(&idx.search(&e0(), &lib.opts())), ["new", "old"]);
+    assert_matches_fresh(&lib, &idx, &lib.opts());
+
+    // A GC delta drops deleted audio with its vectors.
+    let loc = lib.store.locations_for_audio(a).unwrap()[0].id;
+    let report = lib.store.remove_location(loc).unwrap();
+    let delta = idx.gc_delta(&lib.store, &report).unwrap();
+    idx.apply_delta(delta);
+    assert_eq!(idx.window_count(), 1);
+    assert_matches_fresh(&lib, &idx, &lib.opts());
+
+    lib.store.set_pack_override("Pack", TrackKind::Sfx).unwrap();
+    idx.apply_delta(SearchIndex::reload_delta(&lib.store).unwrap());
+    assert_eq!(idx.search(&e0(), &lib.opts()).rows[0].kind, TrackKind::Sfx);
+}
+
+#[test]
+fn flat_result_scale_falls_back_to_the_tracks_own_range() {
+    let mut lib = Lib::new();
+    let (_, a) = lib.single("only", &[0.2, 0.8, 0.5]);
+    let idx = lib.index();
+    let r = idx.search(&e0(), &lib.opts());
+    assert_eq!(r.rows.len(), 1);
+    assert!(r.scale.unwrap().is_flat());
+    assert_eq!(r.rows[0].match_percent, 100.0);
+    let ws = idx.window_scores(a, &r.query, r.scale).unwrap();
+    let s: Vec<f32> = ws.iter().map(|w| w.s).collect();
+    assert!(
+        close(s[0], 0.0) && close(s[1], 1.0) && close(s[2], 0.5),
+        "{s:?}"
+    );
+}
+
+#[test]
+fn top_k_selection_equals_the_sorted_prefix() {
+    let mut lib = Lib::new();
+    for i in 0..40 {
+        // Many ties, so the group-id tie-break matters.
+        lib.single(&format!("t{i}"), &[(i % 7) as f32 / 10.0]);
+    }
+    let idx = lib.index();
+    let all = idx.search(
+        &e0(),
+        &SearchOptions {
+            top_k: 1000,
+            ..lib.opts()
+        },
+    );
+    assert_eq!(all.rows.len(), 40);
+    for k in [0, 1, 5, 13, 40] {
+        let r = idx.search(
+            &e0(),
+            &SearchOptions {
+                top_k: k,
+                ..lib.opts()
+            },
+        );
+        let got: Vec<GroupId> = r.rows.iter().map(|r| r.group_id).collect();
+        let want: Vec<GroupId> = all.rows.iter().take(k).map(|r| r.group_id).collect();
+        assert_eq!(got, want, "k = {k}");
+    }
+}
+
+#[test]
+fn matrix_drops_non_finite_rows_at_load() {
+    let m = EmbeddingMatrix {
+        dim: 2,
+        audio_ids: vec![AudioId(1), AudioId(1), AudioId(1), AudioId(2)],
+        window_idx: vec![0, 1, 2, 0],
+        start_secs: vec![0.0, 10.0, 20.0, 0.0],
+        data: h(&[1.0, 0.0, f32::NAN, 0.0, 0.0, 1.0, f32::INFINITY, 0.0]),
+    };
+    let mx = Matrix::from_embedding_matrix(m);
+    assert_eq!(mx.invalid_rows(), 2);
+    assert_eq!(mx.live_rows(), 2);
+    let s1 = mx.span(AudioId(1)).unwrap();
+    assert_eq!(s1.len, 2);
+    assert_eq!(
+        mx.start_sec(s1.first + 1),
+        20.0,
+        "window order kept, gap allowed"
+    );
+    assert!(
+        mx.span(AudioId(2)).is_none(),
+        "an audio with no valid row has no span"
+    );
+}
+
+#[test]
+fn matrix_growth_is_bounded_by_one_segment_and_reuses_space_after_compaction() {
+    use super::matrix::SEGMENT_ROWS;
+    let dim = 8;
+    let mut mx = Matrix::new(dim);
+    let v = h(&[0.5; 8]);
+    let n = 3 * SEGMENT_ROWS + 1234;
+    for i in 0..n {
+        mx.set(AudioId(i as i64), &[(i as f32, v.as_slice())]);
+    }
+    let b = mx.bytes();
+    assert_eq!(b.live, n * (dim * 2 + 4));
+    // Spare vector capacity is under one segment; start times and the span table add their own slack.
+    let slack = SEGMENT_ROWS * dim * 2 + n * 4 + n * 64;
+    assert!(b.capacity < b.live + slack, "{b:?}");
+    // Remove half (compaction runs), then append as many again: capacity stays within one segment of the peak.
+    for i in (0..n).step_by(2) {
+        mx.remove(AudioId(i as i64));
+    }
+    assert!(mx.rows() < n, "compaction ran during the removals");
+    mx.compact();
+    assert!(
+        mx.bytes().capacity < b.capacity,
+        "emptied segments are freed"
+    );
+    for i in (0..n).step_by(2) {
+        mx.set(AudioId((n + i) as i64), &[(0.0, v.as_slice())]);
+    }
+    assert!(
+        mx.bytes().capacity <= b.capacity + SEGMENT_ROWS * dim * 2,
+        "{:?}",
+        mx.bytes()
+    );
+    // Scores across segment boundaries are right.
+    let q = [1.0 / (dim as f32).sqrt(); 8];
+    let scores = mx.score_all(&q);
+    let want = 0.5 * (dim as f32).sqrt();
+    for i in (1..n).step_by(2) {
+        let span = mx.span(AudioId(i as i64)).unwrap();
+        assert!((scores[span.first] - want).abs() < 1e-3);
+        assert_eq!(mx.start_sec(span.first), i as f32);
+    }
+}

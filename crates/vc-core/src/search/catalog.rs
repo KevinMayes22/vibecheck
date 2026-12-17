@@ -1,12 +1,14 @@
 //! Row metadata the ranking needs, mirrored from the store: groups (with the pack kind override applied), audio
 //! facts and tags, and the roots each audio has a location in. Loaded once and refreshed per audio / group during
 //! scans; searching never touches the database.
+//!
+//! Updates are split in two so the app never does SQLite I/O while holding the index write lock:
+//! [`Catalog::read_delta`] reads from the store with `&self` (read lock or none), [`Catalog::apply`] applies the
+//! result with `&mut self` (no I/O).
 
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::params;
-
-use crate::store::{AudioId, Group, GroupId, Result, RootId, Store};
+use crate::store::{AudioFacts, AudioId, Group, GroupId, Result, RootId, Store};
 
 /// Facts about one audio.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -22,17 +24,26 @@ pub(crate) struct AudioMeta {
     pub tag_text: String,
 }
 
-impl AudioMeta {
-    fn finish(mut self) -> Self {
-        self.roots.sort();
-        self.roots.dedup();
-        self.tag_text = [&self.title, &self.artist, &self.album]
+impl From<AudioFacts> for AudioMeta {
+    fn from(f: AudioFacts) -> Self {
+        let mut roots = f.roots;
+        roots.sort();
+        roots.dedup();
+        let tag_text = [&f.title, &f.artist, &f.album]
             .into_iter()
             .flatten()
             .map(|s| s.to_lowercase())
             .collect::<Vec<_>>()
             .join("\n");
-        self
+        Self {
+            duration_sec: f.duration_sec,
+            title: f.title,
+            artist: f.artist,
+            album: f.album,
+            bpm: f.bpm,
+            roots,
+            tag_text,
+        }
     }
 }
 
@@ -50,7 +61,7 @@ impl From<Group> for GroupMeta {
     }
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct Catalog {
     pub groups: HashMap<GroupId, GroupMeta>,
     pub audio: HashMap<AudioId, AudioMeta>,
@@ -58,82 +69,127 @@ pub(crate) struct Catalog {
     pub audio_group: HashMap<AudioId, GroupId>,
 }
 
+/// Catalog changes read from the store, to be applied to the index with
+/// [`SearchIndex::apply_delta`](super::SearchIndex::apply_delta). Opaque; build it with the `SearchIndex::*_delta`
+/// methods.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogDelta(pub(crate) DeltaKind);
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum DeltaKind {
+    /// Replace the whole catalog (vectors are kept).
+    Full(Catalog),
+    /// Per-id changes.
+    Partial {
+        /// Audio deleted from the store: vectors, facts and group membership go.
+        removed_audio: Vec<AudioId>,
+        /// Audio re-read; those missing from `facts` no longer exist.
+        audio: Vec<AudioId>,
+        facts: Vec<AudioFacts>,
+        /// Groups re-read; those missing from `found` no longer exist.
+        groups: Vec<GroupId>,
+        found: Vec<Group>,
+    },
+}
+
 impl Catalog {
+    /// Reads the whole catalog in one read transaction.
     pub fn load(store: &Store) -> Result<Self> {
-        let mut audio = HashMap::new();
-        {
-            let mut stmt = store
-                .conn()
-                .prepare("SELECT id, duration_sec, title, artist, album, bpm FROM audio")?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                audio.insert(row.get::<_, AudioId>(0)?, meta_from_row(row)?);
+        store.atomic(|s| {
+            let mut catalog = Self {
+                audio: s
+                    .list_audio_facts()?
+                    .into_iter()
+                    .map(|f| (f.id, AudioMeta::from(f)))
+                    .collect(),
+                ..Self::default()
+            };
+            for group in s.list_groups()? {
+                catalog.put_group(group);
             }
-        }
-        {
-            let mut stmt = store
-                .conn()
-                .prepare("SELECT DISTINCT audio_id, root_id FROM locations")?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let id: AudioId = row.get(0)?;
-                if let Some(meta) = audio.get_mut(&id) {
-                    meta.roots.push(row.get(1)?);
-                }
-            }
-        }
-        let audio = audio
-            .into_iter()
-            .map(|(id, meta)| (id, meta.finish()))
-            .collect();
-        let mut catalog = Self {
-            audio,
-            ..Self::default()
-        };
-        for group in store.list_groups()? {
-            catalog.put_group(group);
-        }
-        Ok(catalog)
+            Ok(catalog)
+        })
     }
 
-    /// Re-read the given audio (facts, locations, group membership) and every group they belong or belonged to.
-    pub fn refresh_audio(&mut self, store: &Store, ids: &[AudioId]) -> Result<()> {
-        let mut groups: HashSet<GroupId> = HashSet::new();
-        for &id in ids {
-            if let Some(old) = self.audio_group.get(&id) {
-                groups.insert(*old);
+    /// Reads, in one read transaction, what applying these changes needs: facts of `audio`, and every group that
+    /// `removed_audio` or `audio` belong (or belonged) to plus `groups`.
+    pub fn read_delta(
+        &self,
+        store: &Store,
+        removed_audio: &[AudioId],
+        audio: &[AudioId],
+        groups: &[GroupId],
+    ) -> Result<CatalogDelta> {
+        store.atomic(|s| {
+            let mut wanted: Vec<GroupId> = groups.to_vec();
+            wanted.extend(
+                removed_audio
+                    .iter()
+                    .chain(audio)
+                    .filter_map(|a| self.audio_group.get(a).copied()),
+            );
+            for &a in audio {
+                wanted.extend(s.group_of_audio(a)?);
             }
-            match load_audio(store, id)? {
-                Some(meta) => {
-                    self.audio.insert(id, meta);
-                }
-                None => {
-                    self.audio.remove(&id);
-                }
+            wanted.sort();
+            wanted.dedup();
+            let mut found = Vec::with_capacity(wanted.len());
+            for &g in &wanted {
+                found.extend(s.get_group(g)?);
             }
-            if let Some(group) = store.group_of_audio(id)? {
-                groups.insert(group);
-            }
-        }
-        let groups: Vec<GroupId> = groups.into_iter().collect();
-        self.refresh_groups(store, &groups)
+            Ok(CatalogDelta(DeltaKind::Partial {
+                removed_audio: removed_audio.to_vec(),
+                audio: audio.to_vec(),
+                facts: s.audio_facts(audio)?,
+                groups: wanted,
+                found,
+            }))
+        })
     }
 
-    /// Re-read groups (a missing one is dropped).
-    pub fn refresh_groups(&mut self, store: &Store, ids: &[GroupId]) -> Result<()> {
-        for &id in ids {
-            match store.get_group(id)? {
-                Some(group) => self.put_group(group),
-                None => self.remove_group(id),
-            }
+    /// Applies the catalog part of a partial delta (the caller drops the vectors of removed audio). Returns the
+    /// audio that no longer exists.
+    pub fn apply_partial(
+        &mut self,
+        removed_audio: &[AudioId],
+        audio: &[AudioId],
+        facts: Vec<AudioFacts>,
+        groups: &[GroupId],
+        found: Vec<Group>,
+    ) -> Vec<AudioId> {
+        let mut gone: Vec<AudioId> = removed_audio.to_vec();
+        let present: HashSet<AudioId> = facts.iter().map(|f| f.id).collect();
+        gone.extend(audio.iter().filter(|a| !present.contains(a)));
+        for &id in &gone {
+            self.remove_audio(id);
         }
-        Ok(())
+        for f in facts {
+            self.audio.insert(f.id, AudioMeta::from(f));
+        }
+        for &g in groups {
+            self.remove_group(g);
+        }
+        for group in found {
+            self.put_group(group);
+        }
+        gone
     }
 
+    /// Forgets an audio: its facts and its membership (the group keeps its other members; a group left without
+    /// members is dropped).
     pub fn remove_audio(&mut self, id: AudioId) {
         self.audio.remove(&id);
-        // The group keeps a stale member entry until it is refreshed or removed; ranking skips audio without
-        // metadata or vectors.
+        if let Some(gid) = self.audio_group.remove(&id)
+            && let Some(g) = self.groups.get_mut(&gid)
+        {
+            g.group.members.retain(|m| m.audio_id != id);
+            if g.group.main_audio_id == Some(id) {
+                g.group.main_audio_id = None;
+            }
+            if g.group.members.is_empty() {
+                self.groups.remove(&gid);
+            }
+        }
     }
 
     pub fn remove_group(&mut self, id: GroupId) {
@@ -160,33 +216,4 @@ impl Catalog {
         }
         self.groups.insert(id, GroupMeta::from(group));
     }
-}
-
-fn meta_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AudioMeta> {
-    Ok(AudioMeta {
-        duration_sec: row.get(1)?,
-        title: row.get(2)?,
-        artist: row.get(3)?,
-        album: row.get(4)?,
-        bpm: row.get(5)?,
-        ..AudioMeta::default()
-    })
-}
-
-fn load_audio(store: &Store, id: AudioId) -> Result<Option<AudioMeta>> {
-    let conn = store.conn();
-    let mut stmt = conn.prepare_cached(
-        "SELECT id, duration_sec, title, artist, album, bpm FROM audio WHERE id = ?1",
-    )?;
-    let mut rows = stmt.query(params![id])?;
-    let Some(row) = rows.next()? else {
-        return Ok(None);
-    };
-    let mut meta = meta_from_row(row)?;
-    let mut stmt =
-        conn.prepare_cached("SELECT DISTINCT root_id FROM locations WHERE audio_id = ?1")?;
-    meta.roots = stmt
-        .query_map(params![id], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(Some(meta.finish()))
 }

@@ -1,8 +1,16 @@
-//! The in-memory vector matrix: every window vector of one model as contiguous float16 rows, with each audio's
-//! windows in one contiguous span (window order). Scoring converts blocks of rows to f32 and runs on all cores.
+//! The in-memory vector matrix: every window vector of one model as float16 rows, with each audio's windows in one
+//! contiguous span of row numbers (window order). Scoring converts blocks of rows to f32 and runs on up to
+//! [`MAX_THREADS`] cores.
+//!
+//! # Storage
+//! Rows live in segments: the first is the matrix loaded from the store, taken over without a copy; rows appended
+//! later go into segments of at most [`SEGMENT_ROWS`] rows (smaller ones first, so a small index stays small). A
+//! segment never grows past the capacity it was created with, so appending never reallocates or copies the matrix
+//! and the spare capacity is bounded by one segment. Every segment but the last is full.
 //!
 //! Incremental updates (scans) never rebuild: [`Matrix::set`] appends a new span (tombstoning the old one) and
-//! [`Matrix::remove`] tombstones a span. Dead rows are compacted in place once they make up a quarter of the matrix.
+//! [`Matrix::remove`] tombstones a span. Dead rows are compacted in place once they make up a quarter of the matrix;
+//! segments left empty are freed, the rest keep their capacity for later appends.
 
 use std::collections::HashMap;
 
@@ -15,8 +23,15 @@ use crate::store::{AudioId, EmbeddingMatrix};
 const BLOCK_ROWS: usize = 32;
 /// Below this many rows per thread, extra threads cost more than they save.
 const MIN_ROWS_PER_THREAD: usize = 16_384;
+/// Scoring is memory-bandwidth bound: more threads than this only add spawn and contention cost (measured 56.7 ms
+/// at 8 threads vs 86.7 ms at 32 on 1.2M windows).
+pub(crate) const MAX_THREADS: usize = 8;
 /// Compaction runs when dead rows exceed this many and a quarter of all rows.
 const MIN_DEAD_FOR_COMPACTION: usize = 4096;
+/// Largest appended segment (64k rows x 512 x 2 B = 64 MiB).
+pub(crate) const SEGMENT_ROWS: usize = 65_536;
+/// Smallest appended segment.
+const MIN_SEGMENT_ROWS: usize = 1024;
 
 /// One audio's rows: `first..first + len`, window order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,85 +57,143 @@ pub(crate) struct AudioScore {
     pub best_window: usize,
 }
 
-#[derive(Debug, Default)]
+/// Memory held by the matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MatrixBytes {
+    /// Bytes of the live rows (vectors and start times).
+    pub live: usize,
+    /// Bytes allocated (segment capacity, start times, span table).
+    pub capacity: usize,
+}
+
+/// Rows `first..first + data.len() / dim`; never holds more than `cap_rows`.
+#[derive(Debug)]
+struct Segment {
+    first: usize,
+    cap_rows: usize,
+    data: Vec<f16>,
+}
+
+#[derive(Debug)]
 pub(crate) struct Matrix {
     dim: usize,
-    data: Vec<f16>,
+    segments: Vec<Segment>,
     start_secs: Vec<f32>,
     spans: HashMap<AudioId, Span>,
     dead_rows: usize,
+    /// Rows dropped at load because they held non-finite values.
+    invalid_rows: usize,
+    threads: usize,
+}
+
+/// `min(available_parallelism, MAX_THREADS)`.
+pub(crate) fn default_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(MAX_THREADS)
+}
+
+fn row_is_finite(row: &[f16]) -> bool {
+    // Exponent all ones = infinity or NaN.
+    row.iter().all(|v| v.to_bits() & 0x7C00 != 0x7C00)
 }
 
 impl Matrix {
     pub fn new(dim: usize) -> Self {
         Self {
             dim,
-            ..Self::default()
+            segments: Vec::new(),
+            start_secs: Vec::new(),
+            spans: HashMap::new(),
+            dead_rows: 0,
+            invalid_rows: 0,
+            threads: default_threads(),
         }
     }
 
-    /// Takes over a store matrix. Rows are kept in place when every audio's rows are already contiguous and in
-    /// window order (the normal case: the store writes an audio's windows together); otherwise they are regrouped.
+    /// Takes over a store matrix. Rows holding a non-finite value are dropped (counted in
+    /// [`Matrix::invalid_rows`]). The rest are kept in place when every audio's rows are contiguous and in window
+    /// order (the normal case: the store writes an audio's windows together); otherwise they are regrouped.
     pub fn from_embedding_matrix(m: EmbeddingMatrix) -> Self {
         let EmbeddingMatrix {
             dim,
-            audio_ids,
-            window_idx,
-            start_secs,
-            data,
+            mut audio_ids,
+            mut window_idx,
+            mut start_secs,
+            mut data,
         } = m;
-        let rows = audio_ids.len();
+        let mut out = Self::new(dim);
+        if dim == 0 {
+            return out;
+        }
+        // Drop non-finite rows in place.
+        let mut kept = 0;
+        for r in 0..audio_ids.len() {
+            if !row_is_finite(&data[r * dim..(r + 1) * dim]) {
+                out.invalid_rows += 1;
+                continue;
+            }
+            if kept != r {
+                data.copy_within(r * dim..(r + 1) * dim, kept * dim);
+                audio_ids[kept] = audio_ids[r];
+                window_idx[kept] = window_idx[r];
+                start_secs[kept] = start_secs[r];
+            }
+            kept += 1;
+        }
+        audio_ids.truncate(kept);
+        window_idx.truncate(kept);
+        start_secs.truncate(kept);
+        data.truncate(kept * dim);
+
+        let rows = kept;
         let mut spans: HashMap<AudioId, Span> = HashMap::new();
         let mut in_place = true;
         let mut i = 0;
         while i < rows {
             let audio = audio_ids[i];
             let first = i;
+            i += 1;
             while i < rows && audio_ids[i] == audio {
-                if window_idx[i] as usize != i - first {
+                if window_idx[i] <= window_idx[i - 1] {
                     in_place = false;
                 }
                 i += 1;
             }
-            if spans
-                .insert(
-                    audio,
-                    Span {
-                        first,
-                        len: i - first,
-                    },
-                )
-                .is_some()
-            {
+            let span = Span {
+                first,
+                len: i - first,
+            };
+            if spans.insert(audio, span).is_some() {
                 in_place = false;
             }
         }
         if in_place {
-            return Self {
-                dim,
-                data,
-                start_secs,
-                spans,
-                dead_rows: 0,
-            };
+            if rows > 0 {
+                out.segments.push(Segment {
+                    first: 0,
+                    cap_rows: data.capacity() / dim,
+                    data,
+                });
+            }
+            out.start_secs = start_secs;
+            out.spans = spans;
+            return out;
         }
         // Regroup: stable order by (audio, window).
         let mut order: Vec<usize> = (0..rows).collect();
         order.sort_by_key(|&r| (audio_ids[r], window_idx[r]));
-        let mut out = Self::new(dim);
-        out.data.reserve_exact(rows * dim);
         out.start_secs.reserve_exact(rows);
         let mut k = 0;
         while k < rows {
             let audio = audio_ids[order[k]];
-            let first = out.start_secs.len();
+            let first = out.rows();
             while k < rows && audio_ids[order[k]] == audio {
                 let r = order[k];
-                out.data.extend_from_slice(&data[r * dim..(r + 1) * dim]);
-                out.start_secs.push(start_secs[r]);
+                out.push_row(start_secs[r], &data[r * dim..(r + 1) * dim]);
                 k += 1;
             }
-            let len = out.start_secs.len() - first;
+            let len = out.rows() - first;
             out.spans.insert(audio, Span { first, len });
         }
         out
@@ -128,6 +201,11 @@ impl Matrix {
 
     pub fn dim(&self) -> usize {
         self.dim
+    }
+
+    /// Scoring threads (at least 1).
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = threads.max(1);
     }
 
     /// Stored rows including dead ones.
@@ -140,15 +218,28 @@ impl Matrix {
         self.rows() - self.dead_rows
     }
 
+    /// Rows dropped at load for holding non-finite values.
+    pub fn invalid_rows(&self) -> usize {
+        self.invalid_rows
+    }
+
     pub fn audio_count(&self) -> usize {
         self.spans.len()
     }
 
-    /// Approximate heap bytes held.
-    pub fn heap_bytes(&self) -> usize {
-        self.data.capacity() * 2
-            + self.start_secs.capacity() * 4
-            + self.spans.capacity() * (std::mem::size_of::<(AudioId, Span)>() + 8)
+    /// Live vs allocated bytes.
+    pub fn bytes(&self) -> MatrixBytes {
+        let row_bytes = self.dim * 2 + 4;
+        MatrixBytes {
+            live: self.live_rows() * row_bytes,
+            capacity: self
+                .segments
+                .iter()
+                .map(|s| s.data.capacity() * 2)
+                .sum::<usize>()
+                + self.start_secs.capacity() * 4
+                + self.spans.capacity() * (std::mem::size_of::<(AudioId, Span)>() + 8),
+        }
     }
 
     pub fn span(&self, audio: AudioId) -> Option<Span> {
@@ -159,12 +250,46 @@ impl Matrix {
         self.start_secs[row]
     }
 
-    pub fn row(&self, row: usize) -> &[f16] {
-        &self.data[row * self.dim..(row + 1) * self.dim]
+    fn segment_rows(&self, seg: &Segment) -> usize {
+        seg.data.len() / self.dim
     }
 
-    /// Replace the windows of `audio` (empty `windows` removes it). Every vector must have `dim` values (checked by
-    /// the caller).
+    /// Index of the segment holding `row` (`row < rows()`).
+    fn segment_of(&self, row: usize) -> usize {
+        self.segments
+            .partition_point(|s| s.first <= row)
+            .saturating_sub(1)
+    }
+
+    pub fn row(&self, row: usize) -> &[f16] {
+        let seg = &self.segments[self.segment_of(row)];
+        let off = row - seg.first;
+        &seg.data[off * self.dim..(off + 1) * self.dim]
+    }
+
+    /// Appends one row; opens a new segment when the last one is full.
+    fn push_row(&mut self, start: f32, vector: &[f16]) {
+        let rows = self.rows();
+        let full = self
+            .segments
+            .last()
+            .is_none_or(|s| self.segment_rows(s) >= s.cap_rows);
+        if full {
+            let cap_rows = rows.clamp(MIN_SEGMENT_ROWS, SEGMENT_ROWS);
+            self.segments.push(Segment {
+                first: rows,
+                cap_rows,
+                data: Vec::with_capacity(cap_rows * self.dim),
+            });
+        }
+        if let Some(seg) = self.segments.last_mut() {
+            seg.data.extend_from_slice(vector);
+        }
+        self.start_secs.push(start);
+    }
+
+    /// Replace the windows of `audio` (empty `windows` removes it). Every vector must have `dim` finite values
+    /// (checked by the caller).
     pub fn set(&mut self, audio: AudioId, windows: &[(f32, &[f16])]) {
         self.remove(audio);
         if windows.is_empty() {
@@ -172,8 +297,7 @@ impl Matrix {
         }
         let first = self.rows();
         for (start, vector) in windows {
-            self.data.extend_from_slice(vector);
-            self.start_secs.push(*start);
+            self.push_row(*start, vector);
         }
         self.spans.insert(
             audio,
@@ -194,21 +318,18 @@ impl Matrix {
         }
     }
 
-    /// Moves live spans down over dead rows, in place (no second copy of the matrix).
+    /// Moves live spans down over dead rows, in place (no second copy of the matrix). Segments left empty are
+    /// freed; the others keep their capacity (no shrink, so later appends do not reallocate).
     pub fn compact(&mut self) {
         if self.dead_rows == 0 {
             return;
         }
         let mut spans: Vec<(AudioId, Span)> = self.spans.iter().map(|(a, s)| (*a, *s)).collect();
         spans.sort_by_key(|(_, s)| s.first);
-        let dim = self.dim;
         let mut cursor = 0;
         for (audio, span) in spans {
             if span.first != cursor {
-                self.data.copy_within(
-                    span.first * dim..(span.first + span.len) * dim,
-                    cursor * dim,
-                );
+                self.move_rows(span.first, cursor, span.len);
                 self.start_secs
                     .copy_within(span.first..span.first + span.len, cursor);
             }
@@ -221,11 +342,38 @@ impl Matrix {
             );
             cursor += span.len;
         }
-        self.data.truncate(cursor * dim);
+        let dim = self.dim;
+        self.segments.retain(|s| s.first < cursor);
+        if let Some(last) = self.segments.last_mut() {
+            last.data.truncate((cursor - last.first) * dim);
+        }
         self.start_secs.truncate(cursor);
-        self.data.shrink_to_fit();
-        self.start_secs.shrink_to_fit();
         self.dead_rows = 0;
+    }
+
+    /// Copies rows `src..src + n` to `dst..dst + n` (`dst < src`, both ranges stored).
+    fn move_rows(&mut self, mut src: usize, mut dst: usize, mut n: usize) {
+        let dim = self.dim;
+        while n > 0 {
+            let (ss, ds) = (self.segment_of(src), self.segment_of(dst));
+            let so = src - self.segments[ss].first;
+            let d_off = dst - self.segments[ds].first;
+            let k = n
+                .min(self.segment_rows(&self.segments[ss]) - so)
+                .min(self.segment_rows(&self.segments[ds]) - d_off);
+            if ss == ds {
+                self.segments[ss]
+                    .data
+                    .copy_within(so * dim..(so + k) * dim, d_off * dim);
+            } else {
+                let (lo, hi) = self.segments.split_at_mut(ss);
+                lo[ds].data[d_off * dim..(d_off + k) * dim]
+                    .copy_from_slice(&hi[0].data[so * dim..(so + k) * dim]);
+            }
+            src += k;
+            dst += k;
+            n -= k;
+        }
     }
 
     /// Cosine of every stored row with `query` (unit length, `dim` values); rows are unit length so this is the dot
@@ -236,15 +384,12 @@ impl Matrix {
         if rows == 0 {
             return out;
         }
-        let threads = std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(rows.div_ceil(MIN_ROWS_PER_THREAD))
-            .max(1);
-        let per_thread = rows.div_ceil(threads);
+        let threads = self.threads.min(rows.div_ceil(MIN_ROWS_PER_THREAD)).max(1);
         if threads == 1 {
             self.score_range(query, 0, &mut out);
             return out;
         }
+        let per_thread = rows.div_ceil(threads);
         std::thread::scope(|scope| {
             for (i, chunk) in out.chunks_mut(per_thread).enumerate() {
                 scope.spawn(move || self.score_range(query, i * per_thread, chunk));
@@ -253,19 +398,28 @@ impl Matrix {
         out
     }
 
-    /// Cosines of rows `first..first + out.len()`.
+    /// Cosines of rows `first..first + out.len()` (may span segments).
     pub fn score_range(&self, query: &[f32], first: usize, out: &mut [f32]) {
         let dim = self.dim;
         let mut buf = vec![0.0f32; BLOCK_ROWS * dim];
-        for (b, out_block) in out.chunks_mut(BLOCK_ROWS).enumerate() {
-            let row0 = first + b * BLOCK_ROWS;
-            let n = out_block.len();
-            let src = &self.data[row0 * dim..(row0 + n) * dim];
-            let dst = &mut buf[..n * dim];
-            src.convert_to_f32_slice(dst);
-            for (score, row) in out_block.iter_mut().zip(dst.chunks_exact(dim)) {
-                *score = dot(row, query);
+        let mut done = 0;
+        while done < out.len() {
+            let row = first + done;
+            let seg = &self.segments[self.segment_of(row)];
+            let off = row - seg.first;
+            let n = (self.segment_rows(seg) - off).min(out.len() - done);
+            let data = &seg.data[off * dim..(off + n) * dim];
+            for (out_block, src) in out[done..done + n]
+                .chunks_mut(BLOCK_ROWS)
+                .zip(data.chunks(BLOCK_ROWS * dim))
+            {
+                let dst = &mut buf[..src.len()];
+                src.convert_to_f32_slice(dst);
+                for (score, row) in out_block.iter_mut().zip(dst.chunks_exact(dim)) {
+                    *score = dot(row, query);
+                }
             }
+            done += n;
         }
     }
 

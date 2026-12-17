@@ -27,10 +27,24 @@
 //! and would distort the relative Vibe Match %; a user typing an artist or title wants those tracks, not a nudge.
 //!
 //! # Concurrency and updates
-//! [`SearchIndex`] is plain data: searching takes `&self`, updates `&mut self` (wrap it in an `RwLock`). During a scan
-//! the writer applies each committed track with [`SearchIndex::set_vectors`] (no I/O) and
-//! [`SearchIndex::refresh_audio`] (catalog), and garbage collection with [`SearchIndex::apply_gc`]; nothing is rebuilt.
-//! Searching never does I/O: online state is passed in by the caller.
+//! [`SearchIndex`] is plain data: searching takes `&self`, updates `&mut self` (wrap it in an `RwLock`). Searching
+//! never does I/O: online state is passed in by the caller. Nothing is rebuilt during a scan.
+//!
+//! Catalog updates come in two halves so SQLite I/O never happens under the write lock: a `*_delta` method reads
+//! from the store with `&self` (under a read lock), [`SearchIndex::apply_delta`] applies the result with
+//! `&mut self` (no I/O). [`SearchIndex::set_vectors`] and [`SearchIndex::remove_audio`] do no I/O either. The
+//! one-call helpers (`refresh_audio`, `refresh_groups`, `apply_gc`, `reload_catalog`) do both halves, for the CLI and
+//! tests. Which store change needs which update:
+//!
+//! | Store change | Index update |
+//! |---|---|
+//! | a track committed (audio, location, embeddings, group) | `set_vectors(audio, windows)` + [`SearchIndex::audio_delta`]`([audio])` |
+//! | a group upserted without new audio | [`SearchIndex::groups_delta`] |
+//! | any [`GcReport`]: `remove_location`, `remove_container`, `remove_root`, `gc_orphans`, `prune_unseen(..).gc` | [`SearchIndex::gc_delta`], even for a report that deleted nothing (`touched_audio_ids` lost a location, so their roots / online state changed) |
+//! | pack override set / cleared, `add_root` (absorbing a root re-homes its locations) | [`SearchIndex::reload_delta`] |
+//! | re-embedding for another model, model swap | a new [`SearchIndex::load`] |
+//!
+//! Volume changes (online / offline, rebinding) need nothing: online state is passed in per search.
 
 mod catalog;
 mod matrix;
@@ -51,7 +65,9 @@ use crate::store::{
     WindowEmbedding,
 };
 
-use catalog::{AudioMeta, Catalog, GroupMeta};
+pub use catalog::CatalogDelta;
+use catalog::{AudioMeta, Catalog, DeltaKind, GroupMeta};
+pub use matrix::MatrixBytes;
 use matrix::{AudioScore, Matrix};
 
 /// Errors from the search engine.
@@ -214,24 +230,32 @@ impl MatchScale {
     /// Range below which the set counts as flat.
     const FLAT: f32 = 1e-6;
 
-    /// The scale of a set of cosines; `None` when empty.
+    /// The scale of a set of cosines, ignoring non-finite ones; `None` when there is none.
     pub fn from_cosines(cosines: impl IntoIterator<Item = f32>) -> Option<Self> {
-        cosines.into_iter().fold(None, |acc, c| {
-            Some(match acc {
-                None => Self { min: c, max: c },
-                Some(s) => Self {
-                    min: s.min.min(c),
-                    max: s.max.max(c),
-                },
+        cosines
+            .into_iter()
+            .filter(|c| c.is_finite())
+            .fold(None, |acc, c| {
+                Some(match acc {
+                    None => Self { min: c, max: c },
+                    Some(s) => Self {
+                        min: s.min.min(c),
+                        max: s.max.max(c),
+                    },
+                })
             })
-        })
+    }
+
+    /// Whether the range is too small to scale by (one result, or all equal).
+    pub fn is_flat(&self) -> bool {
+        self.max - self.min <= Self::FLAT
     }
 
     /// `(cosine - min) / (max - min)` clamped to [0, 1]. For a flat set (one result, or all equal) anything at or
     /// above the top is 1 and anything below is 0.
     pub fn s(&self, cosine: f32) -> f32 {
         let range = self.max - self.min;
-        if range <= Self::FLAT {
+        if self.is_flat() {
             return if cosine >= self.max - Self::FLAT {
                 1.0
             } else {
@@ -359,9 +383,14 @@ fn by_score(a: &AudioScore, b: &AudioScore) -> Ordering {
 impl SearchIndex {
     /// Loads every vector of `model_id` and the catalog. `windows` must be the windowing the vectors were made
     /// with (it only decides each window's `len_sec`).
+    ///
+    /// Vectors and catalog are read in one read transaction (one WAL snapshot). Stored windows holding a
+    /// non-finite value are skipped (see [`SearchIndex::invalid_windows`]).
     pub fn load(store: &Store, model_id: &str, windows: WindowConfig) -> Result<Self> {
-        let matrix = Matrix::from_embedding_matrix(store.load_embedding_matrix(model_id)?);
-        let catalog = Catalog::load(store)?;
+        let (matrix, catalog) = store.atomic(|s| {
+            let matrix = Matrix::from_embedding_matrix(s.load_embedding_matrix(model_id)?);
+            Ok((matrix, Catalog::load(s)?))
+        })?;
         Ok(Self {
             model_id: model_id.to_owned(),
             windows,
@@ -385,14 +414,26 @@ impl SearchIndex {
         self.matrix.audio_count()
     }
 
-    /// Approximate memory held by the vector matrix, bytes.
-    pub fn matrix_bytes(&self) -> usize {
-        self.matrix.heap_bytes()
+    /// Memory held by the vector matrix: live rows vs allocated capacity.
+    pub fn matrix_bytes(&self) -> MatrixBytes {
+        self.matrix.bytes()
+    }
+
+    /// Stored windows skipped at load because they held a non-finite value (a corrupt row; re-embedding the audio
+    /// repairs it).
+    pub fn invalid_windows(&self) -> usize {
+        self.matrix.invalid_rows()
+    }
+
+    /// Threads used to score a query (default `min(available cores, 8)`: scoring is memory-bandwidth bound).
+    pub fn set_search_threads(&mut self, threads: usize) {
+        self.matrix.set_threads(threads);
     }
 
     // ---- updates ------------------------------------------------------------------------------------------------
 
     /// Replace the vectors of one audio (what the writer just stored for this model). Empty removes them.
+    /// Vectors with the wrong length or a non-finite value are refused and nothing changes. No I/O.
     pub fn set_vectors(&mut self, audio: AudioId, windows: &[WindowEmbedding]) -> Result<()> {
         if let Some(bad) = windows.iter().find(|w| w.vector.len() != self.matrix.dim()) {
             return Err(SearchError::InvalidVector(format!(
@@ -400,6 +441,12 @@ impl SearchIndex {
                 bad.vector.len(),
                 self.matrix.dim()
             )));
+        }
+        if windows
+            .iter()
+            .any(|w| !w.start_sec.is_finite() || w.vector.iter().any(|v| !v.is_finite()))
+        {
+            return Err(SearchError::InvalidVector("non-finite value".into()));
         }
         let rows: Vec<(f32, &[f16])> = windows
             .iter()
@@ -409,38 +456,90 @@ impl SearchIndex {
         Ok(())
     }
 
-    /// Re-read catalog facts (tags, duration, locations, group membership) of these audio and their groups.
+    /// Reads the catalog facts (tags, duration, locations, group membership) of these audio and of every group they
+    /// belong or belonged to. Audio no longer in the store is removed (with its vectors) when applied.
+    pub fn audio_delta(&self, store: &Store, ids: &[AudioId]) -> Result<CatalogDelta> {
+        Ok(self.catalog.read_delta(store, &[], ids, &[])?)
+    }
+
+    /// Reads these groups (e.g. demoted songs); a group that no longer exists is dropped when applied.
+    pub fn groups_delta(&self, store: &Store, ids: &[GroupId]) -> Result<CatalogDelta> {
+        Ok(self.catalog.read_delta(store, &[], &[], ids)?)
+    }
+
+    /// Reads what a store garbage collection changed: deleted audio go (vectors and facts), deleted groups go,
+    /// demoted groups and groups that lost a member are re-read, and audio that lost a location but survived
+    /// (`touched_audio_ids`) gets its roots re-read.
+    pub fn gc_delta(&self, store: &Store, report: &GcReport) -> Result<CatalogDelta> {
+        let mut groups = report.group_ids.clone();
+        groups.extend(&report.demoted_group_ids);
+        Ok(self
+            .catalog
+            .read_delta(store, &report.audio_ids, &report.touched_audio_ids, &groups)?)
+    }
+
+    /// Reads the whole catalog (after a pack override change or a root being added/absorbed). Vectors are kept.
+    pub fn reload_delta(store: &Store) -> Result<CatalogDelta> {
+        Ok(CatalogDelta(DeltaKind::Full(Catalog::load(store)?)))
+    }
+
+    /// Applies a delta read by one of the `*_delta` methods. No I/O.
+    pub fn apply_delta(&mut self, delta: CatalogDelta) {
+        match delta.0 {
+            DeltaKind::Full(catalog) => self.catalog = catalog,
+            DeltaKind::Partial {
+                removed_audio,
+                audio,
+                facts,
+                groups,
+                found,
+            } => {
+                let gone =
+                    self.catalog
+                        .apply_partial(&removed_audio, &audio, facts, &groups, found);
+                for id in gone {
+                    self.matrix.remove(id);
+                }
+            }
+        }
+    }
+
+    /// [`SearchIndex::audio_delta`] + [`SearchIndex::apply_delta`].
     pub fn refresh_audio(&mut self, store: &Store, ids: &[AudioId]) -> Result<()> {
-        Ok(self.catalog.refresh_audio(store, ids)?)
-    }
-
-    /// Re-read groups (e.g. demoted songs). A group that no longer exists is dropped.
-    pub fn refresh_groups(&mut self, store: &Store, ids: &[GroupId]) -> Result<()> {
-        Ok(self.catalog.refresh_groups(store, ids)?)
-    }
-
-    /// Re-read the whole catalog (after a pack override change, a root being added/absorbed or removed). Vectors
-    /// are kept.
-    pub fn reload_catalog(&mut self, store: &Store) -> Result<()> {
-        self.catalog = Catalog::load(store)?;
+        let delta = self.audio_delta(store, ids)?;
+        self.apply_delta(delta);
         Ok(())
     }
 
-    /// Forget audio (vectors and facts).
+    /// [`SearchIndex::groups_delta`] + [`SearchIndex::apply_delta`].
+    pub fn refresh_groups(&mut self, store: &Store, ids: &[GroupId]) -> Result<()> {
+        let delta = self.groups_delta(store, ids)?;
+        self.apply_delta(delta);
+        Ok(())
+    }
+
+    /// [`SearchIndex::reload_delta`] + [`SearchIndex::apply_delta`].
+    pub fn reload_catalog(&mut self, store: &Store) -> Result<()> {
+        self.apply_delta(Self::reload_delta(store)?);
+        Ok(())
+    }
+
+    /// [`SearchIndex::gc_delta`] + [`SearchIndex::apply_delta`]. Needed after every call returning a
+    /// [`GcReport`] (including `PruneReport::gc`), even one that deleted nothing: `touched_audio_ids` lost a
+    /// location, so their roots changed.
+    pub fn apply_gc(&mut self, store: &Store, report: &GcReport) -> Result<()> {
+        let delta = self.gc_delta(store, report)?;
+        self.apply_delta(delta);
+        Ok(())
+    }
+
+    /// Forget audio (vectors, facts and group membership; a group left empty is dropped). No I/O; after a store
+    /// deletion prefer [`SearchIndex::gc_delta`], which also re-reads the affected groups.
     pub fn remove_audio(&mut self, ids: &[AudioId]) {
         for &id in ids {
             self.matrix.remove(id);
             self.catalog.remove_audio(id);
         }
-    }
-
-    /// Apply a store garbage collection: drop deleted audio and groups, re-read demoted groups.
-    pub fn apply_gc(&mut self, store: &Store, report: &GcReport) -> Result<()> {
-        self.remove_audio(&report.audio_ids);
-        for &id in &report.group_ids {
-            self.catalog.remove_group(id);
-        }
-        self.refresh_groups(store, &report.demoted_group_ids)
     }
 
     // ---- queries ------------------------------------------------------------------------------------------------
@@ -464,8 +563,15 @@ impl SearchIndex {
             .filter(|g| self.group_passes(g, opts))
             .filter_map(|g| self.best_member(g, &scores, opts, &terms))
             .collect();
-        candidates.sort_by(|a, b| by_score(&a.score, &b.score).then(a.group.cmp(&b.group)));
-        candidates.truncate(opts.top_k);
+        let order =
+            |a: &Candidate, b: &Candidate| by_score(&a.score, &b.score).then(a.group.cmp(&b.group));
+        if opts.top_k == 0 {
+            candidates.clear();
+        } else if candidates.len() > opts.top_k {
+            candidates.select_nth_unstable_by(opts.top_k - 1, order);
+            candidates.truncate(opts.top_k);
+        }
+        candidates.sort_unstable_by(order);
         let scale = MatchScale::from_cosines(candidates.iter().map(|c| c.score.max));
         let rows = candidates
             .iter()
@@ -540,7 +646,8 @@ impl SearchIndex {
 
     /// Every stored window of `audio` (the playing track) scored against `query`, in window order, with `s` on the
     /// result set's `scale` (clamped to [0, 1]). `None` when the audio has no vectors (e.g. a song version). With no
-    /// scale (empty result set) the audio's own window range is used.
+    /// scale (empty result set) or a flat one (a single result, or all tied) the audio's own window range is used,
+    /// so the strip still shows where in the track it matches best.
     pub fn window_scores(
         &self,
         audio: AudioId,
@@ -551,7 +658,9 @@ impl SearchIndex {
         let mut cosines = vec![0.0f32; span.len];
         self.matrix
             .score_range(query.as_slice(), span.first, &mut cosines);
-        let scale = scale.or_else(|| MatchScale::from_cosines(cosines.iter().copied()))?;
+        let scale = scale
+            .filter(|s| !s.is_flat())
+            .or_else(|| MatchScale::from_cosines(cosines.iter().copied()))?;
         let duration = self.catalog.audio.get(&audio).and_then(|m| m.duration_sec);
         Some(
             cosines

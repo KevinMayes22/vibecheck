@@ -2,9 +2,10 @@
 //!
 //! A query file lists text queries with the rows that should come back. Rows are identified by **pack + song /
 //! take-group name** (not by file), so the same expectation holds for a zip and its extracted copy. Matching ignores
-//! case and punctuation; the pack, when given, only has to be contained in the row's pack. Metrics are recall@k (a
-//! query is a hit when any `expect` or `also` row is within the first `k` rows) and MRR (reciprocal rank of the first
-//! such row, 0 when none is returned), computed over all queries and per [`TrackKind`].
+//! case and punctuation; the pack, when given, only has to appear as whole words in the row's pack ("Jazz Vol2" is in
+//! "Ovani Jazz Vol2 Pack", not in "Jazz Vol20"). Metrics are recall@k (a query is a hit when any `expect` or `also` row
+//! is within the first `k` rows), MRR@k (reciprocal rank of the first such row, 0 beyond `k`) and MRR over every
+//! searched row, computed over all queries and per [`TrackKind`].
 //!
 //! ```toml
 //! library = "E:/Ovani Music"          # optional; relative to this file; `--library` overrides
@@ -49,7 +50,8 @@ pub enum EvalError {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Expected {
-    /// Vendor pack; when set it must be contained in the row's pack (case / punctuation ignored).
+    /// Vendor pack; when set its words must appear, in order and adjacent, in the row's pack (case / punctuation
+    /// ignored; letters and digits are separate words, so `Vol2` = `Vol. 2`).
     #[serde(default)]
     pub pack: Option<String>,
     /// Song or take-group name (case / punctuation ignored, otherwise exact).
@@ -64,14 +66,36 @@ fn norm(s: &str) -> String {
         .collect()
 }
 
+/// Lower-cased words: runs of letters or of digits (`"Vol. 20"` and `"Vol20"` both give `vol`, `20`).
+fn words(s: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut prev_digit = None;
+    for c in s.chars() {
+        if !c.is_alphanumeric() {
+            prev_digit = None;
+            continue;
+        }
+        let digit = c.is_numeric();
+        match out.last_mut() {
+            Some(w) if prev_digit == Some(digit) => w.extend(c.to_lowercase()),
+            _ => out.push(c.to_lowercase().collect()),
+        }
+        prev_digit = Some(digit);
+    }
+    out
+}
+
 impl Expected {
     /// Whether a result row (`pack`, `name`) is this expectation.
     pub fn matches(&self, pack: &str, name: &str) -> bool {
         norm(name) == norm(&self.name)
-            && self
-                .pack
-                .as_deref()
-                .is_none_or(|p| norm(pack).contains(&norm(p)))
+            && self.pack.as_deref().is_none_or(|p| {
+                let want = words(p);
+                want.is_empty()
+                    || words(pack)
+                        .windows(want.len())
+                        .any(|w| w == want.as_slice())
+            })
     }
 }
 
@@ -209,8 +233,10 @@ pub struct Metrics {
     pub hits: usize,
     /// `hits / queries` (0 for no queries).
     pub recall: f64,
-    /// Mean reciprocal rank (0 for a query without a hit).
+    /// Mean reciprocal rank over every searched row (0 for a query whose rows were not returned).
     pub mrr: f64,
+    /// Mean reciprocal rank counting only hits within the first `k` rows.
+    pub mrr_at_k: f64,
 }
 
 impl Metrics {
@@ -218,7 +244,15 @@ impl Metrics {
     pub fn from_ranks(ranks: &[Option<usize>], k: usize) -> Self {
         let queries = ranks.len();
         let hits = ranks.iter().flatten().filter(|&&r| r <= k).count();
-        let rr: f64 = ranks.iter().flatten().map(|&r| 1.0 / r as f64).sum();
+        // A fold from +0.0: an empty `f64` sum is -0.0, which prints as "-0.000".
+        let rr_sum = |at_most: usize| {
+            ranks
+                .iter()
+                .flatten()
+                .filter(|&&r| r <= at_most)
+                .fold(0.0, |acc, &r| acc + 1.0 / r as f64)
+        };
+        let (rr, rr_k) = (rr_sum(usize::MAX), rr_sum(k));
         let div = |v: f64| {
             if queries == 0 {
                 0.0
@@ -231,6 +265,7 @@ impl Metrics {
             hits,
             recall: div(hits as f64),
             mrr: div(rr),
+            mrr_at_k: div(rr_k),
         }
     }
 }
@@ -280,6 +315,12 @@ expect = [{ name = "Old Lion Roar" }]
         assert!(q.expect[0].matches("Ovani Jazz Vol2 Pack", "rainy-day"));
         assert!(!q.expect[0].matches("Lo-Fi", "Rainy Day"));
         assert!(!q.expect[0].matches("Jazz Vol2", "Rainy"));
+        assert!(q.expect[0].matches("Jazz Vol. 2 Pack", "Rainy Day"));
+        assert!(!q.expect[0].matches("Jazz Vol20", "Rainy Day"));
+        assert!(!q.expect[0].matches("Jazz Vol. 20", "Rainy Day"));
+        assert!(q.expect[0].matches("Acid Jazz Vol2", "Rainy Day"));
+        assert!(!q.expect[0].matches("Jazzy Vol2", "Rainy Day"));
+        assert!(!q.expect[0].matches("Vol2 Jazz", "Rainy Day"));
         let rows = [("x", "a"), ("y", "In a mood"), ("Jazz Vol2", "Rainy Day")];
         assert_eq!(q.rank_in(rows), Some(2));
         assert_eq!(q.rank_in([("x", "a")]), None);
@@ -305,7 +346,10 @@ expect = [{ name = "Old Lion Roar" }]
         assert_eq!(m.hits, 2);
         assert!((m.recall - 0.5).abs() < 1e-9);
         assert!((m.mrr - (1.0 + 0.25 + 1.0 / 12.0) / 4.0).abs() < 1e-9);
+        assert!((m.mrr_at_k - (1.0 + 0.25) / 4.0).abs() < 1e-9);
         assert_eq!(Metrics::from_ranks(&[], 10).recall, 0.0);
+        let none = Metrics::from_ranks(&[None, Some(20)], 10);
+        assert!(none.mrr_at_k.is_sign_positive() && none.mrr_at_k == 0.0);
     }
 
     #[test]

@@ -11,8 +11,8 @@ use vc_core::store::TrackKind;
 use crate::cli::EvalArgs;
 use crate::commands::online_roots;
 use crate::env::{
-    ModelRef, Result, ScanSetup, check_windowing, ensure_root, fail, open_store, preference,
-    resolve_model, scan_roots, window_config,
+    ModelRef, Result, ScanSetup, check_db_outside, check_windowing, ensure_root, fail, open_store,
+    preference, resolve_model, scan_roots, window_config,
 };
 use crate::table;
 
@@ -73,6 +73,9 @@ pub fn run(args: &EvalArgs, db_arg: &Option<PathBuf>, models_dir: &Path) -> Resu
         let db = db_arg
             .clone()
             .unwrap_or_else(|| db_dir.join(format!("eval-{key}.db")));
+        if let Some(folder) = &library {
+            check_db_outside(&db, folder)?;
+        }
         let store = open_store(&db)?;
         check_windowing(&store, windows)?;
         if !args.no_scan {
@@ -81,6 +84,9 @@ pub fn run(args: &EvalArgs, db_arg: &Option<PathBuf>, models_dir: &Path) -> Resu
                     "no library: set `library` in the query file or pass --library (or use --no-scan)",
                 );
             };
+            for r in store.list_roots()? {
+                check_db_outside(&db, Path::new(&r.display_path))?;
+            }
             let root = ensure_root(&store, folder)?;
             for model in &models {
                 scan_roots(
@@ -231,12 +237,12 @@ fn report(args: &EvalArgs, file: &QueryFile, templates: &[TemplateSet], columns:
         .iter()
         .filter(|q| q.kind == TrackKind::Music)
         .count();
+    let k = args.k;
     println!(
-        "\n{} queries ({} music, {} sfx); recall@{} and MRR over the first {} rows; searching {}",
+        "\n{} queries ({} music, {} sfx); recall@{k}, MRR@{k} and MRR over the first {} rows; searching {}",
         file.queries.len(),
         music,
         file.queries.len() - music,
-        args.k,
         args.depth.max(args.k),
         if args.kind_filter {
             "the query's own kind"
@@ -266,6 +272,7 @@ fn report(args: &EvalArgs, file: &QueryFile, templates: &[TemplateSet], columns:
     let mut header = vec!["configuration".to_owned()];
     for name in ["music", "sfx", "all"] {
         header.push(format!("{name} R@{}", args.k));
+        header.push(format!("{name} MRR@{}", args.k));
         header.push(format!("{name} MRR"));
     }
     let rows: Vec<Vec<String>> = columns
@@ -283,6 +290,7 @@ fn report(args: &EvalArgs, file: &QueryFile, templates: &[TemplateSet], columns:
                     .collect();
                 let m = Metrics::from_ranks(&ranks, args.k);
                 row.push(format!("{}/{} {:.0}%", m.hits, m.queries, m.recall * 100.0));
+                row.push(format!("{:.3}", m.mrr_at_k));
                 row.push(format!("{:.3}", m.mrr));
             }
             row

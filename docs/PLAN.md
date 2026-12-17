@@ -67,7 +67,9 @@ tools/ (Python, offline only, never shipped: ONNX export, golden parity fixtures
 - Candidates: `clap-htsat-unfused` and `laion/larger_clap_general` (512-dim projection, no fusion; licence to be confirmed Apache-2.0 in VC-03).
   `laion/larger_clap_music` was the original pick but is broken upstream (collapsed embeddings, VC-03 2026-12-16); the owner
   chose `larger_clap_general` instead (it also covers SFX/VO).
-- **The M1 eval (VC-11) decides.**
+- **Decided (VC-11, 2026-12-17): ship `Xenova/clap-htsat-unfused`.** larger_clap_general tied on recall (9/20) and led only on
+  MRR; not a clear win, so no `vibecheck-models` repo is needed. See `docs/EVAL.md`.
+- The M1 eval (VC-11) decided as follows.
   - Default: ship **`Xenova/clap-htsat-unfused`** ONNX as published (public HF, `audio_model.onnx` + `text_model.onnx`,
     `tokenizer.json`, `preprocessor_config.json`), downloaded directly from HF.
   - If `larger_clap_general` clearly wins: we export it ourselves (VC-03) and host the ONNX on **GitHub Releases of a separate
@@ -96,8 +98,8 @@ tools/ (Python, offline only, never shipped: ONNX export, golden parity fixtures
   10–15 s whole clip) happens in the model layer (VC-04).
 - **Store every window vector** as float16 with its start time. Track score = **max over windows**, mean as tie-breaker.
   Player seeks to the best window's start.
-- Query wrapped in a caption template by default (tuned in VC-11, e.g. `This is a piece of music that sounds like: {query}`);
-  "exact query" toggle in settings.
+- **The query is sent as typed (raw) by default** (owner decision after VC-11: the caption template was the worst setting,
+  3/20 vs 9/20, and caused hub tracks). A caption template is an **opt-in** setting ("Caption template", off by default).
 - Displayed **Vibe Match %** = min-max scaled across the current result set; raw cosine in a tooltip.
 - **Roots and volumes:** each root stores `volume_id` (GUID/serial) + label + path relative to the volume. A drive
   changing letter is found automatically. Unchanged check for on-disk files (loose audio or zips): `(size, mtime)`.
@@ -125,8 +127,9 @@ tools/ (Python, offline only, never shipped: ONNX export, golden parity fixtures
   entries), or for loose files the nearest ancestor folder named like a pack (`… Pack`, `… Pack Vol. N`); otherwise the
   parent of the song folder (or the file's folder). Category sub-folders (`Loops`, `Non Loops`, `Birds General`) are
   never the pack. Vendor timestamp suffixes like `-1705714678028` are stripped. Shown as **Pack › Song**, filterable.
-- **Kind:** Music / SFX. Music if duration ≥ 30 s, SFX if **any folder or zip above the file** contains `SFX`,
-  `Sound FX` or `VO` (name rule wins); per-pack override in the UI. Results toggle **All / Music / SFX**, default All.
+- **Kind:** Music / SFX. SFX if **any folder or zip above the file** contains `SFX`, `Sound FX` or `VO`; otherwise Music if
+  any of them contains `Music` (so short stingers/logos in music packs stay Music; owner decision after VC-11); otherwise
+  Music if duration ≥ 30 s. Name rules win over duration; per-pack override in the UI. Results toggle **All / Music / SFX**, default All.
 - **Roots:** adding a child of an existing root is rejected ("already covered by E:\Music"); adding a parent absorbs the
   existing root(s) and keeps their embeddings.
 - **Pruning:** locations are pruned only when the volume is online and the root exists. If the root has vanished on an
@@ -207,3 +210,4 @@ Tickets live in `backlog/`. Each ticket names the **agent model and effort** tha
 - 2026-12-16: VC-03 found `laion/larger_clap_music` broken upstream; owner chose `laion/larger_clap_general` as the second candidate.
 - 2026-12-16: windowing tail rule settled (end-aligned final window if remainder ≥ 5 s); see §4.
 - 2026-12-16: pack = vendor pack (zip or nearest '… Pack' folder), kind SFX from any ancestor name (owner, after VC-25).
+- 2026-12-17: VC-11 eval → owner chose Xenova unfused, raw query by default (template opt-in), 'Music' in a pack/folder name ⇒ Music; 10 s stride / cap 24 kept.

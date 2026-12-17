@@ -58,6 +58,27 @@ pub fn models_root(arg: Option<&Path>) -> Result<PathBuf> {
     }
 }
 
+/// Refuses a database path inside a folder that is read (a library root): the library is read-only, and a scan would
+/// index its own files. Call it before [`open_store`], which creates the file and its folders. The database's
+/// folder may not exist yet, so its nearest existing ancestor is compared; an unreadable `folder` is not refused.
+pub fn check_db_outside(db: &Path, folder: &Path) -> Result {
+    let Ok(folder) = std::fs::canonicalize(folder) else {
+        return Ok(());
+    };
+    let db = std::path::absolute(db)?;
+    let Some(existing) = db.ancestors().skip(1).find(|p| p.exists()) else {
+        return Ok(());
+    };
+    if std::fs::canonicalize(existing)?.starts_with(&folder) {
+        return fail(format!(
+            "the database {} must not live inside the library folder {} (the library is read-only)",
+            db.display(),
+            folder.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Opens (creating) the database at `path` and says so on stderr.
 pub fn open_store(path: &Path) -> Result<Store> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -256,4 +277,23 @@ fn print_report(r: &ScanReport) {
         p.errors,
         p.device.as_deref().unwrap_or("-")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn db_inside_the_library_is_refused_even_before_its_folder_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("lib");
+        std::fs::create_dir_all(lib.join("Pack")).unwrap();
+        assert!(check_db_outside(&lib.join("x.db"), &lib).is_err());
+        assert!(check_db_outside(&lib.join("new").join("deeper").join("x.db"), &lib).is_err());
+        assert!(check_db_outside(&lib.join("Pack").join("x.db"), &lib).is_err());
+        assert!(!lib.join("new").exists(), "the check creates nothing");
+        assert!(check_db_outside(&tmp.path().join("eval").join("x.db"), &lib).is_ok());
+        assert!(check_db_outside(&tmp.path().join("lib2.db"), &lib).is_ok());
+        assert!(check_db_outside(&lib.join("x.db"), &tmp.path().join("missing")).is_ok());
+    }
 }

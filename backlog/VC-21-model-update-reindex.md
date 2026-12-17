@@ -25,3 +25,4 @@ Move a library to a new model revision without ever mixing vectors or losing sea
 
 ## Log
 - 2026-12-16 created.
+- 2026-12-17 coordinator (VC-12 review): ModelManager has no API to delete an old model dir — add one behind the per-model Busy guard; a new revision = new manifest entry with a new dir/id.

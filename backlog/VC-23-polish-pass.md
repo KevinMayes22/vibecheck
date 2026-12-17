@@ -33,3 +33,10 @@ Make it feel finished.
 - 2026-12-17 coordinator (VC-22 review follow-ups): `directml_dll_present` should accept only the DLL next to the exe; add MIT licence text for the 5 crates missing it in THIRD-PARTY-NOTICES; state the symphonia source explicitly in notices. Installer tests must use a temp profile (a pre-fix silent install once landed in the owner's real data dir).
 - 2026-12-17 coordinator (found by VC-24 builder): the uninstaller's "Delete app data" checkbox removes `%APPDATA%\uk.co.kmayes.vibecheck` and `%LOCALAPPDATA%\uk.co.kmayes.vibecheck` (`$BUNDLEID`) but not `%LOCALAPPDATA%\VibeCheck` / `%APPDATA%\VibeCheck` (library, models, logs, settings). Fix in `src-tauri/windows/installer.nsi` and update docs/USER-GUIDE.md's known-issue note.
 - 2026-12-17 coordinator (VC-24 review): `open_logs_folder` exists in bindings but no screen calls it — add an "Open logs folder" button in Settings, then update docs/USER-GUIDE.md (Settings list + "Logs" section).
+- 2026-12-17 coordinator (VC-20 review follow-ups):
+  1. `src-tauri/src/core/update.rs:86-90` `resume_index_work` calls `queue.enqueue` directly — route through `self.enqueue_scan(*r)` so the removal guard applies (a root being removed/merged can otherwise be queued and fail on FKs).
+  2. `library.rs:98` on `RootOnline`, `resume_index_work` queues immediately, bypassing the 5 s settle, 120 s cooldown and the `auto_rescan` toggle (hits every root of an upgraded pre-v5 library until its first completed scan; owner manual-test step 5 can fail). Gate it through `RescanGate`/the setting.
+  3. `decode_failures` has no decoder version — clear it when the decoder version in `meta` changes (e.g. when a new format is added).
+  4. Broken loose files are re-decoded every rescan (now more frequent with auto-rescan); consider skipping via `decode_failures` too.
+  5. `root_add` (`library.rs:218-226`) dequeues absorbed roots before knowing the add succeeds; harmless, tidy if cheap.
+  Nits: `let _ = group;` no-op in `a_decode_failure_is_remembered_…`; one >120-char comment in `schema_v6.sql`.

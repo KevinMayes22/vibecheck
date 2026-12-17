@@ -1,7 +1,7 @@
 ---
 id: VC-20
 title: Drive reconnect + startup auto-rescan, setting toggle
-status: review
+status: done
 milestone: M4
 model: claude-sonnet-5-5
 effort: medium
@@ -33,3 +33,4 @@ The library stays fresh without the user thinking about it.
 - 2026-12-17 builder (VC-20) tests: vc-core 345 passed (4 ignored), vibecheck 55, vitest 96, other crates unchanged; fmt, clippy -D warnings, pnpm build clean. Models not touched (no VC_REQUIRE_MODELS run; scan tests use the fake embedder).
 - 2026-12-17 builder (VC-20) owner manual test (USB unplug/replug, cannot be done by the agent): with a model installed and a USB library root added, run `pnpm tauri dev`. 1) Wait for the startup scan to finish. 2) Unplug the drive: within ~10 s the sidebar root shows offline, search results from it grey out. 3) Replug: it flips to online, and about 5 s later a scan of that root appears in the queue (once). 4) Unplug/replug quickly 4-5 times: still at most one scan, and none within 2 minutes of the last. 5) Turn off Settings > Library toggle, unplug/replug: no scan appears; restart the app: no startup scan. 6) Rename the root folder on the drive while connected: a "folder missing" question appears without a scan; Remove on that root asks the same question path.
 - 2026-12-17 builder (VC-20) merged main (VC-21 + VC-22): VC-21 owns schema v5 (`root_index`), so this ticket's migration is now `schema_v6.sql` (decode_failures + roots AUTOINCREMENT rebuild; root_index references roots by name so it survives the rebuild, covered by the v5->v6 test). Conflicts: store/schema_v5.sql (took main), store/tests.rs, src-tauri core/scan.rs. VC-21 `check_scan_model` replaces my `preload_audio_encoder` (flag removed); the VC-20 rescan tests install a fake model (`env_scannable`). Gates: fmt, clippy -D warnings, cargo test --workspace (vc-core 362, vibecheck 74), vitest 104, pnpm build, tauri debug build all clean. bindings.ts merged cleanly and bindings_are_up_to_date passes (no regeneration needed).
+- 2026-12-17 coordinator: Opus review (high) verdict merge; migration v6 tested on a 139 MB synthetic v5 library (identical tables, clean rollback). Merged. Follow-ups logged on VC-23.

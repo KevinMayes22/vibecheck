@@ -1,7 +1,7 @@
 ---
 id: VC-11
 title: Eval on owner's library; model + template decision; docs/EVAL.md
-status: review
+status: done
 milestone: M1
 model: claude-opus-5-5
 effort: medium
@@ -40,3 +40,4 @@ Choose the shipped model, query template and windowing with evidence.
 - 2026-12-17 builder: docs/EVAL.md. Recommendation: ship **Xenova unfused**, **raw query by default** (the PLAN §4 music template is the worst setting for unfused: 3/20 vs 9/20; it puts Abstract Experimental Track #1 in 10/20 top-10s), keep **10 s / 24** windowing. larger_clap_general + "This is a sound of {query}" ties on recall (9/20) and leads on MRR@10 (0.227 vs 0.166) with disjoint hits: not a clear win by the decision rule — owner decides. Kind: 28 short music rows in 13 music packs are SFX (recommend pack-kind fallback). Found a VC-09 pipeline bug: a duplicate's pack/kind depends on scan order (3 long tracks SFX in the s5 DB). PLAN §10 left to the coordinator.
 - 2026-12-17 builder: note — while this ticket ran, another session wrote a different docs/EVAL.md and Log lines into this worktree (hub counts "20/20" not supported by the saved outputs); replaced with the version above, keeping its accurate additions (kind-filter table, s5 989-vs-992 observation).
 - 2026-12-17 builder: gates: fmt ok; clippy -D warnings ok; `VC_REQUIRE_MODELS=1 cargo test --workspace`: vc-cli 2 + cli 3, vc-core lib 337 (4 ignored), audio 19, model_parity 15, model_gpu 0 (3 ignored), search_fixtures 1 (1 ignored), vibecheck_lib 37; pnpm build ok; pnpm test 76 passed.
+- 2026-12-17 coordinator: owner decisions recorded in PLAN §3/§4/§10 — ship Xenova unfused; raw query by default, caption template opt-in; 'Music' in any ancestor name ⇒ Music; keep s10/c24. Merged (EVAL.md + CLI fixes; coordinator-checked, no separate review: research doc + review-fix code). Implementation of the decisions: branch agent/vc-11-decisions. Open (not blocking): confirm the 6 always-missed queries by listening; explain 989 vs 992 Music rows between 5 s and 10 s DBs.

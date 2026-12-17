@@ -1,5 +1,8 @@
 import { useEffect } from "react";
 import { Toaster } from "./components/Toaster";
+import { LibraryPrompts } from "./library/Prompts";
+import { ScanErrorsDrawer } from "./library/ScanErrorsDrawer";
+import { useLibraryStore } from "./library-store";
 import { useAppStore } from "./store";
 import { Settings } from "./screens/Settings";
 import { Setup } from "./screens/Setup";
@@ -9,17 +12,22 @@ import { Workspace } from "./screens/Shell";
 export function App() {
   const view = useAppStore((s) => s.view);
   const connect = useAppStore((s) => s.connect);
+  const connectLibrary = useLibraryStore((s) => s.connect);
 
   useEffect(() => {
     const done = connect();
+    const libraryDone = connectLibrary();
     return () => {
       void done.then((unlisten) => unlisten());
+      void libraryDone.then((unlisten) => unlisten());
     };
-  }, [connect]);
+  }, [connect, connectLibrary]);
 
   return (
     <>
       {screen(view)}
+      <ScanErrorsDrawer />
+      <LibraryPrompts />
       <Toaster />
     </>
   );

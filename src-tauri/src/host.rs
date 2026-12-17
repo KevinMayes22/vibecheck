@@ -54,6 +54,9 @@ impl<R: Runtime> Host for TauriHost<R> {
             AppEvent::RootUnconfirmed(e) => log_emit("root_unconfirmed", e.emit(app)),
             AppEvent::LibraryChanged(e) => log_emit("library_changed", e.emit(app)),
             AppEvent::PreparePack(e) => log_emit("prepare_pack", e.emit(app)),
+            AppEvent::ScanQueue(e) => log_emit("scan_queue", e.emit(app)),
+            AppEvent::ScanProgress(e) => log_emit("scan_progress", e.emit(app)),
+            AppEvent::ScanFinished(e) => log_emit("scan_finished", e.emit(app)),
         }
     }
 

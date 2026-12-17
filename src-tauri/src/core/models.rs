@@ -215,6 +215,8 @@ impl Core {
             }
         }
         if old.device != new.device {
+            // The scan encoder is rebuilt on the new device by the next batch.
+            self.drop_audio_encoder();
             self.reload_encoder_async();
         }
         Ok(new)

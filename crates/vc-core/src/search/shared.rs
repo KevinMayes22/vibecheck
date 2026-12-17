@@ -12,7 +12,7 @@
 
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use super::{Result, SearchIndex};
+use super::{CatalogDelta, Result, SearchIndex};
 use crate::audio::WindowConfig;
 use crate::store::{AudioId, GcReport, GroupId, Store, WindowEmbedding};
 
@@ -21,6 +21,9 @@ use crate::store::{AudioId, GcReport, GroupId, Store, WindowEmbedding};
 pub struct SharedIndex {
     updater: Mutex<()>,
     index: RwLock<SearchIndex>,
+    /// The first error of an update since the last [`SharedIndex::take_failure`]: the in-memory index may be behind
+    /// the store (the store is right), so the owner should schedule a full reload.
+    failure: Mutex<Option<String>>,
 }
 
 impl SharedIndex {
@@ -29,7 +32,37 @@ impl SharedIndex {
         Self {
             updater: Mutex::new(()),
             index: RwLock::new(index),
+            failure: Mutex::new(None),
         }
+    }
+
+    /// Remembers a failed update (see the `failure` field) and passes the result on.
+    fn track<T>(&self, result: Result<T>) -> Result<T> {
+        if let Err(e) = &result {
+            self.failure
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_or_insert_with(|| e.to_string());
+        }
+        result
+    }
+
+    /// Reads a delta under the read lock, then applies it under the write lock (the caller holds the updater).
+    fn apply_read(
+        &self,
+        read_delta: impl FnOnce(&SearchIndex) -> Result<CatalogDelta>,
+    ) -> Result<()> {
+        let delta = read_delta(&self.read())?;
+        self.write().apply_delta(delta)
+    }
+
+    /// The first failed update since the last call, if any. When it returns `Some`, the in-memory index may be
+    /// behind the committed store: call [`SharedIndex::reload`].
+    pub fn take_failure(&self) -> Option<String> {
+        self.failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
     }
 
     /// Read access for searching. Keep the guard short; never update while holding it.
@@ -78,6 +111,16 @@ impl SharedIndex {
         audio: &[AudioId],
     ) -> Result<()> {
         let _updater = self.lock_updater();
+        self.track(self.commit_tracks_locked(store, model_id, vectors, audio))
+    }
+
+    fn commit_tracks_locked(
+        &self,
+        store: &Store,
+        model_id: &str,
+        vectors: &[(AudioId, &[WindowEmbedding])],
+        audio: &[AudioId],
+    ) -> Result<()> {
         let mut refused = None;
         {
             let mut index = self.write();
@@ -97,21 +140,18 @@ impl SharedIndex {
     /// After a store call returned a [`GcReport`] (prune, removal, `gc_orphans`), even one that deleted nothing.
     pub fn commit_gc(&self, store: &Store, report: &GcReport) -> Result<()> {
         let _updater = self.lock_updater();
-        let delta = self.read().gc_delta(store, report)?;
-        self.write().apply_delta(delta)
+        self.track(self.apply_read(|ix| ix.gc_delta(store, report)))
     }
 
     /// After groups changed without new audio.
     pub fn commit_groups(&self, store: &Store, groups: &[GroupId]) -> Result<()> {
         let _updater = self.lock_updater();
-        let delta = self.read().groups_delta(store, groups)?;
-        self.write().apply_delta(delta)
+        self.track(self.apply_read(|ix| ix.groups_delta(store, groups)))
     }
 
     /// After a pack override change or a root being added / absorbed: re-reads the whole catalog (vectors kept).
     pub fn reload_catalog(&self, store: &Store) -> Result<()> {
         let _updater = self.lock_updater();
-        let delta = self.read().reload_delta(store)?;
-        self.write().apply_delta(delta)
+        self.track(self.apply_read(|ix| ix.reload_delta(store)))
     }
 }

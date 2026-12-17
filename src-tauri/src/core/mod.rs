@@ -5,7 +5,8 @@
 //! thin async wrappers that call a `Core` method on a blocking thread.
 //!
 //! # Locks
-//! `store` (main connection) is taken before `index`; neither is held while waiting on the other's I/O. Anything that
+//! `store` (main connection) is taken before the index updater (see `vc_core::search::SharedIndex`); every index
+//! update goes through the `SharedIndex` methods, which serialize themselves. Anything that
 //! can block for long (network shares, model loading, index loading, hashing) uses its own side connection
 //! ([`Core::side_store`]) or no store at all, so a slow share cannot stall the commands.
 
@@ -13,19 +14,23 @@ mod engine;
 mod library;
 mod models;
 mod playback;
+mod scan;
 #[cfg(test)]
 mod tests;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use vc_core::archive::ExtractCache;
+use vc_core::audio::WindowConfig;
 use vc_core::model::TextEncoder;
 use vc_core::models::{CancelToken, ModelManager, TokenStore};
-use vc_core::search::{MatchScale, QueryVector, SearchIndex};
+use vc_core::scan::{ClapAudioEmbedder, ScanQueue};
+use vc_core::search::{MatchScale, QueryVector, SearchIndex, SharedIndex};
 use vc_core::store::{RootId, Store};
 use vc_core::volumes::{RootState, RootStatus, RootWatcher, VolumeProvider};
 
@@ -114,8 +119,8 @@ pub struct Core {
     pub(crate) paths: AppPaths,
     pub(crate) host: Arc<dyn Host>,
     pub(crate) settings: Mutex<Settings>,
-    /// Lock order: `store`, then `index`. Never take `store` while holding the `index` write guard; use
-    /// [`Core::side_store`] there instead.
+    /// Lock order: `store`, then the index updater (inside [`SharedIndex`]). Never call an index update method
+    /// while holding a guard from `index.read()`.
     pub(crate) store: Mutex<Store>,
     pub(crate) models: ModelManager,
     /// Manifest id of the model the app searches with.
@@ -126,10 +131,15 @@ pub struct Core {
     pub(crate) extract: Arc<ExtractCache>,
     pub(crate) engine: Mutex<Engine>,
     pub(crate) engine_state: Mutex<EngineStateDto>,
-    /// `None` until the index is loaded.
-    pub(crate) index: RwLock<Option<SearchIndex>>,
-    /// Bumped by every change to the library catalog; a background index load that raced with one re-reads it.
-    pub(crate) catalog_version: AtomicU64,
+    /// The search index: empty until [`Core::load_index`] has run (`index_loaded`), shared with the scan queue.
+    pub(crate) index: Arc<SharedIndex>,
+    /// Whether `index` holds the library (searches before that report `EngineLoading`).
+    pub(crate) index_loaded: AtomicBool,
+    /// The audio encoder of scans, loaded when the first scan is requested (never at startup); shared with the
+    /// queue's embedder. Dropped when the device changes.
+    pub(crate) audio: Arc<Mutex<Option<ClapAudioEmbedder>>>,
+    /// The scan queue (one worker thread; see `scan.rs`). Set once by [`Core::new`].
+    pub(crate) scan: OnceLock<ScanQueue>,
     /// Serialises engine loads (startup, after a download, after a device change).
     pub(crate) load_lock: Mutex<()>,
     pub(crate) roots: RwLock<RootsCache>,
@@ -161,7 +171,12 @@ impl Core {
                 .map_err(|e| AppError::other(format!("cannot open the extract cache: {e}")))?,
         );
         let initial = initial_engine_state(&models, &model_id);
-        Ok(Arc::new(Self {
+        let audio = Arc::new(Mutex::new(None));
+        let index = Arc::new(SharedIndex::new(SearchIndex::empty(
+            &model_id,
+            WindowConfig::default(),
+        )));
+        let core = Arc::new(Self {
             paths: cfg.paths,
             host: cfg.host,
             settings: Mutex::new(settings),
@@ -173,8 +188,10 @@ impl Core {
             extract,
             engine: Mutex::new(Engine::default()),
             engine_state: Mutex::new(initial),
-            index: RwLock::new(None),
-            catalog_version: AtomicU64::new(0),
+            index,
+            index_loaded: AtomicBool::new(false),
+            audio,
+            scan: OnceLock::new(),
             load_lock: Mutex::new(()),
             roots: RwLock::new(RootsCache::default()),
             allowed_dirs: Mutex::new(HashSet::new()),
@@ -183,7 +200,9 @@ impl Core {
             next_search_id: AtomicU32::new(1),
             recent: Mutex::new(VecDeque::new()),
             watcher: Mutex::new(None),
-        }))
+        });
+        core.start_scan_queue();
+        Ok(core)
     }
 
     /// Starts the background work: the asset scope for the extract cache, the roots and the volume watcher (VC-07
@@ -200,11 +219,6 @@ impl Core {
     /// the main connection stays free.
     pub(crate) fn side_store(&self) -> Result<Store, AppError> {
         Ok(Store::open(&self.paths.database())?)
-    }
-
-    /// Records that the catalog (roots, groups, overrides) changed, so a racing index load re-reads it.
-    pub(crate) fn catalog_changed(&self) {
-        self.catalog_version.fetch_add(1, Ordering::SeqCst);
     }
 
     pub(crate) fn emit(&self, event: AppEvent) {

@@ -1,5 +1,7 @@
 import type { ReactNode } from "react";
 import { ChevronRight, CircleAlert, LoaderCircle, Search, Settings as SettingsIcon } from "lucide-react";
+import { LibraryRail, LibrarySection } from "../library/LibrarySection";
+import { ScanPanel } from "../library/ScanPanel";
 import { SearchPane } from "../search/SearchPane";
 import { Wordmark } from "../components/Wordmark";
 import { formatApproxMb, percent } from "../format";
@@ -41,7 +43,10 @@ export function Shell({ current, children }: { current: View; children: ReactNod
         <nav aria-label="Main" className="grid gap-0.5 p-2">
           <NavItem view="workspace" current={current} icon={<Search aria-hidden size={16} strokeWidth={1.75} />} label="Search" />
         </nav>
-        <nav aria-label="Settings" className="mt-auto grid border-t border-rule p-2">
+        <LibrarySection />
+        <ScanPanel />
+        <LibraryRail />
+        <nav aria-label="Settings" className="grid border-t border-rule p-2">
           <NavItem view="settings" current={current} icon={<SettingsIcon aria-hidden size={16} strokeWidth={1.75} />} label="Settings" />
         </nav>
       </aside>
@@ -108,7 +113,7 @@ export function ModelBanner() {
   );
 }
 
-/** The workspace: the banner and the search pane (VC-17). VC-16 fills the sidebar in `Shell`. */
+/** The workspace: the banner and the search pane (VC-17); the library sidebar lives in `Shell` (VC-16). */
 export function Workspace() {
   return (
     <Shell current="workspace">

@@ -53,6 +53,21 @@ export const commands = {
 	packKindOverride: (pack: string, kind: TrackKindDto | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("pack_kind_override", { pack, kind }, options),
 	/** The per-file scan errors recorded for a root. */
 	scanErrorsList: (rootId: number, options?: InvokeOptions) => __TAURI_INVOKE<ScanErrorDto[]>("scan_errors_list", { rootId }, options),
+	/** Queues a scan of one root (the Re-scan button). Needs the search model: `no_model` otherwise. */
+	scanRoot: (rootId: number, options?: InvokeOptions) => __TAURI_INVOKE<EnqueuedDto>("scan_root", { rootId }, options),
+	/** Queues a scan of every root whose drive is connected. Returns how many were queued. */
+	scanAll: (options?: InvokeOptions) => __TAURI_INVOKE<number>("scan_all", undefined, options),
+	/**
+	 * Cancels the scan of a root: removed from the queue, or the running scan stops after the file in flight (what it
+	 * saved stays). Returns whether anything was cancelled.
+	 */
+	scanCancel: (rootId: number, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("scan_cancel", { rootId }, options),
+	/** Empties the queue and cancels the running scan. */
+	scanCancelAll: (options?: InvokeOptions) => __TAURI_INVOKE<null>("scan_cancel_all", undefined, options),
+	/** The queue as it is now (after a UI reload; later changes arrive as `scan-queue` events). */
+	scanQueue: (options?: InvokeOptions) => __TAURI_INVOKE<ScanQueueDto>("scan_queue", undefined, options),
+	/** "Keep it": the user decided to keep a root whose folder is gone (nothing is deleted). */
+	rootKeepMissing: (rootId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("root_keep_missing", { rootId }, options),
 	/** Adds a row to the shortlist. */
 	star: (groupId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("star", { groupId }, options),
 	/** Removes a row from the shortlist. */
@@ -105,6 +120,9 @@ export const events = {
 	rootOffline: makeEvent<RootOffline, RootOffline>("root-offline"),
 	rootOnline: makeEvent<RootOnline, RootOnline>("root-online"),
 	rootUnconfirmed: makeEvent<RootUnconfirmed, RootUnconfirmed>("root-unconfirmed"),
+	scanFinished: makeEvent<ScanFinished, ScanFinished>("scan-finished"),
+	scanProgress: makeEvent<ScanProgress, ScanProgress>("scan-progress"),
+	scanQueue: makeEvent<ScanQueue, ScanQueue>("scan-queue"),
 };
 
 /** Built-in Tauri events */
@@ -284,6 +302,15 @@ export type EngineStateDto = {
 	indexed_windows: number,
 };
 
+/**  What `scan_root` did. */
+export type EnqueuedDto = 
+/**  Added to the queue. */
+"queued" | 
+/**  Already waiting. */
+"already_queued" | 
+/**  Being scanned right now. */
+"running";
+
 /**  What clearing or trimming the cache removed. */
 export type EvictReportDto = {
 	/**  Files removed. */
@@ -410,7 +437,7 @@ export type LibraryChange =
 "volume_rebound" | 
 /**  A pack's Music / SFX override changed. */
 "pack_override" | 
-/**  A scan changed the tracks (VC-13b). */
+/**  A scan finished (tracks were added, updated or removed; track counts and last-scanned times changed). */
 "scan";
 
 /**  Roots, tracks or groups changed: refresh lists (roots, packs, shortlist, current results). */
@@ -433,6 +460,25 @@ export type MatchScaleDto = {
 	min: number | null,
 	/**  Highest cosine. */
 	max: number | null,
+};
+
+/**  What a row member is to its group. */
+export type MemberRoleDto = 
+/**  The searched track of a song, or a single. */
+"main" | 
+/**  A less intense build of a song's Main (Intensity N, Version N). */
+"version" | 
+/**  A loop cut of a song's Main (Cut 30, Cut 60). */
+"loop_of_main" | 
+/**  One take of a take group. */
+"take";
+
+/**  A root whose folder vanished from a connected drive and awaits the user's decision. */
+export type MissingRootDto = {
+	/**  The root. */
+	root_id: number,
+	/**  Where the folder was expected. */
+	path: string,
 };
 
 /**  Progress of a model download, verification or import (at most about 10 per second, plus one per file). */
@@ -618,6 +664,8 @@ export type ResultRowDto = {
 	best_start_sec: number | null,
 	/**  On a connected drive (otherwise greyed out). */
 	online: boolean,
+	/**  The drive to name in "Connect {volume_label} to play", set when the row is not online. */
+	volume_label?: string | null,
 	/**  In the shortlist. */
 	starred: boolean,
 	/**  All members, in order (`members.len() - 1` = "+N versions"). */
@@ -633,7 +681,11 @@ root_id: number;
 /**  Roots that were merged. */
 absorbed: number[]; 
 /**  Its current path. */
-path: string } | 
+path: string; 
+/**  Whether a scan of it was queued. */
+scan_queued: boolean; 
+/**  Why no scan was queued (no model, drive not readable), when `scan_queued` is false. */
+scan_error?: string | null } | 
 /**  The same folder is already a root. */
 { kind: "already_added"; 
 /**  The existing root. */
@@ -658,6 +710,8 @@ export type RootDto = {
 	volume_id: number,
 	/**  Name to show for the drive ("Connect {volume_label} to play"). */
 	volume_label: string,
+	/**  The folder's own name (or the drive, for a drive root), for the sidebar. */
+	name: string,
 	/**  Path as it was when the root was added. */
 	display_path: string,
 	/**  Where the folder is now (drive letters change); `None` when it cannot be reached. */
@@ -740,6 +794,10 @@ export type RowMemberDto = {
 	is_best: boolean,
 	/**  Its raw cosine for this query. */
 	cosine?: number | null,
+	/**  What the member is to its group (the UI's caption: "Version", "Loop of Main", "Best take"). */
+	role: MemberRoleDto,
+	/**  The drive to name in "Connect {volume_label} to play", set when the member is not online. */
+	volume_label?: string | null,
 };
 
 /**  A recorded per-file scan error. */
@@ -754,6 +812,125 @@ export type ScanErrorDto = {
 	error: string,
 	/**  When (unix seconds). */
 	at: number,
+};
+
+/**  A scan ended (any outcome). */
+export type ScanFinished = {
+	/**  How it ended. */
+	result: ScanFinishedDto,
+};
+
+/**  The result of one scan. */
+export type ScanFinishedDto = {
+	/**  The root. */
+	root_id: number,
+	/**  How it ended. */
+	outcome: ScanOutcomeDto,
+	/**  Final counters. */
+	progress: ScanProgressDto,
+	/**  Wall time in milliseconds. */
+	elapsed_ms: number,
+};
+
+/**  How a scan ended. */
+export type ScanOutcomeDto = 
+/**  The whole folder was scanned. */
+{ kind: "completed"; 
+/**
+ *  Whether files that vanished from the folder were removed from the library (not done while the drive is
+ *  offline or unconfirmed).
+ */
+pruned: boolean; 
+/**  Locations removed. */
+locations_removed: number; 
+/**  Audio removed with its vectors. */
+audio_deleted: number } | 
+/**  Stopped by the user; what was saved stays. */
+{ kind: "cancelled" } | 
+/**  The drive is connected but the folder is gone: ask the user. */
+{ kind: "root_missing"; 
+/**  Where the folder was expected. */
+path: string } | 
+/**  The drive is not connected. */
+{ kind: "offline" } | 
+/**  The scan could not run. */
+{ kind: "failed"; 
+/**  What went wrong. */
+error: string };
+
+/**  What a scan is doing. */
+export type ScanPhaseDto = 
+/**  Checking the folder. */
+"starting" | 
+/**  Listing folders and archives (nothing is read yet). */
+"walking" | 
+/**  Reading, decoding and embedding. */
+"scanning" | 
+/**  Waiting for the last tracks to be embedded and saved. */
+"finishing" | 
+/**  Removing what the scan did not see. */
+"pruning" | 
+/**  Over. */
+"done";
+
+/**  Progress of the running scan (at most 10 per second). */
+export type ScanProgress = {
+	/**  The counters. */
+	progress: ScanProgressDto,
+};
+
+/**
+ *  Counters of one scan. `files_found` grows while zips are opened, so base a progress bar on `zips_done` /
+ *  `zips_found` plus `files_done` / `files_found`, never on a fixed total.
+ */
+export type ScanProgressDto = {
+	/**  The root being scanned. */
+	root_id: number,
+	/**  What it is doing. */
+	phase: ScanPhaseDto,
+	/**  Audio files found so far (on disk plus entries of the zips opened so far). */
+	files_found: number,
+	/**  Files dealt with (saved, skipped as unchanged, or failed). */
+	files_done: number,
+	/**  Files skipped because they had not changed. */
+	skipped: number,
+	/**  Files whose audio was already indexed elsewhere. */
+	duplicates: number,
+	/**  Tracks embedded in this scan. */
+	embedded: number,
+	/**  Files that failed (see `scan_errors_list`). */
+	errors: number,
+	/**  Zip archives found by the walk. */
+	zips_found: number,
+	/**  Zip archives dealt with. */
+	zips_done: number,
+	/**  The file being worked on (relative to the root; `zip > entry` inside archives). */
+	current?: string | null,
+	/**  Where the encoder runs. */
+	device?: string | null,
+	/**
+	 *  How far along the scan is, 0..=100; `None` while the folder is still being listed. Not exact: the number of
+	 *  files grows as zips are opened, so it can move back a little.
+	 */
+	percent?: number | null,
+};
+
+/**  The scan queue changed (a scan was queued, started, finished or cancelled; a missing root awaits a decision). */
+export type ScanQueue = {
+	/**  The queue now. */
+	queue: ScanQueueDto,
+};
+
+/**  The scan queue. */
+export type ScanQueueDto = {
+	/**  The root being scanned. */
+	running?: number | null,
+	/**  Roots waiting, in order. */
+	pending: number[],
+	/**  Roots awaiting "remove it or keep it". */
+	awaiting_confirmation: MissingRootDto[],
+	/**  Latest progress of the running scan. */
+	progress?: ScanProgressDto | null,
 };
 
 /**  A vibe search ("rainy day in a graveyard") with an optional tag-text filter. */

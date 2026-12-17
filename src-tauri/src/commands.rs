@@ -1,7 +1,5 @@
 //! Tauri commands: thin async wrappers. Each runs its [`Core`] method on a blocking thread, so nothing that touches
 //! disk, drives, the network or the models ever runs on the UI thread or the async executor.
-//!
-//! Scan queue / progress / cancel / rescan commands are VC-13b's.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,10 +9,11 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::core::Core;
 use crate::dto::{
-    AppError, DeviceInfoDto, EngineStateDto, EvictReportDto, ExtractCacheInfoDto, ImportOutcomeDto,
-    LocationOnlineDto, ModelStatusDto, ModelsOverviewDto, MoreLikeThisRequestDto, PackDto,
-    PreparedAudioDto, RootAddDto, RootDto, ScanErrorDto, SearchRequestDto, SearchResponseDto,
-    SerialMatchDto, ShortlistEntryDto, TrackKindDto, WindowScoreDto, path_string,
+    AppError, DeviceInfoDto, EngineStateDto, EnqueuedDto, EvictReportDto, ExtractCacheInfoDto,
+    ImportOutcomeDto, LocationOnlineDto, ModelStatusDto, ModelsOverviewDto, MoreLikeThisRequestDto,
+    PackDto, PreparedAudioDto, RootAddDto, RootDto, ScanErrorDto, ScanQueueDto, SearchRequestDto,
+    SearchResponseDto, SerialMatchDto, ShortlistEntryDto, TrackKindDto, WindowScoreDto,
+    path_string,
 };
 use crate::settings::{DeviceSetting, Settings};
 
@@ -224,6 +223,43 @@ pub async fn scan_errors_list(
     root_id: i64,
 ) -> Result<Vec<ScanErrorDto>, AppError> {
     blocking(&core, move |c| c.scan_errors_list(root_id)).await
+}
+
+/// Queues a scan of one root (the Re-scan button). Needs the search model: `no_model` otherwise.
+#[tauri::command]
+pub async fn scan_root(core: CoreState<'_>, root_id: i64) -> Result<EnqueuedDto, AppError> {
+    blocking(&core, move |c| c.scan_root(root_id)).await
+}
+
+/// Queues a scan of every root whose drive is connected. Returns how many were queued.
+#[tauri::command]
+pub async fn scan_all(core: CoreState<'_>) -> Result<u32, AppError> {
+    blocking(&core, |c| c.scan_all()).await
+}
+
+/// Cancels the scan of a root: removed from the queue, or the running scan stops after the file in flight (what it
+/// saved stays). Returns whether anything was cancelled.
+#[tauri::command]
+pub async fn scan_cancel(core: CoreState<'_>, root_id: i64) -> Result<bool, AppError> {
+    blocking(&core, move |c| c.scan_cancel(root_id)).await
+}
+
+/// Empties the queue and cancels the running scan.
+#[tauri::command]
+pub async fn scan_cancel_all(core: CoreState<'_>) -> Result<(), AppError> {
+    blocking(&core, |c| c.scan_cancel_all()).await
+}
+
+/// The queue as it is now (after a UI reload; later changes arrive as `scan-queue` events).
+#[tauri::command]
+pub async fn scan_queue(core: CoreState<'_>) -> Result<ScanQueueDto, AppError> {
+    blocking(&core, |c| c.scan_queue()).await
+}
+
+/// "Keep it": the user decided to keep a root whose folder is gone (nothing is deleted).
+#[tauri::command]
+pub async fn root_keep_missing(core: CoreState<'_>, root_id: i64) -> Result<(), AppError> {
+    blocking(&core, move |c| c.root_keep_missing(root_id)).await
 }
 
 /// Adds a row to the shortlist.

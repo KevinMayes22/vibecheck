@@ -4,11 +4,11 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use tempfile::TempDir;
-use vc_core::audio::WindowConfig;
 use vc_core::models::MemoryTokenStore;
-use vc_core::search::{QueryVector, SearchIndex};
+use vc_core::search::QueryVector;
 use vc_core::store::{
     AudioSpec, ContainerSource, EMBEDDING_DIM, GroupMemberSpec, GroupSpec, GroupType,
     LocationSource, RootId, TrackKind, WindowEmbedding,
@@ -159,10 +159,7 @@ impl Env {
 
     /// Loads the index from the store, as the background load would.
     fn load_index(&self) {
-        let store = lock(&self.core.store);
-        let index =
-            SearchIndex::load(&store, &self.core.model_id, WindowConfig::default()).unwrap();
-        *write(&self.core.index) = Some(index);
+        self.core.load_index().unwrap();
     }
 }
 
@@ -685,12 +682,12 @@ fn background_index_load_reads_vectors_and_catalog() {
     let root = e.add_root();
     e.loose_track(root, "alpha.wav", b"RIFFalpha", 0);
     e.loose_track(root, "bravo.wav", b"RIFFbravo!", 1);
-    assert!(read(&e.core.index).is_none());
+    assert!(!e.core.index_loaded.load(Ordering::SeqCst));
     e.core.load_index().unwrap();
-    let guard = read(&e.core.index);
-    let index = guard.as_ref().unwrap();
-    assert_eq!((index.audio_count(), index.window_count()), (2, 2));
-    drop(guard);
+    {
+        let index = e.core.index.read();
+        assert_eq!((index.audio_count(), index.window_count()), (2, 2));
+    }
     let found = e
         .core
         .search_vector(&query(1), &FiltersDto::default(), None, None)
@@ -848,4 +845,212 @@ fn extract_to_refuses_library_folders_and_copies_loose_files() {
     assert_eq!(fs::read(copy).unwrap(), b"RIFFaaaa");
     // The original is untouched.
     assert!(e.mount.join("Music").join("a.wav").is_file());
+}
+
+// ---- scans ----------------------------------------------------------------------------------------------------
+
+#[test]
+fn scanning_without_the_model_is_a_typed_error_and_adding_a_root_still_works() {
+    let e = env();
+    let added = e
+        .core
+        .root_add(&e.music(), SerialMatchDto::Propose)
+        .unwrap();
+    let RootAddDto::Added {
+        root_id,
+        scan_queued,
+        scan_error,
+        ..
+    } = added
+    else {
+        panic!("not added: {added:?}");
+    };
+    assert!(!scan_queued);
+    assert!(scan_error.is_some());
+    assert!(matches!(e.core.scan_root(root_id), Err(AppError::NoModel)));
+    assert!(matches!(e.core.scan_all(), Err(AppError::NoModel)));
+    assert!(matches!(
+        e.core.scan_root(root_id + 99),
+        Err(AppError::NotFound { .. })
+    ));
+    let queue = e.core.scan_queue().unwrap();
+    assert_eq!(queue.running, None);
+    assert!(queue.pending.is_empty());
+}
+
+#[test]
+fn confirming_a_missing_root_goes_through_the_queue_and_leaves_it_empty() {
+    let e = env();
+    let root = e.add_root();
+    e.loose_track(root, "a.wav", b"RIFFaaaa", 0);
+    e.core.load_index().unwrap();
+    e.volumes.remove_dir(&e.key, "Music");
+    e.core.refresh_roots().unwrap();
+    e.core.root_confirm_missing(root).unwrap();
+    let queue = e.core.scan_queue().unwrap();
+    assert!(queue.awaiting_confirmation.is_empty());
+    assert!(e.core.roots_list().unwrap().is_empty());
+    // The index lost the track with its root.
+    assert_eq!(e.core.index.read().audio_count(), 0);
+    assert!(
+        e.host
+            .events()
+            .iter()
+            .any(|ev| matches!(ev, AppEvent::ScanQueue(_)))
+    );
+}
+
+#[test]
+fn keeping_a_missing_root_only_clears_a_pending_decision() {
+    let e = env();
+    let root = e.add_root();
+    // Not awaiting anything: fine.
+    e.core.root_keep_missing(root).unwrap();
+    assert_eq!(e.core.roots_list().unwrap().len(), 1);
+}
+
+#[test]
+fn offline_rows_and_members_name_their_drive() {
+    let e = env();
+    let root = e.add_root();
+    e.loose_track(root, "alpha.wav", b"RIFFalpha", 0);
+    e.core.load_index().unwrap();
+    let online = e
+        .core
+        .search_vector(&query(0), &FiltersDto::default(), None, None)
+        .unwrap();
+    assert_eq!(online.rows[0].volume_label, None);
+
+    e.volumes.unplug(&e.key);
+    e.core.refresh_roots().unwrap();
+    let offline = e
+        .core
+        .search_vector(&query(0), &FiltersDto::default(), None, None)
+        .unwrap();
+    let row = &offline.rows[0];
+    assert!(!row.online);
+    assert_eq!(row.volume_label.as_deref(), Some("Samples"));
+    assert_eq!(row.members[0].volume_label.as_deref(), Some("Samples"));
+}
+
+/// The models folder of the main checkout (or `VC_MODELS_DIR`), when it holds the default model.
+fn real_model_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("VC_MODELS_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let main = manifest
+                .ancestors()
+                .find(|p| p.file_name().is_some_and(|n| n == ".worktrees"))
+                .and_then(Path::parent)
+                .or_else(|| manifest.parent())?;
+            Some(main.join("models"))
+        })?;
+    let dir = base.join("xenova-clap-htsat-unfused");
+    dir.join("onnx").is_dir().then_some(dir)
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn wait_for_scan_finished(host: &TestHost, what: &str) -> crate::dto::ScanFinishedDto {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    loop {
+        let found = host.events().into_iter().find_map(|ev| match ev {
+            AppEvent::ScanFinished(f) => Some(f.result),
+            _ => None,
+        });
+        if let Some(f) = found {
+            return f;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what} did not finish"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// End to end with the real model: adding a root scans it (audio encoder loaded on demand), progress and finish
+/// events reach the host, the search index is updated live and a search finds the files.
+#[test]
+fn adding_a_root_scans_it_and_search_finds_the_tracks() {
+    let Some(model) = real_model_dir() else {
+        assert!(
+            std::env::var("VC_REQUIRE_MODELS").map_or(true, |v| v.trim() != "1"),
+            "VC_REQUIRE_MODELS=1 but the model is not available"
+        );
+        eprintln!("SKIP: no model (set VC_MODELS_DIR)");
+        return;
+    };
+    let e = env();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/audio");
+    for f in fs::read_dir(fixtures).unwrap() {
+        let f = f.unwrap();
+        if f.path().extension().is_some_and(|x| x != "md") {
+            fs::copy(f.path(), e.mount.join("Music").join(f.file_name())).unwrap();
+        }
+    }
+    copy_dir(
+        &model,
+        &e.core.paths.models().join("xenova-clap-htsat-unfused"),
+    );
+    e.core
+        .models
+        .verify(
+            &e.core.model_id,
+            false,
+            &vc_core::models::CancelToken::new(),
+            &mut |_| {},
+        )
+        .unwrap();
+    e.core.load_engine(true);
+    assert_eq!(e.core.engine_state().phase, EnginePhase::Ready);
+
+    let root = e.add_root();
+    let finished = wait_for_scan_finished(&e.host, "the scan");
+    assert_eq!(finished.root_id, root);
+    assert!(
+        matches!(
+            finished.outcome,
+            crate::dto::ScanOutcomeDto::Completed { .. }
+        ),
+        "{:?}",
+        finished.outcome
+    );
+    assert!(finished.progress.embedded >= 8, "{:?}", finished.progress);
+    // The corrupt mp3 and the empty wav become recorded errors, not crashes.
+    assert!(finished.progress.errors >= 2, "{:?}", finished.progress);
+    assert!(e.core.scan_errors_list(root).unwrap().len() >= 2);
+    assert!(library_changes(&e.host).contains(&LibraryChange::Scan));
+    assert!(
+        e.host
+            .events()
+            .iter()
+            .any(|ev| matches!(ev, AppEvent::ScanProgress(_)))
+    );
+    assert!(e.core.index.read().audio_count() >= 8, "the index is live");
+
+    let found = e.core.search(&request("synth hip hop beat")).unwrap();
+    assert!(!found.rows.is_empty());
+    let listed = e.core.roots_list().unwrap();
+    assert!(listed[0].track_count >= 8);
+    assert!(listed[0].last_scanned_at.is_some());
+
+    // Re-scan: everything is unchanged, nothing is embedded again.
+    e.host.events.lock().unwrap().clear();
+    e.core.scan_root(root).unwrap();
+    let again = wait_for_scan_finished(&e.host, "the re-scan");
+    assert_eq!(again.progress.embedded, 0, "{:?}", again.progress);
+    assert!(again.progress.skipped >= 8);
 }

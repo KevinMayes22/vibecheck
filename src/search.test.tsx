@@ -32,6 +32,7 @@ function row(over: Partial<ResultRowDto> & { group_id: number }): ResultRowDto {
     match_percent: 85,
     best_start_sec: 100,
     online: true,
+    volume_label: null,
     starred: false,
     members: [],
     ...over,
@@ -44,9 +45,9 @@ const song = row({
   name: "Rain on Tombstones",
   match_percent: 100,
   members: [
-    { audio_id: 10, label: "Main", duration_sec: 178, embedded: true, online: true, is_best: true },
-    { audio_id: 11, label: "Intensity 1", duration_sec: 178, embedded: false, online: true, is_best: false },
-    { audio_id: 12, label: "Cut 60", duration_sec: 60, embedded: false, online: true, is_best: false },
+    { audio_id: 10, label: "Main", duration_sec: 178, embedded: true, online: true, is_best: true, cosine: null, role: "main", volume_label: null },
+    { audio_id: 11, label: "Intensity 1", duration_sec: 178, embedded: false, online: true, is_best: false, cosine: null, role: "version", volume_label: null },
+    { audio_id: 12, label: "Cut 60", duration_sec: 60, embedded: false, online: true, is_best: false, cosine: null, role: "loop_of_main", volume_label: null },
   ],
 });
 const takes = row({
@@ -59,11 +60,11 @@ const takes = row({
   duration_sec: 7,
   match_percent: 88,
   members: [
-    { audio_id: 21, label: "A", duration_sec: 7, embedded: true, online: true, is_best: false },
-    { audio_id: 23, label: "C", duration_sec: 7, embedded: true, online: true, is_best: true },
+    { audio_id: 21, label: "A", duration_sec: 7, embedded: true, online: true, is_best: false, cosine: null, role: "take", volume_label: null },
+    { audio_id: 23, label: "C", duration_sec: 7, embedded: true, online: true, is_best: true, cosine: null, role: "take", volume_label: null },
   ],
 });
-const offlineRow = row({ group_id: 3, name: "Crow Calls Distant", kind: "sfx", online: false, audio_id: 30, match_percent: 79, cosine: 0.31 });
+const offlineRow = row({ group_id: 3, name: "Crow Calls Distant", kind: "sfx", online: false, volume_label: "SFX Archive", audio_id: 30, match_percent: 79, cosine: 0.31 });
 const single = row({ group_id: 4, name: "Wind Through Ruins", match_percent: 60, duration_sec: null, bpm: 72 });
 
 function response(rows: ResultRowDto[]): SearchResponseDto {
@@ -154,7 +155,9 @@ describe("search header", () => {
 
   it("maps the duration preset to bounds and a pack / folder to filters", async () => {
     commands.packsList.mockResolvedValue([{ pack: "Storm & Weather SFX", kind: "sfx", overridden: false, group_count: 3 }]);
-    commands.rootsList.mockResolvedValue([{ id: 7, display_path: "E:\\Ovani Music" }]);
+    commands.rootsList.mockResolvedValue([
+      { id: 7, volume_id: 1, volume_label: "Expansion Drive", name: "Ovani Music", display_path: "E:\\Ovani Music", current_path: "E:\\Ovani Music", state: "online", track_count: 12 },
+    ]);
     await boot();
     await searchFor("storm");
     await screen.findByRole("option", { name: "E:\\Ovani Music" });
@@ -257,7 +260,7 @@ describe("results table", () => {
     await searchFor("rain");
     const r = screen.getByRole("row", { name: "Crow Calls Distant" });
     expect(r.dataset.offline).toBe("true");
-    await waitFor(() => expect(within(r).getByText("SFX Archive")).toBeTruthy());
+    expect(within(r).getByText("SFX Archive")).toBeTruthy();
     fireEvent.click(within(r).getByRole("button", { name: /^Play/ }));
     await waitFor(() => expect(screen.getByRole("status").textContent).toContain("Connect SFX Archive to play"));
     expect(useSearchStore.getState().intent).toBeNull();

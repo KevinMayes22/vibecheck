@@ -76,3 +76,22 @@ Prove the Rust-native design: Rust produces the same embeddings as the Python re
   = 165 unit (+1 ignored, VC-07's) + 19 audio + 14 parity + 3 ignored GPU (DirectML 2/2 rerun locally: pass);
   pnpm build ok; pnpm test 1/1.
 - 2026-12-16 coordinator: Opus review confirmed **GO**, MERGE WITH FOLLOW-UPS (numbers reproduced). Gates re-run on merged main (165 + 19 + 14 parity). Merged. Test hardening (S1 skip-on-incomplete-models, S2 tokenizer fixture for CI, id validation, query length cap, low-rate resample guard, CI ort cache) done as follow-up branch agent/vc-04-followups.
+- 2026-12-17 builder (follow-ups, branch agent/vc-04-followups): S1 a non-empty models dir must be complete
+  (`golden::check_models_complete` lists every missing file and fails; an absent or empty dir still skips) and
+  `VC_REQUIRE_MODELS=1` turns every model skip (and the tokenizer tests' fixture-only fallback) into a failure.
+  S2 `fixtures/tokenizer/tokenizer.json` (Xenova c28f288, SHA-256 dc239041..., `binary` in .gitattributes,
+  SOURCES.md) is asserted by hash and is the fallback for the token-id tests, so they run in CI. F1 `embed_ids`
+  validates every sequence (length, ids in 0..vocab_size -> `ModelError::TokenOutOfRange`) before any run;
+  `Engine::run` -> `run_batched` + `recovery`: on DirectML an out-of-memory error halves the batch (remembered,
+  down to 1), only a device failure (DXGI 0x887A..., an error from the DML EP) or OOM at batch 1 moves `Auto` to
+  the CPU, other runtime errors are returned; unit-tested with a fake backend. F3 `MAX_TEXT_CHARS` = 2,000 checked
+  before tokenising; `TextTooLong { len, limit, unit: TextUnit }` (was `{ tokens, limit }`). Resampler rejects rates
+  < 1 kHz and approximations > 1000 ppm (`AudioError::UnsupportedSampleRate`; a scan of 1 kHz..5.6 MHz found none
+  over). CI caches `~/AppData/Local/ort.pyke.io` keyed on the ort-sys version. Tests: 210 unit + 19 audio + 15 parity
+  (models present: all run; `VC_MODELS_DIR`=empty dir: 5 model tests SKIP, 3 tokenizer tests run on the fixture;
+  `VC_REQUIRE_MODELS=1` + empty dir: 8 fail as intended; partial dir: 8 fail listing missing files) + 3 ignored
+  (DirectML 2/2 rerun locally: pass, same numbers). Gates: fmt, clippy -D warnings, test, pnpm build, pnpm test 1/1.
+- 2026-12-17 builder: merged main (VC-25 archives; `ArchiveError` wraps `AudioError` non-exhaustively, so the new
+  `UnsupportedSampleRate` needs no change there). Gates on the merged tree: fmt ok; clippy -D warnings ok; cargo test
+  --workspace = 260 unit (+3 ignored) + 19 audio + 15 parity + 3 ignored GPU; same three model-dir modes rechecked;
+  pnpm build ok; pnpm test 1/1.

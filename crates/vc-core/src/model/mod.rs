@@ -24,11 +24,11 @@ use std::path::{Path, PathBuf};
 
 pub use config::check_preprocessor_config;
 pub use encoder::{AudioEncoder, Embeddings, TextEncoder, cosine, l2_normalize};
-pub use error::ModelError;
+pub use error::{ModelError, TextUnit};
 pub use fit::{FitPath, MAX_WINDOW_SAMPLES, MODEL_INPUT_SAMPLES, fit_window};
 pub use mel::{FEATURE_LEN, MelExtractor, N_FRAMES, N_MELS};
 pub use runtime::{ActiveDevice, Device, DevicePreference, list_devices, onnxruntime_version};
-pub use text::{MAX_TEXT_TOKENS, TextTokenizer};
+pub use text::{MAX_TEXT_CHARS, MAX_TEXT_TOKENS, TextTokenizer};
 
 /// Caption template wrapped around a query by default (PLAN section 4; tuned in VC-11).
 pub const DEFAULT_QUERY_TEMPLATE: &str = "This is a piece of music that sounds like: {query}";

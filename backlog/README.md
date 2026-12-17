@@ -48,7 +48,7 @@ Effort follows risk: `xhigh` only for the go/no-go parity ticket; `high` for tri
 | VC-22 | Installer: NSIS per-user, icons, versioning, release smoke test | M4 | Sonnet 5.5 | medium | VC-19 |
 | VC-23 | Polish pass (impeccable): empty/error states, keyboard, accessibility | M4 | Sonnet 5.5 | high | VC-19, VC-20 |
 | VC-24 | README + user guide (install, SmartScreen, first run, troubleshooting) | M4 | Haiku 5.5 | medium | VC-22 |
+| VC-26 | Post-release follow-ups from the VC-23 review | M4 | Sonnet 5.5 | medium | VC-23 |
 
 **Parallelism:** after VC-01, VC-02→03→04 (model track), VC-05/06 then VC-25 + VC-07 (engine track) and VC-14 (design) can run at once.
 VC-12 can start as soon as VC-04 lands.
-| VC-26 | Post-release follow-ups from the VC-23 review | todo |

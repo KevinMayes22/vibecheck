@@ -29,6 +29,13 @@ export function mockBindings() {
     packsList: vi.fn((): Promise<unknown> => Promise.resolve([])),
     rootsList: vi.fn((): Promise<unknown> => Promise.resolve([])),
     packKindOverride: vi.fn(() => Promise.resolve(null)),
+    windowScores: vi.fn((_search: number, _audio: number): Promise<unknown> => Promise.resolve(null)),
+    prepareAudio: vi.fn((_request: string, audio: number): Promise<unknown> => Promise.resolve({ audio_id: audio, path: `C:\Lib\${audio}.wav`, source: "loose" })),
+    revealAudio: vi.fn((_request: string, _audio: number): Promise<unknown> => Promise.resolve(null)),
+    extractAudioTo: vi.fn((_request: string, _audio: number, dir: string): Promise<unknown> => Promise.resolve(`${dir}\a.wav`)),
+    dragOutPrepare: vi.fn((_request: string, _audio: number): Promise<unknown> => Promise.resolve(null)),
+    startDragOut: vi.fn((_audio: number): Promise<unknown> => Promise.resolve(null)),
+    pickFolder: vi.fn((_title: string | null): Promise<unknown> => Promise.resolve(null)),
     checkLocationOnline: vi.fn((_id: number): Promise<unknown> => Promise.resolve({ online: false, volume_label: null })),
   };
   const events = {
@@ -36,6 +43,7 @@ export function mockBindings() {
     libraryChanged: event("library-changed"),
     modelDownloadProgress: event("model-download-progress"),
     engineStateChanged: event("engine-state-changed"),
+    preparePackProgress: event("prepare-pack-progress"),
   };
   return { commands, events, listeners };
 }

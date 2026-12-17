@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { ChevronRight, CircleAlert, LoaderCircle, Search, Settings as SettingsIcon } from "lucide-react";
+import { PlayerBar } from "../player/PlayerBar";
 import { SearchPane } from "../search/SearchPane";
 import { Wordmark } from "../components/Wordmark";
 import { formatApproxMb, percent } from "../format";
@@ -28,24 +29,27 @@ function NavItem({ view, current, icon, label }: { view: View; current: View; ic
 /** Shelf + work area. Narrow-first: the 56 px icon rail, widening to the 248 px shelf at `lg` (1024 px). */
 export function Shell({ current, children }: { current: View; children: ReactNode }) {
   return (
-    <div className="flex h-screen">
-      <aside className="flex w-rail flex-none flex-col border-r border-rule bg-oxide-900 lg:w-shelf">
-        <div className="flex h-14 items-center justify-center border-b border-rule lg:justify-start lg:px-4">
-          <span className="lg:hidden">
-            <Wordmark showText={false} />
-          </span>
-          <span className="hidden lg:block">
-            <Wordmark />
-          </span>
-        </div>
-        <nav aria-label="Main" className="grid gap-0.5 p-2">
-          <NavItem view="workspace" current={current} icon={<Search aria-hidden size={16} strokeWidth={1.75} />} label="Search" />
-        </nav>
-        <nav aria-label="Settings" className="mt-auto grid border-t border-rule p-2">
-          <NavItem view="settings" current={current} icon={<SettingsIcon aria-hidden size={16} strokeWidth={1.75} />} label="Settings" />
-        </nav>
-      </aside>
-      <main className="flex min-w-0 flex-1 flex-col">{children}</main>
+    <div className="flex h-screen flex-col">
+      <div className="flex min-h-0 flex-1">
+        <aside className="flex w-rail flex-none flex-col border-r border-rule bg-oxide-900 lg:w-shelf">
+          <div className="flex h-14 items-center justify-center border-b border-rule lg:justify-start lg:px-4">
+            <span className="lg:hidden">
+              <Wordmark showText={false} />
+            </span>
+            <span className="hidden lg:block">
+              <Wordmark />
+            </span>
+          </div>
+          <nav aria-label="Main" className="grid gap-0.5 p-2">
+            <NavItem view="workspace" current={current} icon={<Search aria-hidden size={16} strokeWidth={1.75} />} label="Search" />
+          </nav>
+          <nav aria-label="Settings" className="mt-auto grid border-t border-rule p-2">
+            <NavItem view="settings" current={current} icon={<SettingsIcon aria-hidden size={16} strokeWidth={1.75} />} label="Settings" />
+          </nav>
+        </aside>
+        <main className="flex min-h-0 min-w-0 flex-1 flex-col">{children}</main>
+      </div>
+      <PlayerBar />
     </div>
   );
 }

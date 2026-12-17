@@ -28,12 +28,17 @@ export const DURATIONS = [
 ] as const;
 export type DurationId = (typeof DURATIONS)[number]["id"];
 
-/** What a row action asks the player (VC-18) to do. Latest one wins; `seq` makes repeats distinguishable. */
+/**
+ * What a row action asks the player (`player-store.ts`) to do. Latest one wins; `seq` makes repeats distinguishable.
+ * Drag-out is not an intent: the drag handle starts it itself from pointer-down (`drag.ts`).
+ */
 export interface PlayerIntent {
   seq: number;
-  action: "play" | "pause" | "reveal" | "drag";
+  action: "play" | "pause" | "reveal";
   audioId: number;
   groupId: number;
+  /** The result set the row came from (`window_scores` needs it); null when not from a search. */
+  searchId: number | null;
   /** Where to start (best window) for `play`; null = from the start. */
   startSec: number | null;
 }
@@ -63,7 +68,7 @@ interface SearchState {
   /** Drive names of offline audio, by audio id (from `check_location_online`). */
   driveLabels: Record<number, string>;
 
-  /** Audio the player was last told to play (null after pause). VC-18 replaces this with real playback state. */
+  /** Audio the player is playing or about to play (null when paused or stopped). The player keeps it true. */
   playing: { audioId: number; groupId: number } | null;
   intent: PlayerIntent | null;
 
@@ -87,7 +92,6 @@ interface SearchState {
   /** Play or pause (toggle) one audio. Offline audio shows the "Connect {drive} to play" toast instead. */
   play: (row: ResultRowDto, audioId: number, startSec: number | null) => void;
   reveal: (row: ResultRowDto, audioId: number) => void;
-  drag: (row: ResultRowDto, audioId: number) => void;
   toggleStar: (row: ResultRowDto) => void;
   overridePack: (pack: string, kind: TrackKindDto | null) => Promise<void>;
 }
@@ -134,13 +138,13 @@ export const useSearchStore = create<SearchState>((set, get) => {
     if (hasActiveSearch(get())) schedule(FILTER_DEBOUNCE_MS);
   };
 
-  const fetchDriveLabel = async (audioId: number): Promise<{ online: boolean; label: string | null }> => {
+  const fetchDriveLabel = async (audioId: number): Promise<{ online: boolean; label: string | null; error: string | null }> => {
     try {
       const r = await commands.checkLocationOnline(audioId);
       if (!r.online && r.volume_label) set((s) => ({ driveLabels: { ...s.driveLabels, [audioId]: r.volume_label as string } }));
-      return { online: r.online, label: r.volume_label ?? null };
-    } catch {
-      return { online: false, label: null };
+      return { online: r.online, label: r.volume_label ?? null, error: null };
+    } catch (error) {
+      return { online: false, label: null, error: describe(error) };
     }
   };
 
@@ -172,7 +176,7 @@ export const useSearchStore = create<SearchState>((set, get) => {
   }
 
   const emit = (action: PlayerIntent["action"], row: ResultRowDto, audioId: number, startSec: number | null) => {
-    set({ intent: { seq: ++intentSeq, action, audioId, groupId: row.group_id, startSec } });
+    set({ intent: { seq: ++intentSeq, action, audioId, groupId: row.group_id, searchId: get().response?.search_id ?? null, startSec } });
   };
 
   return {
@@ -284,13 +288,13 @@ export const useSearchStore = create<SearchState>((set, get) => {
         emit("play", row, audioId, startSec);
       };
       if (row.online) return go();
-      void fetchDriveLabel(audioId).then(({ online, label }) => {
+      void fetchDriveLabel(audioId).then(({ online, label, error }) => {
         if (online) go();
-        else useToastStore.getState().show(`Connect ${label ?? get().driveLabels[audioId] ?? "the drive"} to play`);
+        else if (error !== null) useToastStore.getState().show(error, "error");
+        else useToastStore.getState().show(`Connect ${label ?? get().driveLabels[audioId] ?? "the drive"} to play`, "offline");
       });
     },
     reveal: (row, audioId) => emit("reveal", row, audioId, null),
-    drag: (row, audioId) => emit("drag", row, audioId, null),
 
     toggleStar: (row) => {
       const next = !row.starred;
@@ -303,7 +307,7 @@ export const useSearchStore = create<SearchState>((set, get) => {
       setStarred(next);
       (next ? commands.star(row.group_id) : commands.unstar(row.group_id)).catch((error) => {
         setStarred(!next);
-        useToastStore.getState().show(describe(error));
+        useToastStore.getState().show(describe(error), "error");
       });
     },
 
@@ -311,7 +315,7 @@ export const useSearchStore = create<SearchState>((set, get) => {
       try {
         await commands.packKindOverride(pack, kind);
       } catch (error) {
-        useToastStore.getState().show(describe(error));
+        useToastStore.getState().show(describe(error), "error");
         return;
       }
       await get().refreshLists();

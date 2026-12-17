@@ -823,6 +823,46 @@ fn cache_evicts_least_recently_used() {
 }
 
 #[test]
+fn pinned_files_survive_eviction_and_clear_until_unpinned() {
+    let lib = temp();
+    let zip = fixture::ovani(lib.path());
+    let cache_dir = temp();
+    let take = |l: &str| format!("Combos Crits and Fails Sound FX Pack/Sword/Sword Combo {l}.wav");
+    let one = fixture::sine_wav(500.0, 0.3).len() as u64;
+    let cache = open_cache(cache_dir.path(), one);
+    let a_loc = ArchiveLocation::zip(&zip, take("A"));
+    let a = cache.get_pinned(&a_loc, &mut ignore).unwrap();
+    assert!(cache.is_pinned(&a));
+    // A is the oldest, but pinned: B and C go instead of it when the limit bites.
+    let old = SystemTime::now() - Duration::from_secs(3600);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&a)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    for l in ["B", "C"] {
+        cache
+            .get(&ArchiveLocation::zip(&zip, take(l)), &mut ignore)
+            .unwrap();
+    }
+    assert!(a.exists(), "pinned file kept although least recently used");
+    cache.clear().unwrap();
+    assert!(a.exists(), "clear keeps a pinned file");
+    assert_eq!(files_in(&cache_dir.path().join("audio")).len(), 1);
+
+    // Pins are counted: two holders, two unpins.
+    cache.get_pinned(&a_loc, &mut ignore).unwrap();
+    cache.unpin(&a);
+    assert!(cache.is_pinned(&a));
+    cache.unpin(&a);
+    assert!(!cache.is_pinned(&a));
+    cache.clear().unwrap();
+    assert!(!a.exists(), "evictable again after the last unpin");
+    cache.unpin(&a);
+}
+
+#[test]
 fn cache_hit_refreshes_lru_and_clear_empties() {
     let lib = temp();
     let zip = fixture::ovani(lib.path());

@@ -270,7 +270,7 @@ The one breakpoint is Tailwind's default `lg` (64rem = 1024 px). Build narrow-fi
 - Shelf collapses to the 56 px icon rail: labels hide; root and nav icons show count badges and, on scanning roots, an amber spinner.
 - Results drop Rank, Kind and Best: grid becomes `36px 1fr 44px 76px 92px`. Rank is implied by order; Kind stays visible via the Music/SFX filter and the pack name; Best stays one click away via "Jump to best" in the player.
 - Preset chips beyond the third and the Pack/Folder filters hide.
-- Player becomes `200px | 1fr | auto`: button labels and the volume slider hide (volume icon stays); the label badge truncates the pack half only, never the song.
+- Player becomes `200px | 1fr | auto`: button labels ("Best 1:40", "Drag out") and the volume slider hide (the volume icon, Reveal, Extract to… and From start icons stay; Best and the drag grip become icon-only); the label badge truncates the pack half only, never the song.
 - Verified down to 800 × 560 (`mocks/png/workspace-min-800x560.png`).
 
 ## Elevation & Depth
@@ -331,14 +331,14 @@ Icons are Lucide at 16 px (14 px inside dense rows and buttons), stroke 1.75, `a
 
 ### Splice strip (signature)
 The player timeline drawn as the track's 10-second windows spliced end to end.
-- One segment per 10 s window, flex, 1 px gaps (the splices), 1 px radius, in a 34 px strip.
+- One segment per stored window, **positioned and sized by `start_sec` / `len_sec` over the track duration** (not equal-width flex): a 10 s window on a 10 s stride tiles end to end, the 24-window cap leaves gaps or stretches segments, and a clip of 15 s or less is a single segment across the whole strip. Each segment is 1 px narrower than its span (the splice), 1 px radius, in a 34 px strip. A version borrows its Main's strip only when it is as long as the Main (±1.5 s); otherwise, and for a track with no scores, the strip is a plain scrubber (4 px rule-strong track, bone-300 fill, same playhead).
 - Segment height `5px + 17px × s` and ink `bone / (0.16 + 0.34 × s)` both encode that window's match `s` (0–1). Played segments ink up to `bone / (0.34 + 0.5 × s)`.
 - Best window: a `mark` tick (10 × 6 downward triangle) above and a 2 px `mark` bar 4 px below the segment.
 - Playhead: 2 px `mark` line.
 - **Motion:** the one authored moment. On "Jump to best" the playhead glides to the tick over `duration-panel` with `ease-out-expo`. (Static mocks show the end state; VC-15+ implements the glide.)
 
 ### Player bar
-76 px, oxide-900, top rule. Left: star (filled bone-100 when shortlisted), title 600 and label badge. Centre: 36 px round bone-100 play button, prev/next, start time, splice strip, end time. Right: "Best 1:40" ghost button with a `mark` crosshair, volume icon + 72 px slider, Reveal, the dashed "Drag out" grip. While a zipped pack is preparing, the centre shows an amber Archive icon, a progress bar, percentage and Cancel, and "Jump to best" is disabled.
+76 px, oxide-900, top rule. Left: star (filled bone-100 when shortlisted), title 600 and label badge. Centre: 36 px round bone-100 play button with prev / next and **From start** (rotate-ccw icon) beside it, then start time, splice strip, end time. Right: "Best 1:40" ghost button with a `mark` crosshair, volume icon + 72 px slider, Reveal, **Extract to…** (download icon, folder picker, permanent copy), the dashed "Drag out" grip. While a zipped pack is preparing, the centre shows an amber Archive icon, a progress bar, percentage and Cancel, and "Jump to best" is disabled. Prev / next skip offline rows. Keys (outside inputs and focused buttons): Space play/pause, Left / Right seek 5 s, N / P next / previous.
 
 ### Shelf (sidebar)
 oxide-900, right rule. 56 px head with the reel mark and wordmark. Nav items 32 px, `rounded-sm`, bone-300; current item oxide-800, bone-100; counts tabular bone-500 (Scan errors count in leader-red 600).

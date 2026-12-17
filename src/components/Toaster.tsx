@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { Unplug, X } from "lucide-react";
+import { CircleAlert, Info, Unplug, X } from "lucide-react";
 import { useToastStore } from "../toast";
 
 const LIFETIME_MS = 5000;
@@ -19,7 +19,9 @@ export function Toaster() {
       role="status"
       className="fixed bottom-24 right-5 z-50 flex max-w-[44ch] items-center gap-2.5 rounded-md border border-rule-strong bg-oxide-800 px-3.5 py-2.5 text-body text-bone-300 shadow-float"
     >
-      <Unplug aria-hidden size={16} strokeWidth={1.75} className="flex-none text-bone-500" />
+      {toast.tone === "offline" && <Unplug aria-hidden size={16} strokeWidth={1.75} className="flex-none text-bone-500" />}
+      {toast.tone === "error" && <CircleAlert aria-hidden size={16} strokeWidth={1.75} className="flex-none text-leader-red" />}
+      {toast.tone === "info" && <Info aria-hidden size={16} strokeWidth={1.75} className="flex-none text-bone-500" />}
       <span className="min-w-0">{toast.text}</span>
       <button
         type="button"

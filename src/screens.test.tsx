@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 vi.mock("./bindings", async () => {
   const { bindings } = await import("./test-bindings");
@@ -168,6 +168,33 @@ describe("Setup", () => {
     commands.modelsOverview.mockResolvedValue(overview(model(["ready", "ready", "ready", "ready"])));
     act(() => emit("model-status-changed", { status: model(["ready", "ready", "ready", "ready"]) }));
     expect(await screen.findByRole("heading", { name: "Models ready" })).toBeTruthy();
+  });
+});
+
+describe("download consent", () => {
+  it("never starts a download on boot, whatever state the models are in", async () => {
+    for (const m of [model(), model(["corrupt", "ready", "ready", "ready"]), model(["ready", "ready", "ready", "ready"])]) {
+      vi.clearAllMocks();
+      useAppStore.setState(initial, true);
+      await boot(m);
+      act(() => useAppStore.getState().goto("workspace"));
+      await act(() => new Promise((r) => setTimeout(r, 20)));
+      expect(commands.modelDownload).not.toHaveBeenCalled();
+      expect(commands.modelImport).not.toHaveBeenCalled();
+      cleanup();
+    }
+  });
+
+  it("saving a token in Settings without a pending refusal starts no download", async () => {
+    await boot(model());
+    act(() => useAppStore.getState().goto("settings"));
+    await screen.findByRole("heading", { name: "Settings" });
+    fireEvent.change(screen.getByLabelText(/Access token/), { target: { value: "hf_abc" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save token" }));
+    await waitFor(() => expect(commands.tokenSet).toHaveBeenCalledWith("hf_abc"));
+    await act(() => new Promise((r) => setTimeout(r, 20)));
+    expect(commands.modelDownload).not.toHaveBeenCalled();
+    expect(useAppStore.getState().running).toBeNull();
   });
 });
 

@@ -2,3 +2,26 @@
 @source "../src";
 @source "../index.html";
 @import "./styles/theme.css";
+
+/* The player's volume slider (DESIGN.md "Player bar"): 4 px rule-strong track, bone-300 fill, 12 px bone-100 thumb. */
+@layer components {
+  .vc-range {
+    appearance: none;
+    height: 12px;
+    background: transparent;
+    cursor: pointer;
+  }
+  .vc-range::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 2px;
+    background: linear-gradient(to right, var(--color-bone-300) var(--fill, 0%), var(--color-rule-strong) var(--fill, 0%));
+  }
+  .vc-range::-webkit-slider-thumb {
+    appearance: none;
+    width: 12px;
+    height: 12px;
+    margin-top: -4px;
+    border-radius: 999px;
+    background: var(--color-bone-100);
+  }
+}

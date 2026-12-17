@@ -4,6 +4,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use vc_core::archive::{
@@ -48,7 +49,7 @@ struct Candidate {
 }
 
 /// A readable copy of an audio.
-enum Source {
+pub(super) enum Source {
     Loose(PathBuf),
     Archive(ArchiveLocation),
 }
@@ -121,7 +122,7 @@ impl Core {
 
     /// Chooses the best readable location: connected drives first, then loose < zip < nested (PLAN section 4),
     /// falling through when a file has vanished since the last scan.
-    fn resolve(
+    pub(super) fn resolve(
         &self,
         audio_id: AudioId,
         statuses: &[RootStatus],
@@ -189,7 +190,7 @@ impl Core {
         Err(AppError::not_found("location of this track"))
     }
 
-    fn statuses(&self) -> Result<Vec<RootStatus>, AppError> {
+    pub(super) fn statuses(&self) -> Result<Vec<RootStatus>, AppError> {
         self.ensure_roots_loaded()?;
         Ok(read(&self.roots).statuses.clone())
     }
@@ -244,20 +245,43 @@ impl Core {
     /// A real file path for the track: the loose file in the library, or (for a zip entry) a copy in the extract
     /// cache. The first play from a nested pack prepares the inner zip with `prepare-pack` progress events tagged
     /// with `request_id`; later plays are instant. Blocking.
+    ///
+    /// This is the player's call: an extract-cache file is pinned (never evicted) while it is the one being played, and
+    /// the previously played one is released.
     pub fn prepare_audio(
         &self,
         request_id: &str,
         audio_id: i64,
     ) -> Result<PreparedAudioDto, AppError> {
+        self.prepare(request_id, audio_id, true)
+    }
+
+    fn prepare(
+        &self,
+        request_id: &str,
+        audio_id: i64,
+        play: bool,
+    ) -> Result<PreparedAudioDto, AppError> {
+        // Numbered before any slow work, so a play that started later always wins the pin.
+        let play_no = self.play_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let (_, source) = self.resolve(AudioId(audio_id), &self.statuses()?)?;
         let (path, source) = match source {
-            Source::Loose(path) => (path, PreparedSourceDto::Loose),
+            Source::Loose(path) => {
+                if play {
+                    self.set_playing_pin(play_no, None);
+                }
+                (path, PreparedSourceDto::Loose)
+            }
             Source::Archive(location) => {
                 let mut sink = self.progress_sink(request_id, audio_id);
-                (
-                    self.extract.get(&location, &mut sink)?,
-                    PreparedSourceDto::ExtractCache,
-                )
+                let path = if play {
+                    let path = self.extract.get_pinned(&location, &mut sink)?;
+                    self.set_playing_pin(play_no, Some(path.clone()));
+                    path
+                } else {
+                    self.extract.get(&location, &mut sink)?
+                };
+                (path, PreparedSourceDto::ExtractCache)
             }
         };
         Ok(PreparedAudioDto {
@@ -267,9 +291,24 @@ impl Core {
         })
     }
 
+    /// Makes `path` the pinned playing file and releases the one before it, unless a newer play has started since
+    /// `play_no` was taken: then `path` (already pinned by `get_pinned`) is released and the newer pin is left alone.
+    pub(super) fn set_playing_pin(&self, play_no: u64, path: Option<PathBuf>) {
+        let mut pin = lock(&self.playing_pin);
+        if self.play_seq.load(Ordering::SeqCst) != play_no {
+            if let Some(path) = path {
+                self.extract.unpin(&path);
+            }
+            return;
+        }
+        if let Some(previous) = std::mem::replace(&mut *pin, path) {
+            self.extract.unpin(&previous);
+        }
+    }
+
     /// Opens Explorer with the track selected (extracting it from its zip first, if needed).
     pub fn reveal_audio(&self, request_id: &str, audio_id: i64) -> Result<(), AppError> {
-        let prepared = self.prepare_audio(request_id, audio_id)?;
+        let prepared = self.prepare(request_id, audio_id, false)?;
         self.host
             .reveal(Path::new(&prepared.path))
             .map_err(|e| AppError::other(format!("cannot open Explorer: {e}")))
@@ -295,6 +334,13 @@ impl Core {
                 path: path_string(&dest),
             });
         }
+        // The cache evicts and wipes `tmp`; a copy there (or in the settings / database folders) would not be permanent.
+        if is_inside(&dest, &self.paths.local) || is_inside(&dest, &self.paths.roaming) {
+            tracing::warn!(dest = %dest.display(), "refused to extract into the app's own data folder");
+            return Err(AppError::invalid(
+                "choose a folder outside VibeCheck's own data folder",
+            ));
+        }
         let (_, source) = self.resolve(AudioId(audio_id), &statuses)?;
         let copy = match source {
             Source::Loose(path) => copy_unique(&path, &dest)?,
@@ -304,6 +350,46 @@ impl Core {
             }
         };
         Ok(path_string(&copy))
+    }
+
+    /// Gets the file for `audio_id` ready for a native drag (the next `start_drag_out`): the loose file itself, or for
+    /// a zip entry a stable copy in `dragout\` (the cache may evict its own copy, and a DAW keeps the path it was
+    /// given). Copies are kept per audio and reused. Blocking.
+    pub fn drag_out_prepare(&self, request_id: &str, audio_id: i64) -> Result<(), AppError> {
+        let statuses = self.statuses()?;
+        let (audio, source) = self.resolve(AudioId(audio_id), &statuses)?;
+        let path = match source {
+            Source::Loose(path) => path,
+            Source::Archive(location) => {
+                let dir = self.paths.dragout().join(audio_id.to_string());
+                match existing_copy(&dir, audio.spec.size) {
+                    Some(path) => path,
+                    None => {
+                        let mut sink = self.progress_sink(request_id, audio_id);
+                        self.extract.extract_to(&location, &dir, &mut sink)?
+                    }
+                }
+            }
+        };
+        *lock(&self.drag_ready) = Some((audio_id, path));
+        Ok(())
+    }
+
+    /// Starts the native file drag of what `drag_out_prepare` made ready for `audio_id`. The path is never taken from
+    /// the UI. Returns when the drag ends (dropped or cancelled). Blocking.
+    pub fn start_drag_out(&self, audio_id: i64) -> Result<(), AppError> {
+        let path = match &*lock(&self.drag_ready) {
+            Some((id, path)) if *id == audio_id => path.clone(),
+            _ => return Err(AppError::invalid("the track is not ready to drag yet")),
+        };
+        if !path.is_file() {
+            return Err(AppError::FileMissing {
+                path: path_string(&path),
+            });
+        }
+        self.host
+            .start_drag(&path)
+            .map_err(|e| AppError::other(format!("cannot start the drag: {e}")))
     }
 
     /// The library root (current or as added) that `dir` is inside of or equal to, if any.
@@ -350,6 +436,16 @@ impl Core {
             .open_folder(&self.paths.logs())
             .map_err(|e| AppError::other(format!("cannot open the logs folder: {e}")))
     }
+}
+
+/// A file of exactly `size` bytes already in `dir` (an earlier drag-out copy of the same audio).
+fn existing_copy(dir: &Path, size: i64) -> Option<PathBuf> {
+    let size = u64::try_from(size).ok()?;
+    fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == size))
 }
 
 /// Copies `src` into `dest_dir` without ever overwriting: the file's own (sanitised) name, then `name (2)` etc.

@@ -5,8 +5,8 @@ use specta::Type;
 use tauri_specta::Event;
 
 use crate::dto::{
-    EngineStateDto, ModelProgressDto, ModelStatusDto, RebindProposalDto, ScanFinishedDto,
-    ScanProgressDto, ScanQueueDto,
+    EngineStateDto, ModelProgressDto, ModelStatusDto, ModelUpdateDto, RebindProposalDto,
+    ScanFinishedDto, ScanProgressDto, ScanQueueDto,
 };
 
 /// Progress of a model download, verification or import (at most about 10 per second, plus one per file).
@@ -28,6 +28,13 @@ pub struct ModelStatusChanged {
 pub struct EngineStateChanged {
     /// The new state.
     pub state: EngineStateDto,
+}
+
+/// The model update prompt or its progress changed (VC-21).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, Event)]
+pub struct ModelUpdateChanged {
+    /// The new state.
+    pub update: ModelUpdateDto,
 }
 
 /// A root became available, or its path changed (drive letter).
@@ -83,6 +90,8 @@ pub enum LibraryChange {
     PackOverride,
     /// A scan finished (tracks were added, updated or removed; track counts and last-scanned times changed).
     Scan,
+    /// The library switched to a new model (VC-21): results and scores of earlier searches are stale.
+    ModelSwapped,
 }
 
 /// Roots, tracks or groups changed: refresh lists (roots, packs, shortlist, current results).
@@ -165,4 +174,6 @@ pub enum AppEvent {
     ScanProgress(ScanProgress),
     /// See [`ScanFinished`].
     ScanFinished(ScanFinished),
+    /// See [`ModelUpdateChanged`].
+    ModelUpdate(ModelUpdateChanged),
 }

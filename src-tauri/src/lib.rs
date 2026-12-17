@@ -10,6 +10,7 @@ mod dto;
 mod events;
 mod host;
 mod logging;
+mod notices;
 mod paths;
 mod settings;
 
@@ -77,8 +78,13 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::extract_cache_clear,
             commands::open_model_page,
             commands::open_models_folder,
+            commands::open_notices,
             commands::pick_folder,
             commands::pick_files,
+            commands::model_update_state,
+            commands::model_update_start,
+            commands::model_update_later,
+            commands::model_update_switch_now,
         ])
         .events(collect_events![
             events::ModelDownloadProgress,
@@ -93,6 +99,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             events::ScanQueue,
             events::ScanProgress,
             events::ScanFinished,
+            events::ModelUpdateChanged,
         ])
         // Byte counts and row ids stay far below 2^53.
         .dangerously_cast_bigints_to_number()
@@ -182,6 +189,7 @@ pub fn run() {
                 host: Arc::new(TauriHost::new(app.handle().clone())),
                 token: token_store(),
                 volumes: Arc::new(SystemVolumes),
+                manifest: None,
             })?;
             core.start();
             app.manage(core);

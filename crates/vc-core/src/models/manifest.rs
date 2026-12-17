@@ -81,6 +81,11 @@ pub struct ModelSpec {
     /// Pinned revision (commit SHA or release tag), informational and part of the update check.
     pub revision: String,
     /// Directory under the models root; defaults to `id`. A new revision of a model gets a new `dir` (VC-21 swaps).
+    ///
+    /// **Updating a model (VC-21):** a new revision is a *new entry* with a new `id` (the embeddings' model id) and
+    /// `dir`, made the `default_model`; keep the previous entry for at least one release, so a library still searched
+    /// with it keeps working while it is re-indexed. Changing the revision of an existing id in place cannot be
+    /// re-indexed (the vectors would carry the same id) and is only logged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dir: Option<String>,
     /// Page where terms are accepted; required when any file is on huggingface.co.
@@ -104,6 +109,11 @@ impl ModelSpec {
     /// Sum of the file sizes.
     pub fn total_size(&self) -> u64 {
         self.files.iter().map(|f| f.size).sum()
+    }
+
+    /// The id and revision the library records for this model.
+    pub fn model_ref(&self) -> crate::store::ModelRef {
+        crate::store::ModelRef::new(&self.id, &self.revision)
     }
 }
 

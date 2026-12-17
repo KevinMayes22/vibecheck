@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { ReactNode } from "react";
-import { CircleAlert, CircleCheck, CircleStop, FolderOpen, KeyRound, Upload } from "lucide-react";
+import { CircleAlert, CircleCheck, CircleStop, FileText, FolderOpen, KeyRound, Upload } from "lucide-react";
 import type { DeviceSetting } from "../bindings";
 import { Button } from "../components/Button";
 import { DEVICE_LABELS } from "../components/DeviceBadge";
@@ -9,6 +9,7 @@ import { formatBytes } from "../format";
 import { useAppStore } from "../store";
 import { CAPTION, FIELD } from "../ui";
 import { Shell } from "./Shell";
+import { UpdateBanner } from "./UpdateBanner";
 
 function Section({ caption, children }: { caption: string; children: ReactNode }) {
   return (
@@ -263,6 +264,22 @@ function TokenSection() {
   );
 }
 
+function AboutSection() {
+  const openNotices = useAppStore((s) => s.openNotices);
+  return (
+    <Section caption="About">
+      <span className="font-medium">VibeCheck {__APP_VERSION__}</span>
+      <div>
+        <Button variant="ghost" onClick={() => void openNotices()}>
+          <FileText aria-hidden size={14} strokeWidth={1.75} />
+          Third-party notices
+        </Button>
+      </div>
+      <span className={HELP}>Licences of the open-source components and Microsoft runtimes VibeCheck ships with.</span>
+    </Section>
+  );
+}
+
 export function Settings() {
   const error = useAppStore((s) => s.error);
   return (
@@ -270,6 +287,7 @@ export function Settings() {
       <div className="flex h-14 flex-none items-center border-b border-rule px-8">
         <h1 className="m-0 text-heading font-semibold">Settings</h1>
       </div>
+      <UpdateBanner />
       <div className="min-h-0 flex-1 overflow-y-auto px-8 pb-8">
         <div className="max-w-[760px]">
           {error && (
@@ -283,6 +301,7 @@ export function Settings() {
           <LibrarySection />
           <ModelsSection />
           <TokenSection />
+          <AboutSection />
         </div>
       </div>
     </Shell>

@@ -30,6 +30,11 @@
 //!   *current* availability decides ([`RootState::availability`]): online and present prunes what the scan did not
 //!   see; a vanished root on an online volume is [`ScanOutcome::RootMissing`] (ask the user; nothing deleted); offline
 //!   or a look-alike volume not confirmed yet keeps everything. Cancel or a fatal error never prunes.
+//! * **Re-index / re-plan (VC-21):** a scan embeds whatever lacks vectors for the embedder's model, so a scan with a
+//!   new model *is* the re-index of a root (unchanged zips are re-opened when something inside lacks vectors, song
+//!   versions are never embedded) and an interrupted one resumes from what was committed. A root last grouped with an
+//!   older [`RULES_VERSION`] is re-planned: unchanged zips are opened and unchanged groups committed again, without
+//!   re-embedding. A completed scan records the model and rules version in the root's index state.
 //! * **Errors:** per file / entry / zip / folder into the store's scan errors (junk is never an error). Errors found in
 //!   a zip are filed under it and kept while it is skipped as unchanged. Every error path marks what was stored there
 //!   as seen, so a file that merely failed to read is never pruned.
@@ -64,6 +69,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::archive::Spool;
+use crate::archive::grouping::RULES_VERSION;
 use crate::audio::AudioOptions;
 use crate::model::{AudioEncoder, MelExtractor, ModelError};
 use crate::search::SharedIndex;
@@ -83,8 +89,15 @@ pub const DEFAULT_BYTE_BUDGET: u64 = 512 << 20;
 /// The audio encoder as the scan uses it: features in, L2-normalised 512-dim rows out. Implemented by
 /// [`ClapAudioEmbedder`]; tests use a deterministic fake.
 pub trait AudioEmbedder: Send {
-    /// Model id recorded with every vector (vectors of different models are never mixed).
+    /// Model id recorded with every vector (vectors of different models are never mixed). Read once per scan, after
+    /// [`AudioEmbedder::begin_scan`].
     fn model_id(&self) -> &str;
+    /// Called by every scan once it holds the encoder, before it reads [`AudioEmbedder::model_id`]: an encoder that
+    /// follows the app's model (re-index to a new model, VC-21) switches here. An error fails the scan. Default:
+    /// nothing.
+    fn begin_scan(&mut self) -> Result<(), ModelError> {
+        Ok(())
+    }
     /// The device inference runs on, for display (it can change after a DirectML failure).
     fn device(&self) -> String;
     /// Embeds `features.len() / FEATURE_LEN` feature matrices ([`crate::model::FEATURE_LEN`] floats each, back to
@@ -300,7 +313,15 @@ pub fn scan_root(
     };
 
     let mut embedder = ctx.embedder.lock().unwrap_or_else(|p| p.into_inner());
+    if let Err(e) = embedder.begin_scan() {
+        return failed(&tracker, format!("the audio encoder is not available: {e}"));
+    }
     let model_id = embedder.model_id().to_owned();
+    // Grouped with older rules (or before they were tracked): re-plan every group this time.
+    let replan = match store.root_index_state(root_id) {
+        Ok(state) => state.is_none_or(|s| s.rules_version < RULES_VERSION),
+        Err(e) => return failed(&tracker, format!("database error: {e}")),
+    };
     let generation = match store
         .begin_generation()
         .and_then(|g| store.clear_loose_scan_errors(root_id).map(|_| g))
@@ -316,7 +337,8 @@ pub fn scan_root(
         &ctx.config,
         tracker,
         cancel,
-    );
+    )
+    .with_replan(replan);
     let mel = MelExtractor::new();
     let index = ctx.index.as_deref();
     let threads = ctx.config.decode_threads.max(1);
@@ -352,9 +374,14 @@ pub fn scan_root(
     sh.tracker.update(|p| p.phase = ScanPhase::Pruning);
     sh.tracker.flush();
     let store = sh.store();
+    // Every embedded track the walk reached now has vectors for the model (or a recorded error), grouped with the
+    // current rules: the root is done for this model (re-index) and rules version (re-plan).
     let finished = store
         .finish_root_scan(root_id, generation)
-        .and_then(|()| store.set_root_scanned(root_id, plan::unix_now()));
+        .and_then(|()| store.set_root_scanned(root_id, plan::unix_now()))
+        .and_then(|()| {
+            store.set_root_indexed(root_id, &sh.model_id, RULES_VERSION, plan::unix_now())
+        });
     if let Err(e) = finished {
         drop(store);
         return failed(&sh.tracker, format!("database error: {e}"));

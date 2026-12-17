@@ -297,6 +297,12 @@ describe("Settings → Models", () => {
     expect(commands.openModelsFolder).toHaveBeenCalled();
   });
 
+  it("opens the third-party notices from About", async () => {
+    await toSettings(model(["ready", "ready", "ready", "ready"]));
+    fireEvent.click(screen.getByRole("button", { name: /Third-party notices/ }));
+    expect(commands.openNotices).toHaveBeenCalled();
+  });
+
   it("re-downloads a corrupt file from the panel", async () => {
     commands.modelDownload.mockResolvedValue(model());
     await toSettings(model(["ready", "corrupt", "ready", "ready"]));

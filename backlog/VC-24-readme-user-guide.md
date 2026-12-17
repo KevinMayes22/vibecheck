@@ -23,3 +23,5 @@ Friends can install and use it without asking.
 ## Log
 - 2026-12-16 created.
 - 2026-12-17 coordinator (VC-10 review): document whether the app honours or ignores the CLI's 'windowing' meta key (a CLI scan without --db stamps it on the app DB).
+- 2026-12-17 coordinator (VC-21 review): during a model swap a search can briefly return 'engine loading' (1 in 151 in the probe) — re-encode once with the new encoder on model mismatch, or document it. Mention in the user guide: first launch after an upgrade re-checks the whole library once (no re-embedding).
+- 2026-12-17 coordinator (VC-22 follow-ups): document install location `%LOCALAPPDATA%\Programs\VibeCheck`, SmartScreen "More info → Run anyway", and the uninstaller's "delete app data" option (library/models in `%LOCALAPPDATA%\VibeCheck`).

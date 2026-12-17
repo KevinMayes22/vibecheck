@@ -37,18 +37,41 @@ struct Env {
 }
 
 fn core_in(tmp: &Path, host: &Arc<TestHost>, volumes: &Arc<FakeVolumes>) -> Arc<Core> {
+    core_with(tmp, host, volumes, None)
+}
+
+fn core_with(
+    tmp: &Path,
+    host: &Arc<TestHost>,
+    volumes: &Arc<FakeVolumes>,
+    manifest: Option<vc_core::models::Manifest>,
+) -> Arc<Core> {
     Core::new(CoreConfig {
         paths: AppPaths::under(tmp),
         host: host.clone(),
         token: Arc::new(MemoryTokenStore::default()),
         volumes: volumes.clone(),
+        manifest,
     })
     .unwrap()
 }
 
 /// A core with one connected drive "Samples" mounted at a real folder that holds an empty `Music` folder.
 fn env() -> Env {
+    env_with(None, |_| {})
+}
+
+/// [`env`] with another manifest, and `prepare` run on the library before the core opens it.
+fn env_with(
+    manifest: Option<vc_core::models::Manifest>,
+    prepare: impl FnOnce(&vc_core::store::Store),
+) -> Env {
     let tmp = tempfile::tempdir().unwrap();
+    {
+        let paths = AppPaths::under(tmp.path());
+        paths.create_all().unwrap();
+        prepare(&vc_core::store::Store::open(&paths.database()).unwrap());
+    }
     let host = Arc::new(TestHost::default());
     let volumes = Arc::new(FakeVolumes::new());
     let mount = tmp.path().join("drive");
@@ -60,7 +83,7 @@ fn env() -> Env {
     );
     volumes.plug(&key, &[&path_string(&mount)]);
     volumes.mkdir(&key, "Music");
-    let core = core_in(tmp.path(), &host, &volumes);
+    let core = core_with(tmp.path(), &host, &volumes, manifest);
     Env {
         tmp,
         core,
@@ -150,7 +173,7 @@ impl Env {
         store
             .replace_embeddings(
                 audio,
-                &self.core.model_id,
+                &self.core.active_model_id(),
                 &[WindowEmbedding::from_f32(0.0, &unit(axis))],
             )
             .unwrap();
@@ -162,6 +185,8 @@ impl Env {
         self.core.load_index().unwrap();
     }
 }
+
+mod update;
 
 fn unit(axis: usize) -> Vec<f32> {
     let mut v = vec![0.0; EMBEDDING_DIM];
@@ -465,9 +490,16 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// A core with a fake (ready, not loadable) model installed: queueing a scan needs one, but scans of the (empty)
+/// test folders never load an encoder.
+fn env_scannable() -> Env {
+    let e = env_with(Some(update::two_models()), |_| {});
+    update::install(&e.core, update::NEW);
+    e
+}
+
 /// Scans of the (empty) test folders need no model; the settle and cooldown are the given milliseconds.
 fn quick_rescans(e: &Env, settle_ms: u64, cooldown_ms: u64) {
-    e.core.preload_encoder.store(false, Ordering::SeqCst);
     *lock(&e.core.rescan) = rescan::RescanGate::new(
         std::time::Duration::from_millis(settle_ms),
         std::time::Duration::from_millis(cooldown_ms),
@@ -492,7 +524,7 @@ fn offline(e: &Env, root: i64) {
 
 /// A core whose root is added and already scanned once (so later scans are counted from 1).
 fn scanned_env(settle_ms: u64, cooldown_ms: u64) -> (Env, i64) {
-    let e = env();
+    let e = env_scannable();
     quick_rescans(&e, settle_ms, cooldown_ms);
     let root = e.add_root();
     wait_until("the first scan", || scans_finished(&e.host) == 1);
@@ -585,8 +617,7 @@ fn with_auto_rescan_off_nothing_is_queued_on_reconnect_or_start() {
 
 #[test]
 fn a_scan_cannot_be_queued_for_a_root_that_is_being_removed() {
-    let e = env();
-    e.core.preload_encoder.store(false, Ordering::SeqCst);
+    let e = env_scannable();
     let root = e.add_root();
     wait_until("the first scan", || scans_finished(&e.host) == 1);
     {
@@ -602,8 +633,7 @@ fn a_scan_cannot_be_queued_for_a_root_that_is_being_removed() {
 
 #[test]
 fn adding_a_parent_takes_the_absorbed_roots_out_of_the_queue_first() {
-    let e = env();
-    e.core.preload_encoder.store(false, Ordering::SeqCst);
+    let e = env_scannable();
     fs::create_dir_all(e.mount.join("Music").join("Sub")).unwrap();
     e.volumes.mkdir(&e.key, "Music/Sub");
     let sub = path_string(&e.mount.join("Music").join("Sub"));
@@ -638,8 +668,7 @@ fn adding_a_parent_takes_the_absorbed_roots_out_of_the_queue_first() {
 
 #[test]
 fn a_folder_the_watcher_finds_missing_raises_the_question_and_remove_rechecks_it() {
-    let e = env();
-    e.core.preload_encoder.store(false, Ordering::SeqCst);
+    let e = env_scannable();
     let root = e.add_root();
     wait_until("the first scan", || scans_finished(&e.host) == 1);
     e.loose_track(root, "a.wav", b"RIFFaaaa", 0);
@@ -1371,7 +1400,7 @@ fn adding_a_root_scans_it_and_search_finds_the_tracks() {
     e.core
         .models
         .verify(
-            &e.core.model_id,
+            &e.core.active_model_id(),
             false,
             &vc_core::models::CancelToken::new(),
             &mut |_| {},
@@ -1777,7 +1806,11 @@ fn a_version_borrows_the_mains_strip_only_when_about_as_long() {
     // A version: its own audio with no windows.
     let (version, _) = e.loose_track(root, "song alt.wav", b"RIFFalt-audio!", 1);
     lock(&e.core.store)
-        .replace_embeddings(vc_core::store::AudioId(version), &e.core.model_id, &[])
+        .replace_embeddings(
+            vc_core::store::AudioId(version),
+            &e.core.active_model_id(),
+            &[],
+        )
         .unwrap();
     e.load_index();
     let found = e

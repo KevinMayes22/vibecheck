@@ -1,12 +1,11 @@
-//! Scans: the queue wiring, the audio encoder (loaded when the first scan is requested, never at startup), and what
-//! the scan commands do. Removing a root and confirming a missing one go through the queue so it never keeps a root
+//! Scans: the queue wiring, the audio encoder (loaded by the first batch that needs it, never at startup or for a
+//! scan that embeds nothing, and dropped when the queue runs dry), and what the scan commands do. Removing a root and confirming a missing one go through the queue so it never keeps a root
 //! the library no longer has.
 //!
 //! # Locks
 //! The queue's listener (`on_scan_event`) runs on the scan worker thread and only takes the roots cache, the host
 //! and side connections; it never takes `store`, so queue calls made while holding `store` cannot deadlock with it.
 
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -44,9 +43,9 @@ impl Drop for RemovalGuard<'_> {
     }
 }
 
-/// The scan queue's encoder: the audio graph is built the first time a batch needs it (normally already done by
-/// [`Core::ensure_audio_encoder`] when the scan was requested, so a missing model is a typed error there) and kept
-/// until the device setting changes.
+/// The scan queue's encoder. Each scan starts by following the app's scan model ([`Core::scan_model_id`]: the
+/// update being re-indexed to once it is downloaded, else the active model; VC-21); the audio graph is built the first
+/// time a batch needs it and kept until the queue runs dry, the device setting changes or the scan model changes.
 struct LazyEmbedder {
     core: Weak<Core>,
     slot: Arc<Mutex<Option<ClapAudioEmbedder>>>,
@@ -56,6 +55,29 @@ struct LazyEmbedder {
 impl AudioEmbedder for LazyEmbedder {
     fn model_id(&self) -> &str {
         &self.model_id
+    }
+
+    fn begin_scan(&mut self) -> Result<(), ModelError> {
+        let core = self
+            .core
+            .upgrade()
+            .ok_or_else(|| ModelError::Runtime("the app is closing".to_owned()))?;
+        let model = core.scan_model_id();
+        // Cheap (sizes and verification records); the encoder itself is built by the first batch that needs it.
+        if !core.models.ready_dir(&model).is_ok_and(|d| d.is_some()) {
+            return Err(ModelError::Runtime(format!(
+                "the model {model} is not installed"
+            )));
+        }
+        let mut slot = lock(&self.slot);
+        if slot.as_ref().is_some_and(|e| e.model_id() != model) {
+            *slot = None;
+        }
+        if model != self.model_id {
+            tracing::info!(from = %self.model_id, to = %model, "scans now embed with another model");
+            self.model_id = model;
+        }
+        Ok(())
     }
 
     fn device(&self) -> String {
@@ -72,7 +94,7 @@ impl AudioEmbedder for LazyEmbedder {
                 .upgrade()
                 .ok_or_else(|| ModelError::Runtime("the app is closing".to_owned()))?;
             *slot = Some(
-                core.build_audio_embedder()
+                core.build_audio_embedder(&self.model_id)
                     .map_err(|e| ModelError::Runtime(e.to_string()))?,
             );
         }
@@ -92,7 +114,7 @@ impl Core {
         let embedder: Box<dyn AudioEmbedder> = Box::new(LazyEmbedder {
             core: Arc::downgrade(self),
             slot: Arc::clone(&self.audio),
-            model_id: self.model_id.clone(),
+            model_id: self.active_model_id(),
         });
         let ctx = ScanContext {
             db_path: self.paths.database(),
@@ -120,12 +142,9 @@ impl Core {
 
     // ---- the audio encoder ----------------------------------------------------------------------------------------
 
-    /// Builds the audio encoder on the preferred device. `NoModel` unless the model is fully installed.
-    fn build_audio_embedder(&self) -> Result<ClapAudioEmbedder, AppError> {
-        let dir = self
-            .models
-            .ready_dir(&self.model_id)?
-            .ok_or(AppError::NoModel)?;
+    /// Builds the audio encoder of `model_id` on the preferred device. `NoModel` unless the model is fully installed.
+    fn build_audio_embedder(&self, model_id: &str) -> Result<ClapAudioEmbedder, AppError> {
+        let dir = self.models.ready_dir(model_id)?.ok_or(AppError::NoModel)?;
         let files = ModelFiles::in_dir(&dir);
         if !files.missing().is_empty() {
             return Err(AppError::NoModel);
@@ -139,19 +158,20 @@ impl Core {
             ms = started.elapsed().as_millis() as u64,
             "audio encoder loaded"
         );
-        Ok(ClapAudioEmbedder::new(encoder, self.model_id.clone()))
+        Ok(ClapAudioEmbedder::new(encoder, model_id))
     }
 
-    /// Loads the audio encoder unless it is loaded. Blocking (a second or two on DirectML).
-    pub(crate) fn ensure_audio_encoder(&self) -> Result<(), AppError> {
-        let mut slot = lock(&self.audio);
-        if slot.is_none() {
-            *slot = Some(self.build_audio_embedder()?);
-        }
-        Ok(())
+    /// `NoModel` unless the model scans embed with is installed. Cheap (file sizes and verification records): the
+    /// encoder itself is only loaded by the first batch that needs it.
+    pub(crate) fn check_scan_model(&self) -> Result<(), AppError> {
+        self.models
+            .ready_dir(&self.scan_model_id())?
+            .map(|_| ())
+            .ok_or(AppError::NoModel)
     }
 
-    /// The device setting changed: the next batch builds the encoder on the new device.
+    /// Frees the audio encoder (and its GPU memory); the next batch that needs it builds it again (on the current
+    /// device, for the current scan model).
     pub(crate) fn drop_audio_encoder(&self) {
         *lock(&self.audio) = None;
     }
@@ -169,7 +189,8 @@ impl Core {
         {
             return Err(AppError::not_found("root"));
         }
-        self.preload_audio_encoder()?;
+        self.check_scan_model()?;
+        lock(&self.paused_roots).remove(&RootId(root_id));
         Ok(self.enqueue_scan(RootId(root_id))?.into())
     }
 
@@ -186,7 +207,8 @@ impl Core {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        self.preload_audio_encoder()?;
+        self.check_scan_model()?;
+        lock(&self.paused_roots).clear();
         let mut queued = Vec::new();
         for id in ids {
             if self.enqueue_scan(id).is_ok_and(|e| e == Enqueued::Queued) {
@@ -194,14 +216,6 @@ impl Core {
             }
         }
         Ok(queued)
-    }
-
-    /// Loads the audio encoder before a scan is queued, so a missing model is a typed error there.
-    fn preload_audio_encoder(&self) -> Result<(), AppError> {
-        if self.preload_encoder.load(Ordering::SeqCst) {
-            self.ensure_audio_encoder()?;
-        }
-        Ok(())
     }
 
     /// The one way a scan is queued: refused while the root is being removed or merged into another one, so a scan
@@ -275,7 +289,7 @@ impl Core {
             return;
         }
         let queued = self
-            .preload_audio_encoder()
+            .check_scan_model()
             .and_then(|()| self.enqueue_scan(root));
         match queued {
             Ok(outcome) => {
@@ -317,14 +331,20 @@ impl Core {
         }
     }
 
-    /// Cancels the scan of a root (queued or running). Returns whether anything was cancelled.
+    /// Cancels the scan of a root (queued or running). Returns whether anything was cancelled. Background re-index /
+    /// re-plan work leaves the root alone until it is scanned again by hand (or the next start).
     pub fn scan_cancel(&self, root_id: i64) -> Result<bool, AppError> {
+        lock(&self.paused_roots).insert(RootId(root_id));
         Ok(self.queue()?.cancel(RootId(root_id)))
     }
 
-    /// Empties the queue and cancels the running scan.
+    /// Empties the queue and cancels the running scan (and pauses background re-index work for every root, as
+    /// [`Core::scan_cancel`]).
     pub fn scan_cancel_all(&self) -> Result<(), AppError> {
-        self.queue()?.cancel_all();
+        let queue = self.queue()?;
+        let snapshot = queue.snapshot();
+        lock(&self.paused_roots).extend(snapshot.running.into_iter().chain(snapshot.pending));
+        queue.cancel_all();
         Ok(())
     }
 
@@ -428,6 +448,17 @@ impl Core {
         self.reload_index_if_behind();
         if let Err(e) = self.refresh_roots() {
             tracing::warn!(error = %e, "cannot refresh the state of the library roots");
+        }
+        // Only a completed scan moves the re-index on: a failed or cancelled one must not be retried in a loop.
+        if matches!(report.outcome, ScanOutcome::Completed { .. }) {
+            self.after_completed_scan();
+        }
+        // Nothing left to embed: give the encoder's (GPU) memory back.
+        if let Ok(queue) = self.queue() {
+            let snapshot = queue.snapshot();
+            if snapshot.pending.is_empty() && snapshot.running.is_none() {
+                self.drop_audio_encoder();
+            }
         }
         self.emit(AppEvent::ScanFinished(ScanFinished {
             result: report.into(),

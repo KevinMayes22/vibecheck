@@ -12,6 +12,8 @@ session on 2026-12-16; do not re-open them without the owner.
   SmartScreen "More info → Run anyway" documented in README. No code signing, no auto-update in v1.
 - Windows only in v1. Keep code portable where free (e.g. MPS/CoreML not needed; no `cfg(windows)` sprawl outside `platform` modules).
 - **No telemetry.** Audio, embeddings and queries never leave the machine. Network is used only for model downloads the user clicks.
+  Note (VC-04 review): ONNX Runtime telemetry is disabled; `DirectML.dll`, like any D3D12 component, may emit standard Windows
+  diagnostic events governed by the user's OS diagnostic-data setting (not VibeCheck telemetry). The CPU device override avoids it.
 
 ## 2. Architecture
 

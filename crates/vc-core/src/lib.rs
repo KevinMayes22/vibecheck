@@ -2,6 +2,7 @@
 
 pub mod archive;
 pub mod audio;
+pub mod model;
 pub mod store;
 pub mod volumes;
 

@@ -28,3 +28,4 @@ Get the model onto a friend's machine only with their consent, reliably.
 
 ## Log
 - 2026-12-16 created.
+- 2026-12-16 coordinator (VC-04): model dir layout = vc_core::model::ModelFiles::in_dir; ClapModel::load verifies every file and refuses any preprocessor_config.json other than the implemented one.

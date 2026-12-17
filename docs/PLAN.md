@@ -45,6 +45,8 @@ tools/ (Python, offline only, never shipped: ONNX export, golden parity fixtures
 - Text: `tokenizers` crate with the model's `tokenizer.json`.
 - Playback: Tauri **asset protocol** (`convertFileSrc`) into `<audio>`, Range-capable seeking. Asset scope is allowed
   **dynamically, only for registered library roots**.
+  Known limit (VC-13a): Tauri cannot un-allow a path, so a removed root (or a root's old drive letter) stays readable by
+  the webview until restart; the scope is rebuilt from the roots at the next start.
 - **Fallback gate:** if Rust feature extraction cannot reach parity with Python (VC-04) within a few days of effort,
   stop and return to the owner; the fallback is the original Python sidecar design.
 

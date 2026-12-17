@@ -29,7 +29,9 @@ pub use junk::{
     SUPPORTED_EXTENSIONS, extension_of, has_supported_extension, is_junk_path,
     is_supported_extension, should_index, should_index_path,
 };
-pub use resample::{MAX_RATIO_FACTOR, ResamplePath, Resampler, resample};
+pub use resample::{
+    MAX_RATIO_ERROR_PPM, MAX_RATIO_FACTOR, MIN_SAMPLE_RATE, ResamplePath, Resampler, resample,
+};
 pub use source::{
     DEFAULT_MAX_INPUT_BYTES, LoadedSource, crc32_of, load_file, load_reader, load_reader_with_hint,
 };

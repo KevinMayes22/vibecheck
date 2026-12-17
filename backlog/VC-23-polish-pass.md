@@ -22,3 +22,4 @@ Make it feel finished.
 
 ## Log
 - 2026-12-16 created.
+- 2026-12-17 coordinator (VC-13a review): if Core::new fails (DB locked/corrupt) the app logs and exits with no dialog — show an error dialog; a second instance logs 'starting' and rotates the shared log before exiting — init single-instance before logging. extract_audio_to destination guard (see VC-18).

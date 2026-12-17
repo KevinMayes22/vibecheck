@@ -8,8 +8,11 @@
 //! 4. token ids for every golden text, and text embeddings;
 //! 5. `plan_windows` against `index.json` -> `window_rule.cases`.
 //!
-//! Tests that need the ONNX files (or a `tokenizer.json`) print `SKIP` and pass when the models directory is absent,
-//! as in CI; see `golden::models_dir`. DirectML and the benchmark are in `model_gpu.rs` (`#[ignore]`).
+//! Tests that need the ONNX files print `SKIP` and pass when the models directory is absent or empty, as in CI (see
+//! `golden::models_dir`); `VC_REQUIRE_MODELS=1` turns every such skip into a failure. A models directory with content
+//! must be complete: any missing or misnamed file fails every model test with the list of missing files. The token
+//! id tests never skip: without models they use the committed `fixtures/tokenizer/tokenizer.json` (under
+//! `VC_REQUIRE_MODELS=1` they fail instead). DirectML and the benchmark are in `model_gpu.rs` (`#[ignore]`).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -22,8 +25,8 @@ use vc_core::audio::{
 };
 use vc_core::model::{
     AudioEncoder, DEFAULT_QUERY_TEMPLATE, DevicePreference, Embeddings, FEATURE_LEN, FitPath,
-    MAX_TEXT_TOKENS, MelExtractor, ModelError, ModelFiles, TextEncoder, TextTokenizer,
-    apply_template, cosine, fit_window,
+    MAX_TEXT_CHARS, MAX_TEXT_TOKENS, MelExtractor, ModelError, ModelFiles, TextEncoder,
+    TextTokenizer, TextUnit, apply_template, cosine, fit_window,
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -409,28 +412,49 @@ fn audio_batch_rows_equal_single_rows() {
 // 4. Text
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Every tokenizer.json in the models dir: both shipped files and laion's original (formatting differs only).
-fn tokenizer_files() -> Vec<std::path::PathBuf> {
+/// The committed fixture `fixtures/tokenizer/tokenizer.json` (always, so token ids are checked in CI), plus every
+/// tokenizer.json of the models dir when it is present: both shipped files and, if downloaded, laion's original
+/// (formatting differs only). An incomplete models dir fails ([`check_models_complete`]); no models is not a skip
+/// here because the fixture still runs.
+fn tokenizer_files(g: &Golden) -> Vec<std::path::PathBuf> {
+    let fixture = tokenizer_fixture();
     let base = models_dir();
-    let found: Vec<_> = [
-        "xenova-clap-htsat-unfused",
-        "larger_clap_general",
-        "clap-htsat-unfused",
-    ]
-    .iter()
-    .map(|d| base.join(d).join("tokenizer.json"))
-    .filter(|p| p.is_file())
-    .collect();
-    if found.is_empty() {
-        eprintln!("SKIP: no tokenizer.json under {}", base.display());
+    if !has_content(&base) {
+        assert!(
+            !require_models(),
+            "{REQUIRE_MODELS_ENV}=1 but no models at {}",
+            base.display()
+        );
+        eprintln!(
+            "no models at {}: token ids checked with the fixture only",
+            base.display()
+        );
+        return vec![fixture];
     }
-    found
+    check_models_complete(g, &base);
+    let mut files = vec![fixture.clone()];
+    for name in g.model_names() {
+        let p = base.join(g.onnx_dir(&name)).join("tokenizer.json");
+        // Both shipped models use Xenova's file byte for byte; the fixture is that file.
+        assert_eq!(
+            std::fs::read(&p).unwrap(),
+            std::fs::read(&fixture).unwrap(),
+            "{} differs from the fixture",
+            p.display()
+        );
+        files.push(p);
+    }
+    let laion = base.join(LAION_TOKENIZER_DIR).join("tokenizer.json");
+    if laion.is_file() {
+        files.push(laion);
+    }
+    files
 }
 
 #[test]
 fn token_ids_match_golden_exactly() {
     let g = golden();
-    for path in tokenizer_files() {
+    for path in tokenizer_files(&g) {
         let tok = TextTokenizer::from_file(&path).unwrap();
         for t in g.texts() {
             let text = t["text"].as_str().unwrap();
@@ -457,7 +481,7 @@ fn token_ids_match_golden_exactly() {
 
 #[test]
 fn over_long_text_is_rejected_not_truncated() {
-    for path in tokenizer_files() {
+    for path in tokenizer_files(&golden()) {
         let tok = TextTokenizer::from_file(&path).unwrap();
         // " a" is one token: "a" + 509 x " a" + <s> + </s> = 512 (accepted); one more -> 513 (rejected).
         let ok = "a".to_string() + &" a".repeat(509);
@@ -466,10 +490,38 @@ fn over_long_text_is_rejected_not_truncated() {
         assert!(matches!(
             tok.encode(&too_long),
             Err(ModelError::TextTooLong {
-                tokens: 513,
-                limit: 512
+                len: 513,
+                limit: 512,
+                unit: TextUnit::Tokens
             })
         ));
+        // Over 2,000 characters is refused before tokenising: a pasted megabyte is never tokenised.
+        assert!(matches!(
+            tok.encode(&"calm piano ".repeat(100_000)),
+            Err(ModelError::TextTooLong {
+                len: 2_001,
+                limit: MAX_TEXT_CHARS,
+                unit: TextUnit::Chars
+            })
+        ));
+    }
+}
+
+#[test]
+fn token_ids_are_checked_against_the_vocabulary() {
+    for path in tokenizer_files(&golden()) {
+        let tok = TextTokenizer::from_file(&path).unwrap();
+        assert_eq!(tok.vocab_size(), 50_265, "{}", path.display());
+        assert!(tok.check_ids(&[0, 50_264, 2]).is_ok());
+        for id in [50_265, -1, i64::MAX] {
+            assert!(
+                matches!(
+                    tok.check_ids(&[0, id, 2]),
+                    Err(ModelError::TokenOutOfRange { id: got, vocab_size: 50_265 }) if got == id
+                ),
+                "{id}"
+            );
+        }
     }
 }
 
@@ -539,6 +591,16 @@ fn text_parity(model: &str) {
         enc.embed_ids(&[vec![10i64; MAX_TEXT_TOKENS + 1]]),
         Err(ModelError::InvalidInput(_))
     ));
+    // An id past the embedding table is refused before the graph runs (on DirectML it would look like a device
+    // failure), and the encoder keeps working.
+    assert!(matches!(
+        enc.embed_ids(&[vec![0, 10, 2], vec![0, 50_265, 2]]),
+        Err(ModelError::TokenOutOfRange {
+            id: 50_265,
+            vocab_size: 50_265
+        })
+    ));
+    assert_eq!(enc.embed_ids(&[vec![0, 10, 2]]).unwrap().len(), 1);
 }
 
 #[test]

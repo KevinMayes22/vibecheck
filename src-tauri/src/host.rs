@@ -1,0 +1,132 @@
+//! What the core needs from the outside world: pushing events to the UI, widening the asset-protocol scope, and
+//! opening Explorer. The app implements it with Tauri; tests with a recorder.
+
+use std::path::Path;
+
+use tauri::{AppHandle, Manager, Runtime};
+use tauri_plugin_opener::OpenerExt;
+use tauri_specta::Event;
+
+use crate::events::AppEvent;
+
+/// The shell's side of the engine.
+pub trait Host: Send + Sync + 'static {
+    /// Pushes an event to the UI. Failures are logged by the implementation, never returned.
+    fn emit(&self, event: AppEvent);
+    /// Lets the asset protocol serve files below `dir` (a library root, or the extract cache).
+    fn allow_asset_dir(&self, dir: &Path);
+    /// Opens Explorer with `path` selected.
+    fn reveal(&self, path: &Path) -> Result<(), String>;
+    /// Opens a folder in Explorer.
+    fn open_folder(&self, dir: &Path) -> Result<(), String>;
+}
+
+/// [`Host`] on a running Tauri app.
+pub struct TauriHost<R: Runtime> {
+    app: AppHandle<R>,
+}
+
+impl<R: Runtime> TauriHost<R> {
+    /// Wraps the app handle.
+    pub fn new(app: AppHandle<R>) -> Self {
+        Self { app }
+    }
+}
+
+fn log_emit<T>(name: &str, result: tauri::Result<T>) {
+    if let Err(e) = result {
+        tracing::warn!(event = name, error = %e, "cannot emit event");
+    }
+}
+
+impl<R: Runtime> Host for TauriHost<R> {
+    fn emit(&self, event: AppEvent) {
+        let app = &self.app;
+        match event {
+            AppEvent::ModelProgress(e) => log_emit("model_progress", e.emit(app)),
+            AppEvent::ModelStatus(e) => log_emit("model_status", e.emit(app)),
+            AppEvent::EngineState(e) => log_emit("engine_state", e.emit(app)),
+            AppEvent::RootOnline(e) => log_emit("root_online", e.emit(app)),
+            AppEvent::RootOffline(e) => log_emit("root_offline", e.emit(app)),
+            AppEvent::RootMissing(e) => log_emit("root_missing", e.emit(app)),
+            AppEvent::RootUnconfirmed(e) => log_emit("root_unconfirmed", e.emit(app)),
+            AppEvent::LibraryChanged(e) => log_emit("library_changed", e.emit(app)),
+            AppEvent::PreparePack(e) => log_emit("prepare_pack", e.emit(app)),
+        }
+    }
+
+    fn allow_asset_dir(&self, dir: &Path) {
+        // The static scope in tauri.conf.json is empty; roots and the extract cache are allowed here at run time.
+        // Tauri's forbidden list wins over its allowed list for good, so nothing is ever forbidden again: a removed
+        // root stays readable for the rest of the session (the scope is rebuilt from the roots at the next start),
+        // which beats a re-added folder being unplayable until a restart.
+        if let Err(e) = self.app.asset_protocol_scope().allow_directory(dir, true) {
+            tracing::warn!(dir = %dir.display(), error = %e, "cannot allow asset directory");
+        }
+    }
+
+    fn reveal(&self, path: &Path) -> Result<(), String> {
+        self.app
+            .opener()
+            .reveal_item_in_dir(path)
+            .map_err(|e| e.to_string())
+    }
+
+    fn open_folder(&self, dir: &Path) -> Result<(), String> {
+        self.app
+            .opener()
+            .open_path(dir.to_string_lossy(), None::<&str>)
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// Records everything the core asks of its host.
+    #[derive(Default)]
+    pub struct TestHost {
+        pub events: Mutex<Vec<AppEvent>>,
+        pub allowed: Mutex<Vec<PathBuf>>,
+        pub revealed: Mutex<Vec<PathBuf>>,
+        pub opened: Mutex<Vec<PathBuf>>,
+    }
+
+    impl TestHost {
+        pub fn events(&self) -> Vec<AppEvent> {
+            self.events.lock().map(|e| e.clone()).unwrap_or_default()
+        }
+    }
+
+    impl Host for TestHost {
+        fn emit(&self, event: AppEvent) {
+            if let Ok(mut e) = self.events.lock() {
+                e.push(event);
+            }
+        }
+
+        fn allow_asset_dir(&self, dir: &Path) {
+            if let Ok(mut a) = self.allowed.lock() {
+                a.push(dir.to_path_buf());
+            }
+        }
+
+        fn reveal(&self, path: &Path) -> Result<(), String> {
+            if let Ok(mut r) = self.revealed.lock() {
+                r.push(path.to_path_buf());
+            }
+            Ok(())
+        }
+
+        fn open_folder(&self, dir: &Path) -> Result<(), String> {
+            if let Ok(mut o) = self.opened.lock() {
+                o.push(dir.to_path_buf());
+            }
+            Ok(())
+        }
+    }
+}

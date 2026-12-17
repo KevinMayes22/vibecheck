@@ -36,6 +36,15 @@ pub enum AudioError {
         /// Configured limit in seconds.
         limit_secs: f64,
     },
+    /// The file's sample rate cannot be converted to the analysis rate: below 1 kHz, or so odd that the nearest
+    /// usable ratio is off by more than 1000 ppm (see `audio::resample`).
+    #[error("unsupported sample rate {rate} Hz: {reason}")]
+    UnsupportedSampleRate {
+        /// The rejected rate.
+        rate: u32,
+        /// Why it is rejected.
+        reason: String,
+    },
     /// A caller-supplied configuration value is unusable.
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),

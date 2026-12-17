@@ -1,7 +1,7 @@
 ---
 id: VC-12
 title: Model manifest + resumable verified downloader, import, HF token
-status: review
+status: done
 milestone: M2
 model: claude-sonnet-5-5
 effort: high
@@ -33,3 +33,4 @@ Get the model onto a friend's machine only with their consent, reliably.
 - 2026-12-17 builder: deviation: uses `keyring-core` + `windows-native-keyring-store` instead of the `keyring` facade crate (v4 `keyring` only builds with its v1/cli modes, which pull in macOS/Linux stores and set a global default store). Entry is created in an explicit store, no global state.
 - 2026-12-17 builder: larger_clap_general is not in the manifest (no public URL yet); adding it later = one more object in `models/manifest.json` with its GitHub Releases URLs and a new `dir`/`id`.
 - 2026-12-17 builder (Sonnet 5.5), fix round 1 after Opus review (live HF download had passed): signed URLs scrubbed from every error (`without_url()` + URL replace; terms-page fallback redacted); retry budget resets whenever the `.part` grew; new non-retryable `ModelsError::Refused` for non-https/redirect-policy failures; a resumed `.part` that fails its hash is deleted and re-fetched once (fresh failure still `HashMismatch`); `.part` opened and `File::try_lock`ed for the whole attempt (hash read through the same handle), held lock = `Busy`; import copies to `<name>.import` and never touches `.part`; 401/403 → `NeedsTermsOrToken` on any token-host hop; Credential Manager entry created with persistence `Local`; token hosts documented as port-agnostic; single-file import falls back to size→hash match; Windows reserved names rejected in manifest ids/dirs. 8 new tests + 2 extended (vc-core 205 passed, 2 ignored; ignored Credential Manager round trip re-run and passed incl. persistence == Local). No real network.
+- 2026-12-17 coordinator: Opus review MERGE WITH FOLLOW-UPS incl. a live huggingface.co download (302→us.aws.cdn.hf.co, no token to CDN, Range resume 206, SHA OK, ClapModel::load OK); all 9 follow-ups fixed in d8071eb. Gates re-run on merged main (205 + 19 + 14). Merged.

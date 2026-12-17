@@ -1,7 +1,7 @@
 ---
 id: VC-10
 title: vc-cli: add-folder, scan, search, eval
-status: review
+status: done
 milestone: M1
 model: claude-sonnet-5-5
 effort: medium
@@ -31,3 +31,4 @@ A dev harness to exercise the engine without the UI and to run evals.
 - 2026-12-17 builder: vc-core additions: `eval` module (query file parse/validate, loose pack+name matching, recall@k/MRR, `TemplateSet`, `windowing_key`; `toml` dep) and `Store::library_stats`. `eval` grid = models x stride x cap x templates (`--template` repeatable, `--raw`, `--template-music`, `--template-sfx`), one DB per windowing under `--db-dir` (or a single `--db`), scans incrementally unless `--no-scan`, one comparison table (music / sfx / all, R@k + MRR) and a per-query rank table. `eval/queries.example.toml` (fixtures) and `eval/queries.toml` (the 20 owner-approved draft queries in the final format; VC-11 may refine) added.
 - 2026-12-17 builder: draft queries on a copy of VC-09's smoke.db (xenova unfused, default windowing, music template vs raw): recall@10 3/20 vs 9/20, MRR 0.090 vs 0.175 (music 2/12 vs 5/12, sfx 1/8 vs 4/8). Music template flips SFX queries to music; raw is better on both kinds on this DB. No full E:\ scan run (not needed; smoke.db reused).
 
+- 2026-12-17 coordinator: Opus review (medium) MERGE WITH FOLLOW-UPS, metrics verified by hand. Gates re-run on merged main. Merged.

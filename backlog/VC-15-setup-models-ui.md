@@ -1,7 +1,7 @@
 ---
 id: VC-15
 title: Setup screen + Models panel UI
-status: review
+status: done
 milestone: M2
 model: claude-sonnet-5-5
 effort: medium
@@ -32,3 +32,4 @@ First run asks permission, downloads, verifies; the same panel lives in Settings
 - 2026-12-17 builder: backend change (minimal, src-tauri): commands `open_model_page(model_id)` (opens the manifest's `model_page_url` through new `Host::open_url`) and `open_models_folder`; the webview has no opener permission so "Open model page" / "Open folder" need them. Bindings regenerated; test `open_model_page_and_models_folder_ask_the_host`.
 - 2026-12-17 builder: gates: fmt ok; clippy -D warnings ok; `cargo test --workspace` all pass (vibecheck 34, vc-core 292+19+15+1…); `pnpm build` ok; `pnpm test` 26 passed (format 5, design tokens 3, screens 18); `pnpm tauri build --debug --no-bundle` ok. Launched the debug exe with a clean LOCALAPPDATA: Setup renders Missing for all four files, "Download missing models (≈ 621 MB)"; screenshot docs/design/screens/setup-missing-live.png (not black). NOT done: a real download click end to end (592 MB; left for the owner's manual run) — download/progress/token flows are covered by mocked-binding tests only. VC_REQUIRE_MODELS not run (no vc-core::model change).
 
+- 2026-12-17 coordinator: Opus review (medium) MERGE WITH FOLLOW-UPS, no blockers (consent, token, open_model_page checked). Gates re-run on merged main (292+19+15+1+34; pnpm 26). Merged.

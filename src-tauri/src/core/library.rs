@@ -6,12 +6,13 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 
 use vc_core::store::{GcReport, GroupId, RootId, TrackKind, VolumeId};
 use vc_core::volumes::{
     DEFAULT_POLL_INTERVAL, RootAdded, RootEvent, RootState, RootStatus, RootWatcher, RootsSnapshot,
-    SerialMatch, VolumeError, add_root_with, confirm_rebind, refresh_volumes, root_status,
+    SerialMatch, VolumeError, add_root_with, confirm_rebind, refresh_volumes,
 };
 
 use super::{Core, available_path, lock, now, read, spawn_named, write};
@@ -188,11 +189,12 @@ impl Core {
             .collect()
     }
 
-    /// Adds a folder as a library root. Does not scan (VC-13b's queue does). A folder inside an existing root is
-    /// refused (`Covered`); a parent absorbs the roots below it. A folder on a drive that looks like a stored one
+    /// Adds a folder as a library root and queues a scan of it (the root stays added when the scan cannot be
+    /// queued, e.g. no model yet: see `scan_error`). A folder inside an existing root is refused (`Covered`); a
+    /// parent absorbs the roots below it. A folder on a drive that looks like a stored one
     /// comes back as `RebindProposed`: ask the user, then `rebind_confirm`, or add again with `new_volume`.
     pub fn root_add(
-        &self,
+        self: &Arc<Self>,
         path: &str,
         serial_match: SerialMatchDto,
     ) -> Result<RootAddDto, AppError> {
@@ -210,11 +212,23 @@ impl Core {
                 path,
             } => {
                 tracing::info!(root = root_id.0, absorbed = absorbed.len(), "root added");
+                for absorbed in &absorbed {
+                    // A scan queued for a root that was merged into this one has nothing left to do.
+                    if let Err(e) = self.detach_root_from_queue(*absorbed) {
+                        tracing::warn!(root = absorbed.0, error = %e, "cannot clear the scan queue of an absorbed root");
+                    }
+                }
                 self.library_changed(LibraryChange::RootAdded);
+                let scan = self.scan_root(root_id.0);
+                if let Err(e) = &scan {
+                    tracing::info!(root = root_id.0, error = %e, "no scan queued for the new root");
+                }
                 RootAddDto::Added {
                     root_id: root_id.0,
                     absorbed: absorbed.iter().map(|id| id.0).collect(),
                     path: path_string(&path),
+                    scan_queued: scan.is_ok(),
+                    scan_error: scan.err().map(|e| e.to_string()),
                 }
             }
             RootAdded::AlreadyAdded { root_id, path } => RootAddDto::AlreadyAdded {
@@ -231,7 +245,7 @@ impl Core {
     /// The user said the connected drive is the stored one: move the stored volume to it (its roots, tracks and stars
     /// follow). With `then_add`, the folder that triggered the question is added right after.
     pub fn rebind_confirm(
-        &self,
+        self: &Arc<Self>,
         volume_id: i64,
         key: &str,
         then_add: Option<&str>,
@@ -247,8 +261,10 @@ impl Core {
             .transpose()
     }
 
-    /// Removes a root and the tracks that only it held (the user's explicit action).
-    pub fn root_remove(&self, root_id: i64) -> Result<(), AppError> {
+    /// Removes a root and the tracks that only it held (the user's explicit action). A queued or running scan of it
+    /// is stopped first.
+    pub fn root_remove(self: &Arc<Self>, root_id: i64) -> Result<(), AppError> {
+        self.detach_root_from_queue(RootId(root_id))?;
         let report = lock(&self.store).remove_root(RootId(root_id))?;
         tracing::info!(
             root = root_id,
@@ -260,79 +276,41 @@ impl Core {
         Ok(())
     }
 
-    /// The user confirms a root whose folder is gone from a connected drive: remove it. Refused unless the root is
-    /// really `missing` right now, so a click while the drive is unplugged cannot delete anything.
-    pub fn root_confirm_missing(&self, root_id: i64) -> Result<(), AppError> {
-        let status = {
-            let side = self.side_store()?;
-            root_status(&side, &*self.volumes, RootId(root_id))?
-        }
-        .ok_or_else(|| AppError::not_found("root"))?;
-        match status.state {
-            RootState::Missing { .. } => self.root_remove(root_id),
-            _ => Err(AppError::invalid(
-                "the folder is not missing: its drive is offline or the folder is back",
-            )),
-        }
+    /// The user confirms a root whose folder is gone from a connected drive: remove it. This is the one removal path
+    /// for a missing root: the scan queue re-checks that the folder is missing right now (so a click while the drive
+    /// is unplugged cannot delete anything), deletes the root and the tracks only it held, and updates the index.
+    pub fn root_confirm_missing(self: &Arc<Self>, root_id: i64) -> Result<(), AppError> {
+        let path = self.missing_path(root_id)?;
+        self.remove_missing_root(RootId(root_id), path)?;
+        tracing::info!(root = root_id, "root removed after confirmation");
+        self.library_changed(LibraryChange::RootRemoved);
+        Ok(())
     }
 
     /// Applies a store garbage-collection report to the in-memory index (see the table in `vc_core::search`).
-    pub(crate) fn apply_gc_report(&self, report: &GcReport) {
-        self.catalog_changed();
-        let store = lock(&self.store);
-        let delta = read(&self.index)
-            .as_ref()
-            .map(|index| index.gc_delta(&store, report));
-        drop(store);
-        match delta {
-            Some(Ok(delta)) => {
-                if let Some(index) = write(&self.index).as_mut()
-                    && let Err(e) = index.apply_delta(delta)
-                {
-                    // Another update ran in between (VC-13b serialises them); re-read the whole catalog instead,
-                    // from a separate connection: the store mutex is never taken while the index write guard is
-                    // held (the order elsewhere is store, then index).
-                    tracing::warn!(error = %e, "stale search index delta; reloading the catalog");
-                    if let Err(e) = self
-                        .side_store()
-                        .and_then(|side| Ok(index.reload_catalog(&side)?))
-                    {
-                        tracing::warn!(error = %e, "cannot update the search index");
-                    }
-                }
-            }
-            Some(Err(e)) => tracing::warn!(error = %e, "cannot update the search index"),
-            None => {}
+    pub(crate) fn apply_gc_report(self: &Arc<Self>, report: &GcReport) {
+        let result = self.index.commit_gc(&lock(&self.store), report);
+        if let Err(e) = result {
+            tracing::warn!(error = %e, "cannot update the search index");
         }
+        self.reload_index_if_behind();
     }
 
     /// Roots, groups or overrides changed in the store: re-read the whole catalog into the index and the root cache,
     /// and tell the UI.
-    pub(crate) fn library_changed(&self, reason: LibraryChange) {
-        self.catalog_changed();
-        if read(&self.index).is_some() {
-            let delta = self.side_store().and_then(|side| {
-                let delta = read(&self.index)
-                    .as_ref()
-                    .map(|index| index.reload_delta(&side))
-                    .transpose()?;
-                Ok((side, delta))
-            });
-            match delta {
-                Ok((side, Some(delta))) => {
-                    if let Some(index) = write(&self.index).as_mut()
-                        && let Err(e) = index.apply_delta(delta)
-                    {
-                        // Another update ran in between (VC-13b serialises them); read the catalog again.
-                        tracing::warn!(error = %e, "stale search index delta; reloading the catalog");
-                        if let Err(e) = index.reload_catalog(&side) {
-                            tracing::warn!(error = %e, "cannot update the search index");
-                        }
+    pub(crate) fn library_changed(self: &Arc<Self>, reason: LibraryChange) {
+        if self.index_loaded.load(Ordering::SeqCst) {
+            // A side connection, so the (long) catalog read does not hold the main one. Before the first load the
+            // load itself reads the current catalog.
+            match self.side_store() {
+                Ok(side) => {
+                    if let Err(e) = self.index.reload_catalog(&side) {
+                        tracing::warn!(error = %e, "cannot update the search index");
                     }
                 }
-                Ok((_, None)) => {}
                 Err(e) => tracing::warn!(error = %e, "cannot update the search index"),
             }
+            self.reload_index_if_behind();
         }
         if let Err(e) = self.refresh_roots() {
             tracing::warn!(error = %e, "cannot refresh the state of the library roots");
@@ -374,7 +352,7 @@ impl Core {
 
     /// Forces a pack to Music or SFX, or (with `None`) clears the override.
     pub fn pack_kind_override(
-        &self,
+        self: &Arc<Self>,
         pack: &str,
         kind: Option<TrackKindDto>,
     ) -> Result<(), AppError> {
@@ -465,6 +443,13 @@ impl Core {
     }
 }
 
+/// The folder's own name, or the whole path for a drive root (`E:\`).
+fn root_name(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned())
+}
+
 fn root_dto(status: &RootStatus, track_count: u32) -> RootDto {
     let (state, current_path, error, rebind) = match &status.state {
         RootState::Online { path } => (RootStateDto::Online, Some(path_string(path)), None, None),
@@ -483,7 +468,9 @@ fn root_dto(status: &RootStatus, track_count: u32) -> RootDto {
             None,
         ),
     };
+    let name_source = current_path.as_deref().unwrap_or(&status.root.display_path);
     RootDto {
+        name: root_name(name_source),
         id: status.root.id.0,
         volume_id: status.root.volume_id.0,
         volume_label: status.volume_label.clone(),

@@ -44,9 +44,9 @@ const song = row({
   group_type: "song",
   name: "Rain on Tombstones",
   members: [
-    { audio_id: 10, label: "Main", duration_sec: 200, embedded: true, online: true, is_best: true },
-    { audio_id: 11, label: "Intensity 1", duration_sec: 200, embedded: false, online: true, is_best: false },
-    { audio_id: 12, label: "Cut 30", duration_sec: 30, embedded: false, online: true, is_best: false },
+    { audio_id: 10, label: "Main", duration_sec: 200, embedded: true, online: true, is_best: true, role: "main" },
+    { audio_id: 11, label: "Intensity 1", duration_sec: 200, embedded: false, online: true, is_best: false, role: "version" },
+    { audio_id: 12, label: "Cut 30", duration_sec: 30, embedded: false, online: true, is_best: false, role: "loop_of_main" },
   ],
 });
 const second = row({ group_id: 2, name: "Hollow Chapel" });

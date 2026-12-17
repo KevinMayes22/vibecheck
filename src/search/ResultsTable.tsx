@@ -35,10 +35,18 @@ function expanderLabel(row: ResultRowDto): string | null {
   return null;
 }
 
-/** Caption beside a member's name. */
-function memberCaption(row: ResultRowDto, m: RowMemberDto): string {
-  if (row.group_type === "takes") return m.is_best ? "Best take" : "Take";
-  return /^cut\b/i.test(m.label) ? "Loop of Main" : "Version";
+/** Caption beside a member's name; the backend says what the member is. */
+function memberCaption(m: RowMemberDto): string {
+  switch (m.role) {
+    case "take":
+      return m.is_best ? "Best take" : "Take";
+    case "loop_of_main":
+      return "Loop of Main";
+    case "main":
+      return "Main";
+    case "version":
+      return "Version";
+  }
 }
 
 export function VibePill({ row, total, playing }: { row: ResultRowDto; total: number; playing: boolean }) {
@@ -164,7 +172,6 @@ function ResultRow({ row, index, total }: { row: ResultRowDto; index: number; to
   const playingAudio = useSearchStore((s) => s.playing?.audioId ?? null);
   const active = useSearchStore((s) => s.activeIndex === index);
   const expanded = useSearchStore((s) => s.expanded.includes(row.group_id));
-  const driveLabel = useSearchStore((s) => s.driveLabels[row.audio_id]);
   const { play, reveal, toggleStar, toggleExpanded, moreLikeThis, setActive } = useSearchStore.getState();
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -215,7 +222,7 @@ function ResultRow({ row, index, total }: { row: ResultRowDto; index: number; to
               <span className="flex h-5 flex-none items-center gap-1.5 rounded-xs border border-rule-strong px-1.5">
                 <Unplug aria-hidden size={12} strokeWidth={1.75} />
                 <span className={CAPTION}>Offline</span>
-                {driveLabel && <span className="text-bone-300">{driveLabel}</span>}
+                {row.volume_label && <span className="text-bone-300">{row.volume_label}</span>}
               </span>
             )}
             <PackBadge row={row} showSong={isSong} />
@@ -300,7 +307,7 @@ function MemberRow({ row, member, last }: { row: ResultRowDto; member: RowMember
       </span>
       <span role="cell" className={`flex min-w-0 items-center gap-2 text-body ${offline ? "text-bone-500" : "text-bone-300"}`}>
         <span className="truncate">{name}</span>
-        <span className={`${CAPTION} flex-none`}>{memberCaption(row, member)}</span>
+        <span className={`${CAPTION} flex-none`}>{memberCaption(member)}</span>
       </span>
       <span role="cell" className={`${CAPTION} ${WIDE}`}>
         {KIND_LABEL[row.kind]}

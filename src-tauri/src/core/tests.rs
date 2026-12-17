@@ -466,12 +466,14 @@ fn stars_and_shortlist_survive_offline_and_flag_it() {
     assert_eq!(list[0].audio_id, audio);
     assert_eq!(list[0].pack, "Pack One");
     assert!(list[0].online);
+    assert_eq!(list[0].volume_label, None);
 
     e.volumes.unplug(&e.key);
     e.core.refresh_roots().unwrap();
     let list = e.core.shortlist_list().unwrap();
     assert_eq!(list.len(), 1);
     assert!(!list[0].online);
+    assert_eq!(list[0].volume_label.as_deref(), Some("Samples"));
 
     e.core.unstar(group).unwrap();
     assert!(e.core.shortlist_list().unwrap().is_empty());

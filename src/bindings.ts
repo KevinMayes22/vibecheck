@@ -1026,6 +1026,8 @@ export type ShortlistEntryDto = {
 	bpm?: number | null,
 	/**  On a connected drive. */
 	online: boolean,
+	/**  The drive to name in "Connect {volume_label} to play", set when the entry is not online. */
+	volume_label?: string | null,
 	/**  Members of the group. */
 	member_count: number,
 	/**  When it was starred (unix seconds). */

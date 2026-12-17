@@ -1079,6 +1079,8 @@ pub struct ShortlistEntryDto {
     pub bpm: Option<f64>,
     /// On a connected drive.
     pub online: bool,
+    /// The drive to name in "Connect {volume_label} to play", set when the entry is not online.
+    pub volume_label: Option<String>,
     /// Members of the group.
     pub member_count: u32,
     /// When it was starred (unix seconds).

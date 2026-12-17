@@ -388,6 +388,7 @@ impl Core {
     /// The shortlist, most recently starred first. Rows on a disconnected drive are flagged `online: false` but kept.
     pub fn shortlist_list(&self) -> Result<Vec<ShortlistEntryDto>, AppError> {
         let available = self.available_root_ids();
+        let roots = read(&self.roots);
         let store = lock(&self.store);
         let mut entries = Vec::new();
         for (group_id, starred_at) in store.list_starred()? {
@@ -402,6 +403,23 @@ impl Core {
                 .or_else(|| group.members.first());
             let Some(member) = member else { continue };
             let facts = store.audio_facts(&[member.audio_id])?.pop();
+            let online = facts
+                .as_ref()
+                .is_some_and(|f| f.roots.iter().any(|r| available.contains(r)));
+            // The drive to name in "Connect {drive} to play", as search rows get it.
+            let volume_label = if online {
+                None
+            } else {
+                facts.as_ref().and_then(|f| {
+                    f.roots.iter().find_map(|root| {
+                        roots
+                            .statuses
+                            .iter()
+                            .find(|s| s.root.id == *root)
+                            .map(|s| s.volume_label.clone())
+                    })
+                })
+            };
             entries.push(ShortlistEntryDto {
                 group_id: group.id.0,
                 group_type: group.group_type.into(),
@@ -415,9 +433,8 @@ impl Core {
                 artist: facts.as_ref().and_then(|f| f.artist.clone()),
                 album: facts.as_ref().and_then(|f| f.album.clone()),
                 bpm: facts.as_ref().and_then(|f| f.bpm),
-                online: facts
-                    .as_ref()
-                    .is_some_and(|f| f.roots.iter().any(|r| available.contains(r))),
+                online,
+                volume_label,
                 member_count: u32::try_from(group.members.len()).unwrap_or(u32::MAX),
                 starred_at,
             });

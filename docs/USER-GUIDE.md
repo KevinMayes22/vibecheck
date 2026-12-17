@@ -73,7 +73,9 @@ Supported audio: WAV, MP3, FLAC, OGG, AIFF and M4A (AAC/ALAC). Archives: `.zip` 
 - If a folder disappears from a drive that is connected, VibeCheck asks what to do before removing anything.
 - The sidebar shows each drive's online or offline state.
 
-**Reconnected drives rescan automatically.** When a drive comes back, its folders rescan about 5 seconds later, at most once every 2 minutes per folder. VibeCheck also rescans your folders when it starts. Both happen only while **Auto-rescan on start and drive connect** is on in Settings → Library (it is on by default). **Re-scan** on a folder still works at any time.
+**Reconnected drives rescan automatically.** When a drive comes back, its folders rescan about 5 seconds later, at most once every 2 minutes per folder. VibeCheck also rescans your folders when it starts. Both happen only while **Auto-rescan on start and drive connect** is on in Settings → Library (it is on by default); the same goes for catching up after a rules or model update. The one exception is a model update you accepted: its re-index goes on in the background either way. **Re-scan** on a folder still works at any time.
+
+While a scan runs, the search page says how far it has got ("Indexing … checked N of about M tracks"). Search works meanwhile, and the results refresh every few seconds as tracks are added.
 
 ## Searching
 
@@ -115,7 +117,7 @@ The first play from a nested zip prepares the inner zip. It shows "Preparing pac
 
 ## Shortlist
 
-Click the star on a result or in the player to add a track to your **Shortlist**. The sidebar shows the count. The shortlist is one flat list and is saved between sessions.
+Click the star on a result or in the player to add a track to your **Shortlist**. The sidebar shows the count. The shortlist is one flat list and is saved between sessions. Its rows work like search results: **+N versions** opens a song's versions, the arrow keys move through the list, Enter plays, and **Previous** and **Next** in the player walk the shortlist when you started playing from it. A shortlisted track starts at the best-matching part of your latest search, if there is one, otherwise at the start.
 
 ## Settings
 
@@ -125,7 +127,7 @@ Click the star on a result or in the player to add a track to your **Shortlist**
 - **Models:** download, verify, import and update the model. See [First run: the model](#first-run-the-model).
 - **Models → Open folder** opens the models folder.
 - **Hugging Face token:** optional. Not needed for the current model.
-- **About:** version and third-party notices.
+- **About:** version, **Third-party notices** and **Open logs folder** (see [Logs for bug reports](#logs-for-bug-reports)).
 
 ## Data, privacy and where things live
 
@@ -150,14 +152,14 @@ To start over, quit VibeCheck and delete `%LOCALAPPDATA%\VibeCheck\library.db` (
 
 ## Logs for bug reports
 
-Logs are in `%LOCALAPPDATA%\VibeCheck\logs\` (paste that into the Explorer address bar or Win+R). The current log is `vibecheck.log`. When it reaches 10 MB it rolls over to `vibecheck.log.1` and so on, keeping five files.
+Settings → About → **Open logs folder** opens `%LOCALAPPDATA%\VibeCheck\logs\` in Explorer (you can also paste that path into the Explorer address bar or Win+R). The current log is `vibecheck.log`. When it reaches 10 MB it rolls over to `vibecheck.log.1` and so on, keeping five files.
 
 For a bug report, attach the newest `vibecheck.log` and note what you were doing. Logs never contain your Hugging Face token or the full contents of audio files. They **do** contain file paths and file names, so check them before you share them.
 
 ## Upgrades
 
 - **Model updates:** when a new version uses a newer model, VibeCheck offers **Update** or **Later**. The old model keeps serving searches until the re-index finishes. Then VibeCheck switches over and deletes the old model's files. For a moment during the switch, a search can say the engine is still loading. Search again in a few seconds.
-- **Re-check:** the first launch after an upgrade re-checks the whole library once: it reads each folder again and opens its zips, so any grouping changes apply. Nothing is re-embedded, so it is quicker than a first scan.
+- **Re-check:** the first launch after an upgrade re-checks the whole library once: it reads each folder again and opens its zips, so any grouping changes apply. Nothing is re-embedded, so it is quicker than a first scan. With **Auto-rescan** turned off it waits until you press **Re-scan** on a folder.
 
 ## Uninstall
 
@@ -179,8 +181,10 @@ The audio files in your music folders are never touched.
 | Symptom | What to do |
 |---|---|
 | SmartScreen says "Windows protected your PC" | **More info → Run anyway**. The installer is unsigned. |
-| Search says the engine is loading | Wait a few seconds. If it persists, check Settings → Models and the logs. |
+| Search says the engine is loading | Wait a few seconds; the banner above the results says which step it is on. If it says the engine **could not start**, try **Try on the CPU** in the banner, or open the logs folder from it. |
+| VibeCheck shows a box saying it could not open its library and closes | Another copy may be running, or the library file is locked or damaged. Close other copies and start again. The logs folder has the details. |
 | Model download stopped or a file says **Corrupt** | Click the file to download it again. Downloads resume. Or use **Import from file…**. |
+| A banner says it is running on the CPU | DirectML (the GPU path) could not start, so Automatic fell back. Searches and scans still work, only slower. Settings → Inference shows the reason. |
 | Results are slow and the device says CPU | Settings → Inference shows the active device. *Automatic* falls back to CPU when DirectML cannot start. The log records the device the encoder loaded on. |
 | A file is missing from results | Check **Scan errors** in the sidebar. Corrupt files, encrypted zip entries and zips nested more than one level are listed there. |
 | Tracks are greyed out | Their drive is disconnected. Connect it. VibeCheck rescans it when it reconnects. |

@@ -542,27 +542,6 @@ fn announce_due(
     }
 }
 
-#[cfg(test)]
-mod announce_tests {
-    use super::*;
-
-    #[test]
-    fn a_scan_announces_new_tracks_at_most_every_few_seconds() {
-        let t0 = Instant::now();
-        let root = RootId(1);
-        assert!(!announce_due(None, t0, root, 0), "nothing embedded yet");
-        assert!(announce_due(None, t0, root, 1));
-        let last = Some((t0, root, 5));
-        let soon = t0 + Duration::from_secs(1);
-        let later = t0 + SCAN_REFRESH_EVERY;
-        assert!(!announce_due(last, soon, root, 9), "too soon");
-        assert!(!announce_due(last, later, root, 5), "no news");
-        assert!(announce_due(last, later, root, 6));
-        // Another root's scan starts its own series.
-        assert!(announce_due(last, soon, RootId(2), 1));
-    }
-}
-
 fn outcome_name(outcome: &ScanOutcome) -> &'static str {
     match outcome {
         ScanOutcome::Completed { .. } => "completed",
@@ -586,5 +565,26 @@ fn resolve_error(e: ResolveMissingError) -> AppError {
         ),
         ResolveMissingError::Volume(e) => e.into(),
         ResolveMissingError::Store(e) => e.into(),
+    }
+}
+
+#[cfg(test)]
+mod announce_tests {
+    use super::*;
+
+    #[test]
+    fn a_scan_announces_new_tracks_at_most_every_few_seconds() {
+        let t0 = Instant::now();
+        let root = RootId(1);
+        assert!(!announce_due(None, t0, root, 0), "nothing embedded yet");
+        assert!(announce_due(None, t0, root, 1));
+        let last = Some((t0, root, 5));
+        let soon = t0 + Duration::from_secs(1);
+        let later = t0 + SCAN_REFRESH_EVERY;
+        assert!(!announce_due(last, soon, root, 9), "too soon");
+        assert!(!announce_due(last, later, root, 5), "no news");
+        assert!(announce_due(last, later, root, 6));
+        // Another root's scan starts its own series.
+        assert!(announce_due(last, soon, RootId(2), 1));
     }
 }

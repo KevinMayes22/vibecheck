@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "default_model": "xenova-clap-htsat-unfused",
+  "models": [
+    {
+      "id": "xenova-clap-htsat-unfused",
+      "display_name": "CLAP HTSAT (unfused), ONNX by Xenova",
+      "revision": "c28f2883575e590e04d3146ff0713c2448d691ba",
+      "model_page_url": "https://huggingface.co/Xenova/clap-htsat-unfused",
+      "files": [
+        {
+          "role": "audio_encoder",
+          "path": "onnx/audio_model.onnx",
+          "url": "https://huggingface.co/Xenova/clap-htsat-unfused/resolve/c28f2883575e590e04d3146ff0713c2448d691ba/onnx/audio_model.onnx",
+          "sha256": "a1c2b43c44f71e0fa841a4b86700886c199bf87699ea45632c4d831bc6c88957",
+          "size": 117528416
+        },
+        {
+          "role": "text_encoder",
+          "path": "onnx/text_model.onnx",
+          "url": "https://huggingface.co/Xenova/clap-htsat-unfused/resolve/c28f2883575e590e04d3146ff0713c2448d691ba/onnx/text_model.onnx",
+          "sha256": "6df7c51f2d78e236a03f2b816e613d538c815639d13644fe7c2124f439da9648",
+          "size": 501513769
+        },
+        {
+          "role": "tokenizer",
+          "path": "tokenizer.json",
+          "url": "https://huggingface.co/Xenova/clap-htsat-unfused/resolve/c28f2883575e590e04d3146ff0713c2448d691ba/tokenizer.json",
+          "sha256": "dc239041d98de27ffc3975473a1a23e3db4c937b23c138c38bbc66588bd247e5",
+          "size": 2108774
+        },
+        {
+          "role": "preprocessor_config",
+          "path": "preprocessor_config.json",
+          "url": "https://huggingface.co/Xenova/clap-htsat-unfused/resolve/c28f2883575e590e04d3146ff0713c2448d691ba/preprocessor_config.json",
+          "sha256": "9739f58296aa6f9ac18008fd0150fb2649bc554985fbde86d0a4041c882ac753",
+          "size": 541
+        }
+      ]
+    }
+  ]
+}

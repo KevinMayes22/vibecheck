@@ -2,6 +2,7 @@
 
 pub mod archive;
 pub mod audio;
+pub mod eval;
 pub mod model;
 pub mod models;
 pub mod scan;

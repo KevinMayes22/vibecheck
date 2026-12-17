@@ -1,0 +1,118 @@
+# Coordinator DRAFT of the VC-11 eval queries (backlog/eval-queries-draft.md), in eval/queries.toml format.
+# NOT yet corrected by the owner: expected rows are guesses from titles. VC-11 turns the corrected version into
+# eval/queries.toml. Music rows: name is the full song name as indexed ("Jazz Vol2 Rainy Day"); SFX rows: pack is the
+# category ("Animals" is contained in "Animals Sound FX Pack") and name the take-group / single name.
+library = "E:/Ovani Music"
+
+[[query]]
+text = "rainy day jazz in a smoky bar"
+kind = "music"
+expect = [{ name = "Jazz Vol2 Rainy Day" }]
+also = [{ name = "Jazz Vol2 In A Mood" }]
+
+[[query]]
+text = "chill lo-fi beat for studying with a cup of tea"
+kind = "music"
+expect = [{ name = "Lo-Fi Vol2 Milky Tea" }]
+also = [{ name = "Lo-Fi Vol2 Cafe de Bard" }]
+
+[[query]]
+text = "cozy coffee shop background music"
+kind = "music"
+expect = [{ name = "Casual Vol3 Fresh Brew" }]
+also = [{ name = "Lo-Fi Vol2 Cafe de Bard" }]
+
+[[query]]
+text = "epic battle with huge drums and choir"
+kind = "music"
+expect = [{ name = "Epic Vol2 Conqueror" }]
+also = [{ name = "Epic Vol2 Troops" }]
+
+[[query]]
+text = "secret agent sneaking around at night"
+kind = "music"
+expect = [{ name = "SpyFlick Secret Missions" }]
+also = [{ name = "SpyFlick Dark Nights" }]
+
+[[query]]
+text = "80s neon shopping mall synthwave"
+kind = "music"
+expect = [{ name = "80s Vol2 Neon Mall" }]
+also = [{ name = "80s Vol2 Payphone" }]
+
+[[query]]
+text = "retro 8-bit video game title screen"
+kind = "music"
+expect = [{ name = "Chiptune Vol4 Start" }]
+also = [{ name = "Chiptune Vol4 Complete" }]
+
+[[query]]
+text = "gentle sad piano and strings saying goodbye"
+kind = "music"
+expect = [{ name = "OrchAmbient Vol2 Sayonara" }]
+also = [{ name = "OrchAmbient Vol2 Tears" }]
+
+[[query]]
+text = "city at night in the rain, ambient pads"
+kind = "music"
+expect = [{ name = "Ambient Vol6 City Rain" }]
+
+[[query]]
+text = "lonely bard playing a lute in a tavern"
+kind = "music"
+expect = [{ name = "Fantasy Vol5 Lonely Bard" }]
+also = [{ name = "Fantasy Vol5 Cabin Lunch" }]
+
+[[query]]
+text = "groovy funk on a sunny day"
+kind = "music"
+expect = [{ name = "Funk Sunny Days" }]
+also = [{ name = "Funk Move Your Feet" }]
+
+[[query]]
+text = "dreamy heavenly choir floating in the clouds"
+kind = "music"
+expect = [{ name = "Ethereal Cloud Cathedral" }]
+also = [{ name = "Ethereal Golden Clouds" }]
+
+[[query]]
+text = "lion roaring"
+kind = "sfx"
+expect = [{ pack = "Animals", name = "Old Lion Roar" }]
+
+[[query]]
+text = "cat purring up close"
+kind = "sfx"
+expect = [{ pack = "Animals", name = "Cat Purr Close" }]
+
+[[query]]
+text = "ship's bell ringing"
+kind = "sfx"
+expect = [{ pack = "Seafaring", name = "Ship Bell" }]
+
+[[query]]
+text = "pirate cannon firing"
+kind = "sfx"
+expect = [{ pack = "Seafaring", name = "Cannon Ball" }]
+also = [{ pack = "Seafaring", name = "Cannon Ready" }]
+
+[[query]]
+text = "glass window shattering"
+kind = "sfx"
+expect = [{ pack = "Destruction", name = "Glass Shatter Light" }]
+
+[[query]]
+text = "cartoon spring boing"
+kind = "sfx"
+expect = [{ pack = "Comedy", name = "Cartoon Boing" }]
+
+[[query]]
+text = "crowd cheering in a stadium"
+kind = "sfx"
+expect = [{ pack = "Crowds", name = "Cheers" }]
+also = [{ pack = "Crowds", name = "Big Crowd Loop" }]
+
+[[query]]
+text = "helicopter flying in the distance"
+kind = "sfx"
+expect = [{ pack = "Flying Vehicles", name = "Distant Helicopter Loop" }]

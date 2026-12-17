@@ -61,6 +61,7 @@ mod migrations;
 mod prune;
 pub mod relpath;
 mod roots;
+mod stats;
 #[cfg(test)]
 mod tests;
 
@@ -79,6 +80,7 @@ pub use groups::{Group, GroupMember, GroupMemberSpec, GroupSpec};
 pub use meta::ScanError;
 pub use prune::{PruneReport, RootAvailability};
 pub use roots::{AddRootOutcome, Root, Volume};
+pub use stats::LibraryStats;
 
 /// Result alias for store operations.
 pub type Result<T, E = StoreError> = std::result::Result<T, E>;

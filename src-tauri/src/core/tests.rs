@@ -815,9 +815,125 @@ fn zip_entries_play_from_the_extract_cache_and_reveal_and_extract_work() {
 
     let info = e.core.extract_cache_info().unwrap();
     assert!(info.bytes >= content.len() as u64);
+    // The file being played is pinned: clearing the cache leaves it under the player's `<audio>`...
     let cleared = e.core.extract_cache_clear().unwrap();
-    assert!(cleared.removed >= 1);
+    assert_eq!(cleared.removed, 0);
+    assert_eq!(fs::read(&cached).unwrap(), content);
+    // ...until the player moves on to another track (here a loose file, which needs no cache).
+    let (other, _) = e.loose_track(root, "next.wav", b"RIFFnext", 1);
+    assert_eq!(
+        e.core.prepare_audio("req-next", other).unwrap().source,
+        PreparedSourceDto::Loose
+    );
+    assert!(e.core.extract_cache_clear().unwrap().removed >= 1);
     assert_eq!(e.core.extract_cache_info().unwrap().bytes, 0);
+}
+
+/// An entry "Song/Main.wav" of `pack.zip` in the test library; returns its audio id.
+fn zipped_track(e: &Env, root: i64, content: &[u8]) -> i64 {
+    zipped_track_in(e, root, "pack.zip", content)
+}
+
+/// An entry "Song/Main.wav" of the zip `zip_name` in the test library; returns its audio id.
+fn zipped_track_in(e: &Env, root: i64, zip_name: &str, content: &[u8]) -> i64 {
+    write_zip(
+        &e.mount.join("Music").join(zip_name),
+        &[("Song/Main.wav", content)],
+    );
+    let container = {
+        let store = lock(&e.core.store);
+        let generation = store.begin_generation().unwrap();
+        store
+            .ensure_container(
+                RootId(root),
+                &ContainerSource::OnDisk {
+                    rel_path: zip_name.into(),
+                },
+                generation,
+            )
+            .unwrap()
+    };
+    e.record(
+        root,
+        content,
+        LocationSource::Entry {
+            container_id: container.id,
+            entry_path: "Song/Main.wav".into(),
+        },
+        "Main",
+        0,
+    )
+    .0
+}
+
+#[test]
+fn drag_out_hands_the_os_a_backend_resolved_stable_file() {
+    let e = env();
+    let root = e.add_root();
+    let content: &[u8] = b"RIFF-zipped-audio";
+    let zipped = zipped_track(&e, root, content);
+    let (loose, _) = e.loose_track(root, "a.wav", b"RIFFaaaa", 1);
+
+    // Nothing is draggable until it was prepared, and only the prepared audio is.
+    assert!(matches!(
+        e.core.start_drag_out(zipped),
+        Err(AppError::InvalidArgument { .. })
+    ));
+    e.core.drag_out_prepare("d1", loose).unwrap();
+    assert!(matches!(
+        e.core.start_drag_out(zipped),
+        Err(AppError::InvalidArgument { .. })
+    ));
+    e.core.start_drag_out(loose).unwrap();
+    assert_eq!(
+        e.host.dragged.lock().unwrap().clone(),
+        vec![e.mount.join("Music").join("a.wav")],
+        "a loose file is dragged in place, never copied"
+    );
+
+    // A zip entry is dragged from a copy outside the extract cache, which survives the cache being emptied.
+    e.core.drag_out_prepare("d2", zipped).unwrap();
+    e.core.start_drag_out(zipped).unwrap();
+    let dragged = e.host.dragged.lock().unwrap().last().cloned().unwrap();
+    let paths = AppPaths::under(e.tmp.path());
+    assert!(dragged.starts_with(paths.dragout()));
+    assert!(!dragged.starts_with(paths.extracted()));
+    e.core.extract_cache_clear().unwrap();
+    assert_eq!(fs::read(&dragged).unwrap(), content);
+    // Dragging it again reuses the copy.
+    e.core.drag_out_prepare("d3", zipped).unwrap();
+    e.core.start_drag_out(zipped).unwrap();
+    assert_eq!(e.host.dragged.lock().unwrap().last(), Some(&dragged));
+    assert_eq!(fs::read_dir(dragged.parent().unwrap()).unwrap().count(), 1);
+}
+
+#[test]
+fn extract_to_refuses_the_apps_own_data_folders() {
+    let e = env();
+    let root = e.add_root();
+    let (audio, _) = e.loose_track(root, "a.wav", b"RIFFaaaa", 0);
+    let paths = AppPaths::under(e.tmp.path());
+    for dest in [
+        paths.extracted(),
+        paths.local.join("anything"),
+        paths.dragout(),
+        paths.roaming.clone(),
+    ] {
+        assert!(
+            matches!(
+                e.core.extract_audio_to("r", audio, &path_string(&dest)),
+                Err(AppError::InvalidArgument { .. })
+            ),
+            "{} must be refused",
+            dest.display()
+        );
+    }
+    assert_eq!(
+        fs::read_dir(paths.extracted().join("audio"))
+            .unwrap()
+            .count(),
+        0
+    );
 }
 
 #[test]
@@ -1053,4 +1169,39 @@ fn adding_a_root_scans_it_and_search_finds_the_tracks() {
     let again = wait_for_scan_finished(&e.host, "the re-scan");
     assert_eq!(again.progress.embedded, 0, "{:?}", again.progress);
     assert!(again.progress.skipped >= 8);
+}
+
+#[test]
+fn older_prepare_finishing_later_does_not_displace_the_newer_pin() {
+    let e = env();
+    let root = e.add_root();
+    let a = zipped_track_in(&e, root, "a.zip", b"RIFF-track-a");
+    let b = zipped_track_in(&e, root, "b.zip", b"RIFF-track-b-longer");
+
+    // Play A starts (slow: preparing its pack) and takes its number...
+    let seq_a = e.core.play_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let (_, source) = e
+        .core
+        .resolve(vc_core::store::AudioId(a), &e.core.statuses().unwrap())
+        .unwrap();
+    let playback::Source::Archive(location) = source else {
+        panic!("a zip entry resolves to an archive location");
+    };
+    let path_a = e.core.extract.get_pinned(&location, &mut |_| {}).unwrap();
+    // ...the user plays B meanwhile, and B finishes first and is pinned...
+    let path_b = PathBuf::from(e.core.prepare_audio("rb", b).unwrap().path);
+    assert!(e.core.extract.is_pinned(&path_b));
+    // ...then A finishes late: it must release itself and leave B pinned.
+    e.core.set_playing_pin(seq_a, Some(path_a.clone()));
+    assert!(
+        e.core.extract.is_pinned(&path_b),
+        "the newer play keeps its pin"
+    );
+    assert!(
+        !e.core.extract.is_pinned(&path_a),
+        "the stale play is released"
+    );
+    e.core.extract_cache_clear().unwrap();
+    assert!(path_b.exists(), "the playing file survives eviction");
+    assert!(!path_a.exists());
 }

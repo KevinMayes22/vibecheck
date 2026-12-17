@@ -53,6 +53,11 @@ impl AppPaths {
         self.local.join("extracted")
     }
 
+    /// `dragout\`: stable copies of zip entries handed to a DAW by drag-out (the extract cache may evict its own).
+    pub fn dragout(&self) -> PathBuf {
+        self.local.join("dragout")
+    }
+
     /// `spool\` (VC-13b's scans; created here so the folder exists).
     pub fn spool(&self) -> PathBuf {
         self.local.join("spool")
@@ -72,6 +77,7 @@ impl AppPaths {
             &self.logs(),
             &self.extracted(),
             &self.spool(),
+            &self.dragout(),
         ] {
             std::fs::create_dir_all(dir)?;
         }

@@ -152,6 +152,13 @@ pub struct Core {
     pub(crate) next_search_id: AtomicU32,
     pub(crate) recent: Mutex<VecDeque<RecentSearch>>,
     pub(crate) watcher: Mutex<Option<RootWatcher>>,
+    /// The extract-cache file the player is reading; pinned so no eviction pass deletes it under the `<audio>`.
+    pub(crate) playing_pin: Mutex<Option<PathBuf>>,
+    /// Number of the latest play request; a `prepare_audio` that finishes after a newer one started must not take
+    /// over the playing pin.
+    pub(crate) play_seq: AtomicU64,
+    /// The file `start_drag_out` will hand to the OS, prepared by `drag_out_prepare` (audio id, path).
+    pub(crate) drag_ready: Mutex<Option<(i64, PathBuf)>>,
 }
 
 impl Core {
@@ -200,6 +207,9 @@ impl Core {
             next_search_id: AtomicU32::new(1),
             recent: Mutex::new(VecDeque::new()),
             watcher: Mutex::new(None),
+            playing_pin: Mutex::new(None),
+            play_seq: AtomicU64::new(0),
+            drag_ready: Mutex::new(None),
         });
         core.start_scan_queue();
         Ok(core)

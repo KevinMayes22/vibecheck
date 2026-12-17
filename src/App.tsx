@@ -3,6 +3,7 @@ import { Toaster } from "./components/Toaster";
 import { LibraryPrompts } from "./library/Prompts";
 import { ScanErrorsDrawer } from "./library/ScanErrorsDrawer";
 import { useLibraryStore } from "./library-store";
+import { connectPlayer } from "./player-store";
 import { useAppStore } from "./store";
 import { Settings } from "./screens/Settings";
 import { Setup } from "./screens/Setup";
@@ -22,6 +23,9 @@ export function App() {
       void libraryDone.then((unlisten) => unlisten());
     };
   }, [connect, connectLibrary]);
+
+  // Row intents, "Preparing pack…" progress and the player's keys live as long as the app does.
+  useEffect(() => connectPlayer(), []);
 
   return (
     <>

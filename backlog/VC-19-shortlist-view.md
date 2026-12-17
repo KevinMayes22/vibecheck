@@ -22,3 +22,5 @@ See and audition starred tracks.
 
 ## Log
 - 2026-12-16 created.
+- 2026-12-17 coordinator (VC-18 review): AIFF can't play in WebView2 — transcode to WAV in prepare_audio (backend) so AIFF tracks play/drag; add a backend cancel for 'Preparing pack' (stop the wasted copy); prune old dragout\ copies (LRU or on startup); optionally store inner-zip identity so cached nested plays work offline.
+- 2026-12-17 coordinator: the VC-18 review backend follow-ups logged above (AIFF transcode, Preparing-pack cancel, dragout pruning, inner-zip identity) moved to a separate task (branch agent/vc-18-followups); VC-19 is the shortlist view only.

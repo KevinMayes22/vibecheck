@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default window capabilities: core only, plus native drag-out. File dialogs and Explorer are opened by the backend, so the webview needs no dialog or opener permission.",
+  "description": "Default window capabilities: core only. File dialogs, Explorer and native drag-out are started by the backend (paths never come from the webview), so the webview needs no dialog, opener or drag permission.",
   "windows": ["main"],
-  "permissions": ["core:default", "drag:default"]
+  "permissions": ["core:default"]
 }

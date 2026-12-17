@@ -93,6 +93,13 @@ export const commands = {
 	revealAudio: (requestId: string, audioId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("reveal_audio", { requestId, audioId }, options),
 	/** "Extract to...": a permanent copy of the track in `dest_dir` (outside the library). Returns the new file's path. */
 	extractAudioTo: (requestId: string, audioId: number, destDir: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("extract_audio_to", { requestId, audioId, destDir }, options),
+	/**
+	 * Gets the track ready for a native drag (a stable copy for a zip entry). Call it when the pointer goes down on a
+	 * drag handle; `start_drag_out` then starts the drag.
+	 */
+	dragOutPrepare: (requestId: string, audioId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("drag_out_prepare", { requestId, audioId }, options),
+	/** Starts the native file drag of the track `drag_out_prepare` made ready. Returns when the drag ends. */
+	startDragOut: (audioId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("start_drag_out", { audioId }, options),
 	/** Whether the track can be played now, checked against the drives right now. */
 	checkLocationOnline: (audioId: number, options?: InvokeOptions) => __TAURI_INVOKE<LocationOnlineDto>("check_location_online", { audioId }, options),
 	/** Size and limit of the extract cache. */

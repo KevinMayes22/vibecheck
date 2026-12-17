@@ -19,9 +19,15 @@
 //! # Concurrency
 //! The cache is `Sync`: share one instance (e.g. in an `Arc`). Requests for the same file are serialised (the second
 //! waits and then hits); requests for different files run in parallel. Lock order is always pack, then audio file.
+//!
+//! # Pins
+//! A file returned by [`ExtractCache::get`] can be evicted by a later request. The player holds the file it is playing
+//! open through the asset protocol, so it asks for [`ExtractCache::get_pinned`] and [`ExtractCache::unpin`]s it when it
+//! moves on: pinned files are skipped by every eviction pass (including `clear`).
+//!
 //! Only one process should use a cache directory at a time (the app is single-instance).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -137,6 +143,8 @@ pub struct ExtractCache {
     space: SpaceProbe,
     busy: Mutex<HashSet<String>>,
     freed: Condvar,
+    /// Keys of files kept from eviction, with how many holders.
+    pinned: Mutex<HashMap<String, usize>>,
 }
 
 /// Holds one cache file's key; other requests for it wait until this drops.
@@ -162,6 +170,7 @@ impl ExtractCache {
             space: |dir| fs4::available_space(dir),
             busy: Mutex::new(HashSet::new()),
             freed: Condvar::new(),
+            pinned: Mutex::new(HashMap::new()),
         };
         for sub in ["audio", "packs", "tmp"] {
             fs::create_dir_all(cache.dir.join(sub))?;
@@ -211,12 +220,60 @@ impl ExtractCache {
         loc: &ArchiveLocation,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<PathBuf, ArchiveError> {
+        self.get_inner(loc, progress, false)
+    }
+
+    /// Like [`ExtractCache::get`], and the returned file is pinned (never evicted) from before the call returns
+    /// until a matching [`ExtractCache::unpin`]. For the file the player is reading.
+    pub fn get_pinned(
+        &self,
+        loc: &ArchiveLocation,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<PathBuf, ArchiveError> {
+        self.get_inner(loc, progress, true)
+    }
+
+    /// Releases one pin on `path` (no effect if it is not pinned).
+    pub fn unpin(&self, path: &Path) {
+        let key = key_of(path);
+        let mut pinned = self.lock_pinned();
+        if let Some(count) = pinned.get_mut(&key) {
+            *count -= 1;
+            if *count == 0 {
+                pinned.remove(&key);
+            }
+        }
+    }
+
+    /// Whether `path` is pinned.
+    pub fn is_pinned(&self, path: &Path) -> bool {
+        self.lock_pinned().contains_key(&key_of(path))
+    }
+
+    fn pin(&self, path: &Path) {
+        *self.lock_pinned().entry(key_of(path)).or_insert(0) += 1;
+    }
+
+    fn lock_pinned(&self) -> MutexGuard<'_, HashMap<String, usize>> {
+        self.pinned.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn get_inner(
+        &self,
+        loc: &ArchiveLocation,
+        progress: &mut dyn FnMut(Progress),
+        pin: bool,
+    ) -> Result<PathBuf, ArchiveError> {
         let name = safe_file_name(&loc.entry);
         if let Some(id) = loc.expected {
             let path = self.audio_path(id, &name);
+            // Pinned while the file is still busy, so no eviction pass can slip in before the pin.
             let _busy = self.acquire(&path);
             if is_cached(&path, id.size) {
                 touch(&path);
+                if pin {
+                    self.pin(&path);
+                }
                 return Ok(path);
             }
         }
@@ -224,7 +281,7 @@ impl ExtractCache {
         let Some(inner_path) = &loc.inner_zip else {
             let entry = outer.find(&loc.entry)?;
             check_expected(loc, &entry)?;
-            let path = self.materialize(&mut outer, &entry, &name, progress)?;
+            let path = self.materialize(&mut outer, &entry, &name, pin, progress)?;
             self.evict_protecting(&[&path]);
             return Ok(path);
         };
@@ -248,7 +305,7 @@ impl ExtractCache {
             let mut inner = ZipReader::open_with(&pack, true)?;
             let entry = inner.find(&loc.entry)?;
             check_expected(loc, &entry)?;
-            self.materialize(&mut inner, &entry, &name, progress)?
+            self.materialize(&mut inner, &entry, &name, pin, progress)?
         };
         self.evict_protecting(&[&path, &pack]);
         Ok(path)
@@ -350,7 +407,8 @@ impl ExtractCache {
         let done = |total: u64, freed: u64| total <= limit && freed >= free_at_least;
         if !done(total, 0) {
             files.sort_by_key(|f| f.used);
-            let protected: HashSet<String> = protect.iter().map(|p| key_of(p)).collect();
+            let mut protected: HashSet<String> = protect.iter().map(|p| key_of(p)).collect();
+            protected.extend(self.lock_pinned().keys().cloned());
             for f in files {
                 if done(total, report.freed) {
                     break;
@@ -362,6 +420,10 @@ impl ExtractCache {
                 let Some(_busy) = self.try_acquire(key) else {
                     continue;
                 };
+                // A fill pins while holding the busy guard, so a pin taken after the snapshot above is visible now.
+                if self.is_pinned(&f.path) {
+                    continue;
+                }
                 if fs::remove_file(&f.path).is_ok() {
                     total -= f.len;
                     report.removed += 1;
@@ -390,6 +452,7 @@ impl ExtractCache {
         reader: &mut ZipReader<R>,
         entry: &ZipEntry,
         name: &str,
+        pin: bool,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<PathBuf, ArchiveError> {
         if entry.kind != EntryKind::Audio {
@@ -404,6 +467,9 @@ impl ExtractCache {
             touch(&path);
         } else {
             self.fill(reader, entry, &path, ProgressStage::Extracting, progress)?;
+        }
+        if pin {
+            self.pin(&path);
         }
         Ok(path)
     }

@@ -22,3 +22,4 @@ Friends can install and use it without asking.
 
 ## Log
 - 2026-12-16 created.
+- 2026-12-17 coordinator (VC-10 review): document whether the app honours or ignores the CLI's 'windowing' meta key (a CLI scan without --db stamps it on the app DB).

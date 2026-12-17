@@ -1,6 +1,6 @@
 # VC-11 eval queries — coordinator draft (owner to correct)
 
-Drafted 2026-12-16 from pack and track names in `E:\Ovani Music\Extracted` (read-only). Expected answers are guesses
+Owner approved as-is on 2026-12-17. Drafted 2026-12-16 from pack and track names in `E:\Ovani Music\Extracted` (read-only). Expected answers are guesses
 from titles, not from listening. The owner corrects them; VC-10/VC-11 turn the result into `eval/queries.toml`.
 Queries describe the sound rather than repeat the title, so they test audio understanding, not name matching.
 "Also OK" items count as hits for recall@10.

@@ -69,6 +69,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::prepare_audio,
             commands::reveal_audio,
             commands::extract_audio_to,
+            commands::drag_out_prepare,
+            commands::start_drag_out,
             commands::check_location_online,
             commands::extract_cache_info,
             commands::extract_cache_clear,
@@ -171,8 +173,6 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        // Native file drag-out (VC-18 calls it from the UI with a path from `prepare_audio`).
-        .plugin(tauri_plugin_drag::init())
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
             builder.mount_events(app)?;

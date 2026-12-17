@@ -12,11 +12,13 @@ import { device, engine, model, overview } from "./test-fixtures";
 import { bindings, emit } from "./test-bindings";
 import { useAppStore } from "./store";
 import { useSearchStore } from "./search-store";
+import { usePlayerStore } from "./player-store";
 import { useToastStore } from "./toast";
 
 const { commands } = bindings;
 const appInitial = useAppStore.getState();
 const searchInitial = useSearchStore.getState();
+const playerInitial = usePlayerStore.getState();
 
 function row(over: Partial<ResultRowDto> & { group_id: number }): ResultRowDto {
   return {
@@ -95,6 +97,7 @@ beforeEach(() => {
   bindings.listeners.clear();
   useAppStore.setState(appInitial, true);
   useSearchStore.setState(searchInitial, true);
+  usePlayerStore.setState(playerInitial, true);
   useToastStore.setState({ toast: null });
 });
 afterEach(() => {
@@ -222,7 +225,7 @@ describe("results table", () => {
     expect(within(s).getByText("72 BPM")).toBeTruthy();
   });
 
-  it("expands versions and takes and plays, reveals and drags members as intents", async () => {
+  it("expands versions and takes and plays and reveals members as intents", async () => {
     await boot();
     await searchFor("rain");
     fireEvent.click(screen.getByRole("button", { name: "+2 versions, show" }));
@@ -231,11 +234,10 @@ describe("results table", () => {
     expect(within(v).getByText("Version")).toBeTruthy();
     expect(within(screen.getByRole("row", { name: "Rain on Tombstones Cut 60" })).getByText("Loop of Main")).toBeTruthy();
     fireEvent.click(within(v).getByRole("button", { name: /^Play/ }));
-    expect(useSearchStore.getState().intent).toMatchObject({ action: "play", audioId: 11, groupId: 1, startSec: null });
+    expect(useSearchStore.getState().intent).toMatchObject({ action: "play", audioId: 11, groupId: 1, searchId: 1, startSec: null });
     fireEvent.click(within(v).getByRole("button", { name: /^Reveal/ }));
     expect(useSearchStore.getState().intent).toMatchObject({ action: "reveal", audioId: 11 });
-    fireEvent.dragStart(within(v).getByRole("button", { name: /^Drag/ }));
-    expect(useSearchStore.getState().intent).toMatchObject({ action: "drag", audioId: 11 });
+    expect(within(v).getByRole("button", { name: /^Drag/ })).toBeTruthy(); // the drag itself is covered in player.test.tsx
 
     fireEvent.click(screen.getByRole("button", { name: "2 takes, show" }));
     expect(within(screen.getByRole("row", { name: "Thunder Crack C" })).getByText("Best take")).toBeTruthy();
@@ -272,6 +274,15 @@ describe("results table", () => {
     await searchFor("rain", [offlineRow]);
     fireEvent.click(screen.getByRole("button", { name: "Play Crow Calls Distant" }));
     await waitFor(() => expect(useSearchStore.getState().intent).toMatchObject({ action: "play", audioId: 30 }));
+  });
+
+  it("shows the real reason when the drive check itself fails, not 'Connect the drive'", async () => {
+    commands.checkLocationOnline.mockRejectedValue({ kind: "other", message: "the share timed out" });
+    await boot();
+    await searchFor("rain", [offlineRow]);
+    fireEvent.click(screen.getByRole("button", { name: "Play Crow Calls Distant" }));
+    await waitFor(() => expect(useToastStore.getState().toast).toMatchObject({ text: "the share timed out", tone: "error" }));
+    expect(useSearchStore.getState().intent).toBeNull();
   });
 
   it("runs more like this on the row and can clear it", async () => {

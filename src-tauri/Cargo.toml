@@ -18,7 +18,8 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-dialog = "2.9"
-tauri-plugin-drag = "2.2"
+# Native file drag-out, started by the backend (`start_drag_out`): the webview has no drag permission.
+drag = "2.2"
 tauri-plugin-opener = "2.7"
 tauri-plugin-single-instance = "2.5"
 # Typed commands and events -> `src/bindings.ts` (exported in debug builds and by the `export_bindings` test).

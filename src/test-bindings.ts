@@ -31,7 +31,6 @@ export function mockBindings() {
     packsList: vi.fn((): Promise<unknown> => Promise.resolve([])),
     rootsList: vi.fn((): Promise<unknown> => Promise.resolve([])),
     packKindOverride: vi.fn(() => Promise.resolve(null)),
-    pickFolder: vi.fn((): Promise<unknown> => Promise.resolve(null)),
     rootAdd: vi.fn(),
     rebindConfirm: vi.fn(() => Promise.resolve(null)),
     rootRemove: vi.fn(() => Promise.resolve(null)),
@@ -43,6 +42,13 @@ export function mockBindings() {
     scanCancelAll: vi.fn(() => Promise.resolve(null)),
     scanQueue: vi.fn((): Promise<unknown> => Promise.resolve({ running: null, pending: [], awaiting_confirmation: [], progress: null })),
     scanErrorsList: vi.fn((_id: number): Promise<unknown[]> => Promise.resolve([])),
+    windowScores: vi.fn((_search: number, _audio: number): Promise<unknown> => Promise.resolve(null)),
+    prepareAudio: vi.fn((_request: string, audio: number): Promise<unknown> => Promise.resolve({ audio_id: audio, path: `C:\Lib\${audio}.wav`, source: "loose" })),
+    revealAudio: vi.fn((_request: string, _audio: number): Promise<unknown> => Promise.resolve(null)),
+    extractAudioTo: vi.fn((_request: string, _audio: number, dir: string): Promise<unknown> => Promise.resolve(`${dir}\a.wav`)),
+    dragOutPrepare: vi.fn((_request: string, _audio: number): Promise<unknown> => Promise.resolve(null)),
+    startDragOut: vi.fn((_audio: number): Promise<unknown> => Promise.resolve(null)),
+    pickFolder: vi.fn((_title: string | null): Promise<unknown> => Promise.resolve(null)),
     checkLocationOnline: vi.fn((_id: number): Promise<unknown> => Promise.resolve({ online: false, volume_label: null })),
   };
   const events = {
@@ -57,6 +63,7 @@ export function mockBindings() {
     rootOffline: event("root-offline"),
     rootMissing: event("root-missing"),
     rootUnconfirmed: event("root-unconfirmed"),
+    preparePackProgress: event("prepare-pack-progress"),
   };
   return { commands, events, listeners };
 }

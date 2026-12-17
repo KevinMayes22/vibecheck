@@ -1,7 +1,8 @@
 import type { ReactNode } from "react";
-import { ChevronRight, CircleAlert, LoaderCircle, Search, Settings as SettingsIcon } from "lucide-react";
+import { ChevronRight, CircleAlert, LoaderCircle, Search, Settings as SettingsIcon, Star } from "lucide-react";
 import { PlayerBar } from "../player/PlayerBar";
 import { SearchPane } from "../search/SearchPane";
+import { useSearchStore } from "../search-store";
 import { Wordmark } from "../components/Wordmark";
 import { formatApproxMb, percent } from "../format";
 import { defaultModel, useAppStore } from "../store";
@@ -28,6 +29,7 @@ function NavItem({ view, current, icon, label }: { view: View; current: View; ic
 
 /** Shelf + work area. Narrow-first: the 56 px icon rail, widening to the 248 px shelf at `lg` (1024 px). */
 export function Shell({ current, children }: { current: View; children: ReactNode }) {
+  const shortlisted = useSearchStore((s) => s.shortlist.length);
   return (
     <div className="flex h-screen flex-col">
       <div className="flex min-h-0 flex-1">
@@ -42,6 +44,7 @@ export function Shell({ current, children }: { current: View; children: ReactNod
           </div>
           <nav aria-label="Main" className="grid gap-0.5 p-2">
             <NavItem view="workspace" current={current} icon={<Search aria-hidden size={16} strokeWidth={1.75} />} label="Search" />
+            <NavItem view="shortlist" current={current} icon={<Star aria-hidden size={16} strokeWidth={1.75} />} label={`Shortlist (${shortlisted})`} />
           </nav>
           <nav aria-label="Settings" className="mt-auto grid border-t border-rule p-2">
             <NavItem view="settings" current={current} icon={<SettingsIcon aria-hidden size={16} strokeWidth={1.75} />} label="Settings" />

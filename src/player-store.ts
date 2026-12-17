@@ -337,18 +337,22 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     toggleStar: () => {
       const track = get().track;
       if (!track) return;
-      const row = useSearchStore.getState().response?.rows.find((r) => r.group_id === track.groupId);
+      const row = useSearchStore.getState().rowForGroup(track.groupId);
       if (row) {
+        set({ track: { ...track, starred: !row.starred } });
         useSearchStore.getState().toggleStar(row);
         return;
       }
-      // Played from somewhere else than the current results (the shortlist): star the group directly.
+      // Played from somewhere else than the results and the shortlist: star the group directly.
       const next = !track.starred;
       set({ track: { ...track, starred: next } });
-      (next ? commands.star(track.groupId) : commands.unstar(track.groupId)).catch((error: unknown) => {
-        set((s) => (s.track?.groupId === track.groupId ? { track: { ...s.track, starred: !next } } : {}));
-        report(error);
-      });
+      (next ? commands.star(track.groupId) : commands.unstar(track.groupId)).then(
+        () => void useSearchStore.getState().refreshShortlist(),
+        (error: unknown) => {
+          set((s) => (s.track?.groupId === track.groupId ? { track: { ...s.track, starred: !next } } : {}));
+          report(error);
+        },
+      );
     },
 
     reveal: (audioId) => {
@@ -422,7 +426,7 @@ function handleIntent(intent: PlayerIntent) {
   } else if (intent.action === "reveal") {
     player.reveal(intent.audioId);
   } else {
-    const row = useSearchStore.getState().response?.rows.find((r) => r.group_id === intent.groupId);
+    const row = useSearchStore.getState().rowForGroup(intent.groupId);
     if (row) player.play(trackFromRow(row, intent.audioId, intent.searchId), intent.startSec);
   }
 }

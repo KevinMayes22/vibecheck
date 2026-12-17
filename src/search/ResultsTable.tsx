@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
 import {
   Archive,
@@ -16,7 +16,7 @@ import {
 import type { ResultRowDto, RowMemberDto, TrackKindDto } from "../bindings";
 import { formatClock } from "../format";
 import { DragGrip } from "../components/DragGrip";
-import { useSearchStore } from "../search-store";
+import { shortlistRow, useSearchStore } from "../search-store";
 import { CAPTION } from "../ui";
 
 /** Wide: rank, play, title, kind, time, best, match, versions. Narrow (< 1024 px) drops rank, kind and best. */
@@ -160,9 +160,10 @@ function PlayButton({ playing, offline, label, onClick }: { playing: boolean; of
   );
 }
 
-function ResultRow({ row, index, total }: { row: ResultRowDto; index: number; total: number }) {
+/** One group. The shortlist (`shortlist`) shows it without the rank, the match pill or "More like this". */
+function ResultRow({ row, index, total, shortlist = false }: { row: ResultRowDto; index: number; total: number; shortlist?: boolean }) {
   const playingAudio = useSearchStore((s) => s.playing?.audioId ?? null);
-  const active = useSearchStore((s) => s.activeIndex === index);
+  const active = useSearchStore((s) => !shortlist && s.activeIndex === index);
   const expanded = useSearchStore((s) => s.expanded.includes(row.group_id));
   const driveLabel = useSearchStore((s) => s.driveLabels[row.audio_id]);
   const { play, reveal, toggleStar, toggleExpanded, moreLikeThis, setActive } = useSearchStore.getState();
@@ -193,13 +194,13 @@ function ResultRow({ row, index, total }: { row: ResultRowDto; index: number; to
         data-playing={playing || undefined}
         data-offline={offline || undefined}
         onClick={() => {
-          setActive(index);
+          if (!shortlist) setActive(index);
           play(row, row.audio_id, row.best_start_sec);
         }}
         className={`${GRID} group relative h-row cursor-pointer ${expanded ? "" : "border-b border-rule"} ${bg} ${active ? "shadow-[inset_2px_0_0_var(--color-bone-500)]" : ""}`}
       >
         <span role="cell" className={`${WIDE} flex justify-end pr-2 text-body tabular-nums ${playing ? "text-mark" : "text-bone-500"}`}>
-          {playing ? <AudioLines aria-label="Playing" size={16} strokeWidth={1.75} /> : offline ? <Unplug aria-label="Offline" size={16} strokeWidth={1.75} /> : row.rank}
+          {playing ? <AudioLines aria-label="Playing" size={16} strokeWidth={1.75} /> : offline ? <Unplug aria-label="Offline" size={16} strokeWidth={1.75} /> : shortlist ? null : row.rank}
         </span>
         <span role="cell" className="contents">
           <PlayButton playing={playing} offline={offline} label={title} onClick={() => play(row, row.audio_id, row.best_start_sec)} />
@@ -226,7 +227,14 @@ function ResultRow({ row, index, total }: { row: ResultRowDto; index: number; to
           <div
             className={`absolute right-0 top-1/2 -translate-y-1/2 items-center gap-1 pl-2 ${active ? "flex" : "hidden group-focus-within:flex group-hover:flex"} ${playing ? "bg-oxide-850" : "bg-oxide-900"}`}
           >
-            <RowActions row={row} title={title} offline={offline} onMore={() => moreLikeThis(row)} onStar={() => toggleStar(row)} onReveal={() => reveal(row, row.audio_id)} />
+            <RowActions
+              row={row}
+              title={title}
+              offline={offline}
+              onMore={shortlist ? undefined : () => moreLikeThis(row)}
+              onStar={() => toggleStar(row)}
+              onReveal={() => reveal(row, row.audio_id)}
+            />
           </div>
         </div>
 
@@ -240,7 +248,7 @@ function ResultRow({ row, index, total }: { row: ResultRowDto; index: number; to
           {formatClock(row.best_start_sec)}
         </data>
         <span role="cell" className="flex justify-center">
-          <VibePill row={row} total={total} playing={playing} />
+          {!shortlist && <VibePill row={row} total={total} playing={playing} />}
         </span>
         <span role="cell" className="flex justify-end">
           {expander && (
@@ -266,16 +274,18 @@ function ResultRow({ row, index, total }: { row: ResultRowDto; index: number; to
   );
 }
 
-function RowActions({ row, title, offline, onMore, onStar, onReveal }: { row: ResultRowDto; title: string; offline: boolean; onMore: () => void; onStar: () => void; onReveal: () => void }) {
+function RowActions({ row, title, offline, onMore, onStar, onReveal }: { row: ResultRowDto; title: string; offline: boolean; onMore?: () => void; onStar: () => void; onReveal: () => void }) {
   const stop = (fn: () => void) => (e: { stopPropagation: () => void }) => {
     e.stopPropagation();
     fn();
   };
   return (
     <>
-      <button type="button" aria-label={`More like ${row.name}`} title="More like this" onClick={stop(onMore)} className={ICON_BUTTON}>
-        <ScanSearch aria-hidden size={16} strokeWidth={1.75} />
-      </button>
+      {onMore && (
+        <button type="button" aria-label={`More like ${row.name}`} title="More like this" onClick={stop(onMore)} className={ICON_BUTTON}>
+          <ScanSearch aria-hidden size={16} strokeWidth={1.75} />
+        </button>
+      )}
       <button type="button" aria-label={row.starred ? `Remove ${row.name} from shortlist` : `Add ${row.name} to shortlist`} aria-pressed={row.starred} title="Shortlist" onClick={stop(onStar)} className={`${ICON_BUTTON} ${row.starred ? "text-bone-100" : ""}`}>
         <Star aria-hidden size={16} strokeWidth={1.75} fill={row.starred ? "currentColor" : "none"} />
       </button>
@@ -326,6 +336,59 @@ function Empty({ icon, lead, children }: { icon?: boolean; lead: string; childre
       {icon && <Search aria-hidden size={24} strokeWidth={1.5} />}
       <h2 className="m-0 text-title font-semibold text-bone-100">{lead}</h2>
       <div className="max-w-[52ch] text-body">{children}</div>
+    </div>
+  );
+}
+
+/** The column captions shared by the results and the shortlist (which has no Vibe match column). */
+function ColumnHeads({ shortlist = false }: { shortlist?: boolean }) {
+  return (
+    <div role="row" className={`${GRID} h-8 flex-none border-b border-rule-strong bg-oxide-950 ${CAPTION}`}>
+      <span role="columnheader" className={`${WIDE} text-right pr-2`}>
+        {shortlist ? null : "#"}
+      </span>
+      <span role="columnheader">
+        <span className="sr-only">Play</span>
+      </span>
+      <span role="columnheader">Title · Pack › Song</span>
+      <span role="columnheader" className={WIDE}>
+        Kind
+      </span>
+      <span role="columnheader" className="text-right">
+        Time
+      </span>
+      <span role="columnheader" className={`${WIDE} text-right`}>
+        Best
+      </span>
+      <span role="columnheader" className="text-center">
+        {shortlist ? null : "Vibe match"}
+      </span>
+      <span role="columnheader">
+        <span className="sr-only">Versions</span>
+      </span>
+    </div>
+  );
+}
+
+/** The shortlist (VC-19): starred groups, newest first (the backend's order), as the results rows without match. */
+export function ShortlistTable() {
+  const entries = useSearchStore((s) => s.shortlist);
+  const rows = useMemo(() => entries.map((e) => shortlistRow(e)), [entries]);
+  if (rows.length === 0) {
+    return (
+      <Empty lead="Your shortlist is empty">
+        Star a track in Search and it stays here, ready to audition.
+      </Empty>
+    );
+  }
+  return (
+    <div role="grid" aria-label="Shortlist" aria-rowcount={rows.length + 1} className="flex min-h-0 flex-1 flex-col">
+      <ColumnHeads shortlist />
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        {rows.map((row, i) => (
+          <ResultRow key={row.group_id} row={row} index={i} total={rows.length} shortlist />
+        ))}
+      </div>
     </div>
   );
 }
@@ -405,30 +468,7 @@ export function ResultsTable({ ready }: { ready: boolean }) {
       onKeyDown={onKeyDown}
       className={`flex min-h-0 flex-1 flex-col outline-offset-[-2px] ${loading ? "opacity-70" : ""}`}
     >
-      <div role="row" className={`${GRID} h-8 flex-none border-b border-rule-strong bg-oxide-950 ${CAPTION}`}>
-        <span role="columnheader" className={`${WIDE} text-right pr-2`}>
-          #
-        </span>
-        <span role="columnheader">
-          <span className="sr-only">Play</span>
-        </span>
-        <span role="columnheader">Title · Pack › Song</span>
-        <span role="columnheader" className={WIDE}>
-          Kind
-        </span>
-        <span role="columnheader" className="text-right">
-          Time
-        </span>
-        <span role="columnheader" className={`${WIDE} text-right`}>
-          Best
-        </span>
-        <span role="columnheader" className="text-center">
-          Vibe match
-        </span>
-        <span role="columnheader">
-          <span className="sr-only">Versions</span>
-        </span>
-      </div>
+      <ColumnHeads />
       <div className="min-h-0 flex-1 overflow-y-auto">
         {rows.map((row, i) => (
           <ResultRow key={row.group_id} row={row} index={i} total={rows.length} />

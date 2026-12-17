@@ -1013,3 +1013,21 @@ fn watcher_stops_on_drop() {
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
     ));
 }
+
+#[test]
+fn roots_absorbed_by_names_what_a_parent_would_merge_before_it_does() {
+    let s = store();
+    let (fake, key) = usb();
+    fake.mkdir(&key, "Other");
+    fake.mkdir(&key, "Music/Ovani/Pack");
+    let ovani = added_id(add(&s, &fake, r"E:\Music\Ovani").unwrap());
+    let sfx = added_id(add(&s, &fake, r"E:\Music\SFX").unwrap());
+    let other = added_id(add(&s, &fake, r"E:\Other").unwrap());
+    let below = |path: &str| roots_absorbed_by(&s, &fake, std::path::Path::new(path)).unwrap();
+    assert_eq!(below(r"E:\Music"), vec![ovani, sfx]);
+    assert_eq!(below(r"E:\"), vec![ovani, sfx, other]);
+    // A root itself, a folder with no root below it, and a folder on an unknown drive absorb nothing.
+    assert!(below(r"E:\Music\Ovani").is_empty());
+    assert!(below(r"E:\Music\Ovani\Pack").is_empty());
+    assert_eq!(s.list_roots().unwrap().len(), 3);
+}

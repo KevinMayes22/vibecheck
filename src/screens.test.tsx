@@ -272,6 +272,23 @@ describe("Settings → Models", () => {
     );
   });
 
+  it("auto-rescan is a setting, on by default", async () => {
+    const stored = {
+      device: "auto" as const,
+      caption_template: false,
+      query_template: "This is a piece of music that sounds like: {query}",
+      auto_rescan: true,
+      extract_cache_limit_mb: 10240,
+    };
+    commands.settingsGet.mockResolvedValue(stored);
+    commands.settingsSet.mockImplementation((s: unknown) => Promise.resolve(s));
+    await toSettings(model(["ready", "ready", "ready", "ready"]));
+    const toggle = screen.getByRole("checkbox", { name: "Auto-rescan on start and drive connect" });
+    expect((toggle as HTMLInputElement).checked).toBe(true);
+    fireEvent.click(toggle);
+    await waitFor(() => expect(commands.settingsSet).toHaveBeenCalledWith({ ...stored, auto_rescan: false }));
+  });
+
   it("lists the files, the storage path, and opens the folder", async () => {
     await toSettings(model(["ready", "ready", "ready", "ready"]));
     expect(screen.getAllByText("Ready")).toHaveLength(4);

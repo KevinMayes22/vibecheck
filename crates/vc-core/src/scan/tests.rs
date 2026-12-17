@@ -1154,3 +1154,55 @@ fn a_missing_root_noted_by_the_watcher_goes_through_the_same_decision() {
     assert_eq!(m.queue.snapshot().awaiting_confirmation.len(), 1);
     m.queue.resolve_missing_root(m.root, false).unwrap();
 }
+
+// ---- cheap rescans (VC-20) -------------------------------------------------------------------------------------
+
+#[test]
+fn a_zip_holding_undecodable_content_twice_is_not_reopened_by_every_rescan() {
+    let lib = Lib::new();
+    let broken = clip("corrupt_garbage.mp3");
+    lib.zip(
+        "Mixed.zip",
+        vec![
+            Item::File("A/broken.mp3", broken.clone()),
+            Item::File("B/broken.mp3", broken),
+            Item::File("C/ok.wav", sine(450.0, 1.0)),
+        ],
+    );
+    let first = lib.scan();
+    completed(&first);
+    assert_eq!(first.progress.zips_opened, 1);
+    assert!(first.progress.errors >= 1);
+    let errors = lib.store().list_scan_errors(lib.root).unwrap().len();
+
+    for _ in 0..2 {
+        let again = lib.scan();
+        completed(&again);
+        assert_eq!(
+            (again.progress.zips_opened, again.progress.zips_skipped),
+            (0, 1),
+            "{:?}",
+            again.progress
+        );
+        assert_eq!(
+            lib.store().list_scan_errors(lib.root).unwrap().len(),
+            errors
+        );
+    }
+}
+
+#[test]
+fn identical_content_twice_in_one_folder_is_skipped_by_a_rescan() {
+    let lib = Lib::new();
+    let tone = sine(440.0, 1.0);
+    lib.write("Fight SFX/Sword Combo A.wav", &tone);
+    lib.write("Fight SFX/Sword Combo B.wav", &tone);
+    lib.write("Fight SFX/Sword Combo C.wav", &sine(660.0, 1.0));
+    completed(&lib.scan());
+    let before = lib.windows_embedded();
+    let again = lib.scan();
+    completed(&again);
+    let p = &again.progress;
+    assert_eq!((p.embedded, p.skipped, p.errors), (0, 3, 0), "{p:?}");
+    assert_eq!(lib.windows_embedded(), before);
+}

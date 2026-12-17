@@ -28,6 +28,21 @@ use crate::events::{
 /// How long removing a root waits for its running scan to stop.
 const STOP_WAIT: Duration = Duration::from_secs(30);
 
+/// Keeps scans of some roots from being queued while they are removed or merged (see [`Core::begin_removal`]).
+pub(crate) struct RemovalGuard<'a> {
+    core: &'a Core,
+    roots: Vec<RootId>,
+}
+
+impl Drop for RemovalGuard<'_> {
+    fn drop(&mut self) {
+        let mut removing = lock(&self.core.removing);
+        for root in &self.roots {
+            removing.remove(root);
+        }
+    }
+}
+
 /// The scan queue's encoder. Each scan starts by following the app's scan model ([`Core::scan_model_id`]: the
 /// update being re-indexed to once it is downloaded, else the active model; VC-21); the audio graph is built the first
 /// time a batch needs it and kept until the queue runs dry, the device setting changes or the scan model changes.
@@ -176,37 +191,143 @@ impl Core {
         }
         self.check_scan_model()?;
         lock(&self.paused_roots).remove(&RootId(root_id));
-        Ok(self.queue()?.enqueue(RootId(root_id)).into())
+        Ok(self.enqueue_scan(RootId(root_id))?.into())
     }
 
     /// Queues every root whose files can be read now; returns how many were added to the queue.
     pub fn scan_all(&self) -> Result<u32, AppError> {
+        Ok(u32::try_from(self.queue_available_roots()?.len()).unwrap_or(u32::MAX))
+    }
+
+    /// Queues a scan of every readable root (not those being removed); returns the roots that were added.
+    fn queue_available_roots(&self) -> Result<Vec<RootId>, AppError> {
         self.ensure_roots_loaded()?;
         let mut ids: Vec<RootId> = self.available_root_ids().into_iter().collect();
         ids.sort_by_key(|r| r.0);
         if ids.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         self.check_scan_model()?;
         lock(&self.paused_roots).clear();
-        let queue = self.queue()?;
-        let queued = ids
-            .into_iter()
-            .filter(|id| queue.enqueue(*id) == Enqueued::Queued)
-            .count();
-        Ok(u32::try_from(queued).unwrap_or(u32::MAX))
+        let mut queued = Vec::new();
+        for id in ids {
+            if self.enqueue_scan(id).is_ok_and(|e| e == Enqueued::Queued) {
+                queued.push(id);
+            }
+        }
+        Ok(queued)
     }
 
-    /// Startup: re-scan the online roots when the setting is on and the model is installed (VC-20 refines
-    /// reconnects). Runs after the engine load so the first search is not slowed by a scan starting.
+    /// The one way a scan is queued: refused while the root is being removed or merged into another one, so a scan
+    /// cannot start for a root that is about to disappear.
+    pub(crate) fn enqueue_scan(&self, root: RootId) -> Result<Enqueued, AppError> {
+        let removing = lock(&self.removing);
+        if removing.contains(&root) {
+            return Err(AppError::not_found("root"));
+        }
+        Ok(self.queue()?.enqueue(root))
+    }
+
+    /// Marks `roots` as going away until the guard drops: no scan of them can be queued meanwhile.
+    pub(crate) fn begin_removal(&self, roots: &[RootId]) -> RemovalGuard<'_> {
+        lock(&self.removing).extend(roots.iter().copied());
+        RemovalGuard {
+            core: self,
+            roots: roots.to_vec(),
+        }
+    }
+
+    // ---- automatic re-scans ---------------------------------------------------------------------------------------
+
+    /// Startup: re-scan the online roots when the setting is on and the model is installed. Runs after the engine load
+    /// so the first search is not slowed by a scan starting.
     pub(crate) fn auto_rescan(&self) {
+        if !self.settings().auto_rescan {
+            tracing::info!("startup re-scan is off");
+            return;
+        }
+        match self.queue_available_roots() {
+            Ok(queued) => {
+                let now = Instant::now();
+                let mut gate = lock(&self.rescan);
+                for root in &queued {
+                    gate.queued(*root, now);
+                }
+                tracing::info!(queued = queued.len(), "startup re-scan queued");
+            }
+            Err(AppError::NoModel) => {
+                tracing::info!("startup re-scan skipped: no model installed");
+            }
+            Err(e) => tracing::warn!(error = %e, "cannot queue the startup re-scan"),
+        }
+    }
+
+    /// A root's drive reconnected: after it has stayed online for the settle time, queue one re-scan (setting on, not
+    /// already queued or running, none queued for it within the cooldown). A drive that flaps costs one scan.
+    pub(crate) fn schedule_reconnect_rescan(self: &Arc<Self>, root: RootId) {
         if !self.settings().auto_rescan {
             return;
         }
-        match self.scan_all() {
-            Ok(n) => tracing::info!(queued = n, "startup re-scan queued"),
-            Err(AppError::NoModel) => tracing::info!("startup re-scan skipped: no model installed"),
-            Err(e) => tracing::warn!(error = %e, "cannot queue the startup re-scan"),
+        let (token, settle) = {
+            let mut gate = lock(&self.rescan);
+            (gate.online(root), gate.settle)
+        };
+        let weak = Arc::downgrade(self);
+        spawn_named("vc-rescan-settle", move || {
+            std::thread::sleep(settle);
+            if let Some(core) = weak.upgrade() {
+                core.reconnect_rescan(root, token);
+            }
+        });
+    }
+
+    fn reconnect_rescan(&self, root: RootId, token: u64) {
+        if !self.settings().auto_rescan || !lock(&self.rescan).due(root, token, Instant::now()) {
+            return;
+        }
+        if !self.available_root_ids().contains(&root) {
+            return;
+        }
+        let queued = self
+            .check_scan_model()
+            .and_then(|()| self.enqueue_scan(root));
+        match queued {
+            Ok(outcome) => {
+                lock(&self.rescan).queued(root, Instant::now());
+                tracing::info!(root = root.0, ?outcome, "re-scan after drive reconnect");
+            }
+            Err(AppError::NoModel) => {
+                tracing::info!(
+                    root = root.0,
+                    "re-scan after reconnect skipped: no model installed"
+                );
+            }
+            Err(e) => tracing::warn!(root = root.0, error = %e, "cannot queue the re-scan"),
+        }
+    }
+
+    /// The folder of `root` is gone from a connected drive (found by the drive watcher): raise the same question a
+    /// scan that finds it missing raises.
+    pub(crate) fn note_missing_root(&self, root: RootId, path: std::path::PathBuf) {
+        match self.queue() {
+            Ok(queue) => {
+                queue.note_missing_root(root, path);
+            }
+            Err(e) => tracing::warn!(error = %e, "cannot raise the missing-folder question"),
+        }
+    }
+
+    /// The drive or folder state changed under a pending missing-folder question: it no longer applies.
+    pub(crate) fn clear_missing_prompt(&self, root: RootId) {
+        let Ok(queue) = self.queue() else { return };
+        if queue
+            .snapshot()
+            .awaiting_confirmation
+            .iter()
+            .any(|m| m.root_id == root)
+        {
+            // Decided meanwhile is fine too: nothing left to clear.
+            let _ = queue.resolve_missing_root(root, false);
         }
     }
 

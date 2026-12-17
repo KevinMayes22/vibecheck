@@ -291,9 +291,10 @@ impl<'s, 'a> Reader<'s, 'a> {
         Some(!embedded)
     }
 
-    /// True when every member already sits, with this exact shape, in one stored group.
+    /// True when every member already sits, with this exact shape, in one stored group. Mirrors the writer: identical
+    /// content twice in one folder is one member, and a group's type follows its distinct member count.
     fn group_unchanged(&self, group_type: GroupType, members: &[Prepared]) -> Option<bool> {
-        let ids: Vec<(AudioId, bool, bool)> = members
+        let all: Vec<(AudioId, bool, bool)> = members
             .iter()
             .map(|m| {
                 m.existing
@@ -301,6 +302,19 @@ impl<'s, 'a> Reader<'s, 'a> {
                     .map(|l| (l.audio_id, m.embedded, m.is_main))
             })
             .collect::<Option<_>>()?;
+        let main = all.iter().find(|m| m.2).map(|m| m.0);
+        let mut seen = HashSet::new();
+        let ids: Vec<(AudioId, bool)> = all
+            .iter()
+            .filter(|(a, ..)| seen.insert(*a))
+            .map(|(a, embedded, _)| (*a, *embedded))
+            .collect();
+        let group_type = match group_type {
+            GroupType::Takes if ids.len() < 2 => GroupType::Single,
+            GroupType::Single if ids.len() > 1 => GroupType::Takes,
+            t => t,
+        };
+        let main = (group_type == GroupType::Song).then_some(main).flatten();
         self.db(|s| {
             let Some(first) = ids.first() else {
                 return Ok(false);
@@ -311,11 +325,10 @@ impl<'s, 'a> Reader<'s, 'a> {
             let Some(group) = s.get_group(gid)? else {
                 return Ok(false);
             };
-            let main = ids.iter().find(|m| m.2).map(|m| m.0);
             Ok(group.group_type == group_type
                 && group.main_audio_id == main
                 && group.members.len() == ids.len()
-                && ids.iter().all(|(a, embedded, _)| {
+                && ids.iter().all(|(a, embedded)| {
                     group
                         .members
                         .iter()

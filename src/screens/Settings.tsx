@@ -111,6 +111,28 @@ function SearchSection() {
   );
 }
 
+function LibrarySection() {
+  const settings = useAppStore((s) => s.settings);
+  const saveSettings = useAppStore((s) => s.saveSettings);
+  if (!settings) return null;
+  return (
+    <Section caption="Library">
+      <label className="flex items-center gap-2 font-medium">
+        <input
+          type="checkbox"
+          checked={settings.auto_rescan}
+          onChange={(e) => void saveSettings({ ...settings, auto_rescan: e.target.checked })}
+        />
+        Auto-rescan on start and drive connect
+      </label>
+      <span className={HELP}>
+        Scans your folders when VibeCheck starts and when a drive is plugged back in, so new files appear without a
+        manual re-scan. Scans are quick when nothing changed. Re-scan from the Library page works either way.
+      </span>
+    </Section>
+  );
+}
+
 function ModelsSection() {
   const overview = useAppStore((s) => s.overview);
   const running = useAppStore((s) => s.running);
@@ -276,6 +298,7 @@ export function Settings() {
           )}
           <DeviceSection />
           <SearchSection />
+          <LibrarySection />
           <ModelsSection />
           <TokenSection />
           <AboutSection />

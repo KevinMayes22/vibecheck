@@ -234,6 +234,18 @@ impl<'s, 'a> Writer<'s, 'a> {
             if let Err(e) = o {
                 keep.extend(m.existing);
                 errors.push((m.display.clone(), e.message.clone()));
+                // Content that cannot be decoded: its copies stored without vectors are not "unfinished" work.
+                if e.bad_content
+                    && matches!(m.state, MemberState::Pending)
+                    && let Err(db) = store.record_decode_failure(
+                        m.size,
+                        m.crc32,
+                        &e.message,
+                        super::plan::unix_now(),
+                    )
+                {
+                    self.sh.fail(format!("database error: {db}"));
+                }
             }
         }
         if !keep.is_empty()

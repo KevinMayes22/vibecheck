@@ -12,7 +12,8 @@ use std::sync::{Arc, Weak};
 use vc_core::store::{GcReport, GroupId, RootId, TrackKind, VolumeId};
 use vc_core::volumes::{
     DEFAULT_POLL_INTERVAL, RootAdded, RootEvent, RootState, RootStatus, RootWatcher, RootsSnapshot,
-    SerialMatch, VolumeError, add_root_with, confirm_rebind, refresh_volumes,
+    SerialMatch, VolumeError, add_root_with, confirm_rebind, refresh_volumes, root_status,
+    roots_absorbed_by,
 };
 
 use super::{Core, available_path, lock, now, read, spawn_named, write};
@@ -77,7 +78,7 @@ impl Core {
     }
 
     /// Reacts to a watcher event: refresh what the UI and search rely on, then tell the UI.
-    pub(crate) fn on_root_event(&self, event: RootEvent) {
+    pub(crate) fn on_root_event(self: &Arc<Self>, event: RootEvent) {
         match event {
             RootEvent::RootOnline { root_id, path } => {
                 // A reconnected drive may carry a new label or serial.
@@ -87,6 +88,8 @@ impl Core {
                     tracing::warn!(error = %e, "cannot refresh volumes");
                 }
                 self.refresh_after_event();
+                self.clear_missing_prompt(root_id);
+                self.schedule_reconnect_rescan(root_id);
                 self.emit(AppEvent::RootOnline(RootOnline {
                     root_id: root_id.0,
                     path: path_string(&path),
@@ -99,7 +102,9 @@ impl Core {
                 root_id,
                 volume_label,
             } => {
+                lock(&self.rescan).offline(root_id);
                 self.refresh_after_event();
+                self.clear_missing_prompt(root_id);
                 self.emit(AppEvent::RootOffline(RootOffline {
                     root_id: root_id.0,
                     volume_label,
@@ -107,7 +112,9 @@ impl Core {
                 self.emit_update();
             }
             RootEvent::RootMissing { root_id, path } => {
+                lock(&self.rescan).offline(root_id);
                 self.refresh_after_event();
+                self.note_missing_root(root_id, path.clone());
                 self.emit(AppEvent::RootMissing(RootMissing {
                     root_id: root_id.0,
                     path: path_string(&path),
@@ -208,7 +215,16 @@ impl Core {
         };
         // Blocking on a share: use a side connection.
         let side = self.side_store()?;
+        // Roots this folder would absorb leave the scan queue first (and cannot be queued again until the merge is
+        // done): a scan still running for one would otherwise write for a root id that no longer exists.
+        let absorbing =
+            roots_absorbed_by(&side, &*self.volumes, Path::new(path)).unwrap_or_default();
+        let guard = self.begin_removal(&absorbing);
+        for root in &absorbing {
+            self.detach_root_from_queue(*root)?;
+        }
         let added = add_root_with(&side, &*self.volumes, Path::new(path), now(), serial_match)?;
+        drop(guard);
         Ok(match added {
             RootAdded::Added {
                 root_id,
@@ -216,12 +232,6 @@ impl Core {
                 path,
             } => {
                 tracing::info!(root = root_id.0, absorbed = absorbed.len(), "root added");
-                for absorbed in &absorbed {
-                    // A scan queued for a root that was merged into this one has nothing left to do.
-                    if let Err(e) = self.detach_root_from_queue(*absorbed) {
-                        tracing::warn!(root = absorbed.0, error = %e, "cannot clear the scan queue of an absorbed root");
-                    }
-                }
                 self.library_changed(LibraryChange::RootAdded);
                 let scan = self.scan_root(root_id.0);
                 if let Err(e) = &scan {
@@ -266,16 +276,26 @@ impl Core {
     }
 
     /// Removes a root and the tracks that only it held (the user's explicit action). A queued or running scan of it
-    /// is stopped first.
+    /// is stopped first and none can be queued meanwhile. A root whose folder is missing from a connected drive goes
+    /// through the queue's decision (which re-checks that it is still missing).
     pub fn root_remove(self: &Arc<Self>, root_id: i64) -> Result<(), AppError> {
-        self.detach_root_from_queue(RootId(root_id))?;
-        let report = lock(&self.store).remove_root(RootId(root_id))?;
-        tracing::info!(
-            root = root_id,
-            audio_deleted = report.audio_deleted,
-            "root removed"
-        );
-        self.apply_gc_report(&report);
+        let root = RootId(root_id);
+        let _guard = self.begin_removal(&[root]);
+        let status = root_status(&self.side_store()?, &*self.volumes, root)?
+            .ok_or_else(|| AppError::not_found("root"))?;
+        self.detach_root_from_queue(root)?;
+        if let RootState::Missing { path } = status.state {
+            self.remove_missing_root(root, path)?;
+            tracing::info!(root = root_id, "missing root removed");
+        } else {
+            let report = lock(&self.store).remove_root(root)?;
+            tracing::info!(
+                root = root_id,
+                audio_deleted = report.audio_deleted,
+                "root removed"
+            );
+            self.apply_gc_report(&report);
+        }
         self.library_changed(LibraryChange::RootRemoved);
         Ok(())
     }
@@ -284,6 +304,7 @@ impl Core {
     /// for a missing root: the scan queue re-checks that the folder is missing right now (so a click while the drive
     /// is unplugged cannot delete anything), deletes the root and the tracks only it held, and updates the index.
     pub fn root_confirm_missing(self: &Arc<Self>, root_id: i64) -> Result<(), AppError> {
+        let _guard = self.begin_removal(&[RootId(root_id)]);
         let path = self.missing_path(root_id)?;
         self.remove_missing_root(RootId(root_id), path)?;
         tracing::info!(root = root_id, "root removed after confirmation");

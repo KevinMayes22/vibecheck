@@ -472,6 +472,248 @@ fn watcher_events_refresh_state_and_reach_the_ui() {
     );
 }
 
+// ---- automatic re-scans (VC-20) -----------------------------------------------------------------------------------
+
+/// Number of finished scans the host has seen.
+fn scans_finished(host: &TestHost) -> usize {
+    host.events()
+        .iter()
+        .filter(|ev| matches!(ev, AppEvent::ScanFinished(_)))
+        .count()
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// A core with a fake (ready, not loadable) model installed: queueing a scan needs one, but scans of the (empty)
+/// test folders never load an encoder.
+fn env_scannable() -> Env {
+    let e = env_with(Some(update::two_models()), |_| {});
+    update::install(&e.core, update::NEW);
+    e
+}
+
+/// Scans of the (empty) test folders need no model; the settle and cooldown are the given milliseconds.
+fn quick_rescans(e: &Env, settle_ms: u64, cooldown_ms: u64) {
+    *lock(&e.core.rescan) = rescan::RescanGate::new(
+        std::time::Duration::from_millis(settle_ms),
+        std::time::Duration::from_millis(cooldown_ms),
+    );
+}
+
+fn online(e: &Env, root: i64) {
+    e.volumes.plug(&e.key, &[&path_string(&e.mount)]);
+    e.core.on_root_event(RootEvent::RootOnline {
+        root_id: RootId(root),
+        path: e.mount.join("Music"),
+    });
+}
+
+fn offline(e: &Env, root: i64) {
+    e.volumes.unplug(&e.key);
+    e.core.on_root_event(RootEvent::RootOffline {
+        root_id: RootId(root),
+        volume_label: "Samples".into(),
+    });
+}
+
+/// A core whose root is added and already scanned once (so later scans are counted from 1).
+fn scanned_env(settle_ms: u64, cooldown_ms: u64) -> (Env, i64) {
+    let e = env_scannable();
+    quick_rescans(&e, settle_ms, cooldown_ms);
+    let root = e.add_root();
+    wait_until("the first scan", || scans_finished(&e.host) == 1);
+    (e, root)
+}
+
+#[test]
+fn reconnecting_a_drive_queues_one_rescan_of_its_root() {
+    let (e, root) = scanned_env(0, 0);
+    offline(&e, root);
+    assert_eq!(e.core.roots_list().unwrap()[0].state, RootStateDto::Offline);
+    online(&e, root);
+    wait_until("the re-scan after reconnect", || {
+        scans_finished(&e.host) == 2
+    });
+    // It went through the queue the UI watches.
+    let seen = e
+        .host
+        .events()
+        .iter()
+        .filter(|ev| {
+            matches!(
+                ev,
+                AppEvent::ScanQueue(q) if q.queue.running == Some(RootId(root).0)
+            )
+        })
+        .count();
+    assert!(seen >= 2, "the queue events never showed the re-scan");
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert_eq!(scans_finished(&e.host), 2);
+}
+
+#[test]
+fn a_flapping_drive_costs_one_scan_and_then_waits_out_the_cooldown() {
+    let (e, root) = scanned_env(300, 60_000);
+    for _ in 0..3 {
+        online(&e, root);
+        offline(&e, root);
+    }
+    online(&e, root);
+    online(&e, root);
+    wait_until("one re-scan", || scans_finished(&e.host) == 2);
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    assert_eq!(scans_finished(&e.host), 2, "the flaps queued more scans");
+
+    // Another reconnect inside the cooldown does not scan again.
+    offline(&e, root);
+    online(&e, root);
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    assert_eq!(scans_finished(&e.host), 2, "the cooldown was ignored");
+}
+
+#[test]
+fn a_drive_that_went_offline_again_is_not_scanned() {
+    let (e, root) = scanned_env(300, 0);
+    online(&e, root);
+    offline(&e, root);
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    assert_eq!(scans_finished(&e.host), 1);
+}
+
+#[test]
+fn with_auto_rescan_off_nothing_is_queued_on_reconnect_or_start() {
+    let (e, root) = scanned_env(0, 0);
+    let mut settings = e.core.settings();
+    settings.auto_rescan = false;
+    e.core.settings_set(settings).unwrap();
+    offline(&e, root);
+    online(&e, root);
+    e.core.auto_rescan();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(scans_finished(&e.host), 1);
+    assert!(e.core.scan_queue().unwrap().pending.is_empty());
+
+    // On again: the startup re-scan queues the online root, and a reconnect right after it is inside the cooldown.
+    let mut settings = e.core.settings();
+    settings.auto_rescan = true;
+    e.core.settings_set(settings).unwrap();
+    *lock(&e.core.rescan) = rescan::RescanGate::new(
+        std::time::Duration::ZERO,
+        std::time::Duration::from_secs(60),
+    );
+    e.core.auto_rescan();
+    wait_until("the startup re-scan", || scans_finished(&e.host) == 2);
+    offline(&e, root);
+    online(&e, root);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(scans_finished(&e.host), 2);
+}
+
+#[test]
+fn a_scan_cannot_be_queued_for_a_root_that_is_being_removed() {
+    let e = env_scannable();
+    let root = e.add_root();
+    wait_until("the first scan", || scans_finished(&e.host) == 1);
+    {
+        let _guard = e.core.begin_removal(&[RootId(root)]);
+        assert!(matches!(
+            e.core.scan_root(root),
+            Err(AppError::NotFound { .. })
+        ));
+        assert_eq!(e.core.scan_all().unwrap(), 0);
+    }
+    assert!(e.core.scan_root(root).is_ok());
+}
+
+#[test]
+fn adding_a_parent_takes_the_absorbed_roots_out_of_the_queue_first() {
+    let e = env_scannable();
+    fs::create_dir_all(e.mount.join("Music").join("Sub")).unwrap();
+    e.volumes.mkdir(&e.key, "Music/Sub");
+    let sub = path_string(&e.mount.join("Music").join("Sub"));
+    let child = match e.core.root_add(&sub, SerialMatchDto::Propose).unwrap() {
+        RootAddDto::Added { root_id, .. } => root_id,
+        other => panic!("not added: {other:?}"),
+    };
+    let parent = match e
+        .core
+        .root_add(&e.music(), SerialMatchDto::Propose)
+        .unwrap()
+    {
+        RootAddDto::Added {
+            root_id, absorbed, ..
+        } => {
+            assert_eq!(absorbed, vec![child]);
+            root_id
+        }
+        other => panic!("not added: {other:?}"),
+    };
+    assert!(lock(&e.core.removing).is_empty());
+    let queue = e.core.scan_queue().unwrap();
+    assert!(!queue.pending.contains(&child) && queue.running != Some(child));
+    assert!(matches!(
+        e.core.scan_root(child),
+        Err(AppError::NotFound { .. })
+    ));
+    let roots = e.core.roots_list().unwrap();
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0].id, parent);
+}
+
+#[test]
+fn a_folder_the_watcher_finds_missing_raises_the_question_and_remove_rechecks_it() {
+    let e = env_scannable();
+    let root = e.add_root();
+    wait_until("the first scan", || scans_finished(&e.host) == 1);
+    e.loose_track(root, "a.wav", b"RIFFaaaa", 0);
+    e.core.load_index().unwrap();
+
+    e.volumes.remove_dir(&e.key, "Music");
+    e.core.on_root_event(RootEvent::RootMissing {
+        root_id: RootId(root),
+        path: e.mount.join("Music"),
+    });
+    let queue = e.core.scan_queue().unwrap();
+    assert_eq!(queue.awaiting_confirmation.len(), 1);
+    assert_eq!(queue.awaiting_confirmation[0].root_id, root);
+
+    // The folder comes back: the question goes away with it.
+    e.volumes.mkdir(&e.key, "Music");
+    e.core.on_root_event(RootEvent::RootOnline {
+        root_id: RootId(root),
+        path: e.mount.join("Music"),
+    });
+    assert!(
+        e.core
+            .scan_queue()
+            .unwrap()
+            .awaiting_confirmation
+            .is_empty()
+    );
+
+    // Gone again: a plain Remove goes through the queue's decision and still empties the library of it.
+    e.volumes.remove_dir(&e.key, "Music");
+    e.core.refresh_roots().unwrap();
+    e.core.root_remove(root).unwrap();
+    assert!(e.core.roots_list().unwrap().is_empty());
+    assert_eq!(lock(&e.core.store).count_audio().unwrap(), 0);
+    assert_eq!(e.core.index.read().audio_count(), 0);
+    assert!(
+        e.core
+            .scan_queue()
+            .unwrap()
+            .awaiting_confirmation
+            .is_empty()
+    );
+    assert!(lock(&e.core.removing).is_empty());
+}
+
 // ---- library: stars, packs ----------------------------------------------------------------------------------------
 
 #[test]

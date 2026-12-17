@@ -15,6 +15,7 @@ mod engine;
 mod library;
 mod models;
 mod playback;
+mod rescan;
 mod scan;
 #[cfg(test)]
 mod tests;
@@ -178,6 +179,10 @@ pub struct Core {
     pub(crate) prepares: Mutex<HashMap<String, CancelToken>>,
     /// The file `start_drag_out` will hand to the OS, prepared by `drag_out_prepare` (audio id, path).
     pub(crate) drag_ready: Mutex<Option<(i64, PathBuf)>>,
+    /// Debounce of the automatic re-scans (startup, drive reconnect).
+    pub(crate) rescan: Mutex<rescan::RescanGate>,
+    /// Roots being removed or merged into another: no scan of them may be queued meanwhile.
+    pub(crate) removing: Mutex<HashSet<RootId>>,
 }
 
 impl Core {
@@ -252,6 +257,8 @@ impl Core {
             play_seq: AtomicU64::new(0),
             prepares: Mutex::new(HashMap::new()),
             drag_ready: Mutex::new(None),
+            rescan: Mutex::new(rescan::RescanGate::default()),
+            removing: Mutex::new(HashSet::new()),
         });
         core.start_scan_queue();
         Ok(core)

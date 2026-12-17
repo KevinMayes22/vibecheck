@@ -443,6 +443,32 @@ pub fn add_root(
     add_root_with(store, provider, path, now, SerialMatch::Propose)
 }
 
+/// The stored roots that adding `path` would absorb (the roots strictly below it on the same volume), so a caller can
+/// take them out of the scan queue *before* [`add_root_with`] merges them. Empty when `path` is on a volume the library
+/// does not know yet, is itself a root, or is covered by one.
+///
+/// **Blocking:** see [`add_root_with`] (the path is located).
+pub fn roots_absorbed_by(
+    store: &Store,
+    provider: &dyn VolumeProvider,
+    path: &Path,
+) -> Result<Vec<RootId>> {
+    let LocatedPath { volume, rel_path } = provider.locate(path)?;
+    let Some(known) = store
+        .list_volumes()?
+        .into_iter()
+        .find(|v| v.volume_guid.eq_ignore_ascii_case(&volume.key))
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(store
+        .list_roots()?
+        .into_iter()
+        .filter(|r| r.volume_id == known.id && relpath::is_strictly_within(&rel_path, &r.rel_path))
+        .map(|r| r.id)
+        .collect())
+}
+
 /// Add `path` as a library root (PLAN section 4, Roots):
 /// * the same folder again, however it is reached, is a no-op ([`RootAdded::AlreadyAdded`]);
 /// * a folder inside an existing root is rejected with [`VolumeError::Covered`] ("already

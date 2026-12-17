@@ -11,7 +11,7 @@ use super::*;
 use crate::dto::{AppError, ModelUpdatePhase};
 
 const OLD: &str = "old-model";
-const NEW: &str = "new-model";
+pub(super) const NEW: &str = "new-model";
 
 fn body(id: &str, path: &str) -> Vec<u8> {
     format!("{id}:{path}").into_bytes()
@@ -48,7 +48,7 @@ fn fake_spec(id: &str, revision: &str) -> ModelSpec {
 }
 
 /// The old model (still listed) and its new revision, the default.
-fn two_models() -> Manifest {
+pub(super) fn two_models() -> Manifest {
     Manifest {
         schema: 1,
         default_model: NEW.to_owned(),
@@ -72,7 +72,7 @@ fn old_library(store: &Store) {
 }
 
 /// Places a fake model's files and verifies them: `Ready`, though not loadable.
-fn install(core: &Core, id: &str) {
+pub(super) fn install(core: &Core, id: &str) {
     let dir = core.models.model_dir(id).unwrap();
     for f in &core.models.manifest().model(id).unwrap().files {
         let path = dir.join(&f.path);

@@ -1,12 +1,12 @@
 ---
 id: VC-21
 title: Model update prompt + background re-index + atomic swap
-status: review
+status: done
 milestone: M4
 model: claude-opus-5-5
 effort: high
 depends-on: [VC-12, VC-13]
-branch: agent/vc-21-model-update-reindex
+branch: agent/vc-21-model-update
 ---
 
 ## Goal
@@ -38,3 +38,4 @@ Move a library to a new model revision without ever mixing vectors or losing sea
   - Tests: vc-core `scan::tests::reindex` (5: two fake model ids, interrupted re-index resumes, search never sees the other model, failed install keeps the old index, concurrent searchers see one whole model, offline root re-indexed on reconnect, rules bump re-plans kinds without embedding), store (4), models (1); app `core::tests::update` (7); frontend `update.test.tsx` (4).
   - Gates on the merged tree (main @ dd39b26 merged): fmt ok; clippy -D warnings ok; `VC_REQUIRE_MODELS=1 cargo test --workspace` 459 passed / 8 ignored / 0 failed (models from `D:\src\Vibecheck\models`); pnpm build ok; pnpm test 102 passed; `pnpm tauri build --debug --no-bundle` ok.
   - Not verified: a real two-model swap end to end (needs a second real model revision; the swap's text-encoder load is covered only by the failure path with fake models).
+- 2026-12-17 coordinator: Opus review MERGE WITH FOLLOW-UPS; real two-model swap probe passed (151 concurrent searches, 0 mixed, old vectors deleted only after swap); v5 migration verified on the E:\ smoke DB; rules re-plan relabels kinds without re-embedding. Gates re-run on merged main (vc-core 356, vibecheck 63; pnpm 102). Merged.

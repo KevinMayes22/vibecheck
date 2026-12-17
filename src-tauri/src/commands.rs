@@ -136,6 +136,18 @@ pub async fn settings_set(core: CoreState<'_>, settings: Settings) -> Result<Set
     blocking(&core, move |c| c.settings_set(settings)).await
 }
 
+/// Opens a model's Hugging Face page in the browser (the Setup screen's "Open model page").
+#[tauri::command]
+pub async fn open_model_page(core: CoreState<'_>, model_id: String) -> Result<(), AppError> {
+    blocking(&core, move |c| c.open_model_page(&model_id)).await
+}
+
+/// Opens the models folder in Explorer.
+#[tauri::command]
+pub async fn open_models_folder(core: CoreState<'_>) -> Result<(), AppError> {
+    blocking(&core, |c| c.open_models_folder()).await
+}
+
 /// Opens the logs folder in Explorer.
 #[tauri::command]
 pub async fn open_logs_folder(core: CoreState<'_>) -> Result<(), AppError> {

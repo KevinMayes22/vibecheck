@@ -23,3 +23,4 @@ Make it feel finished.
 ## Log
 - 2026-12-16 created.
 - 2026-12-17 coordinator (VC-13a review): if Core::new fails (DB locked/corrupt) the app logs and exits with no dialog — show an error dialog; a second instance logs 'starting' and rotates the shared log before exiting — init single-instance before logging. extract_audio_to destination guard (see VC-18).
+- 2026-12-17 coordinator (VC-15 review): Settings 'Save token' retries a refused download — label it 'Save and retry' while a refusal is pending; download() always switches to Setup — only the banner should; validate manifest model_page_url is https huggingface.co; Corrupt rows lack the mock's static reason; device badge text simplified — revisit.

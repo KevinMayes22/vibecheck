@@ -431,26 +431,50 @@ fn name_words(name: &str) -> Vec<String> {
         .collect()
 }
 
-/// True if a folder or zip name looks like a vendor pack: it contains the word `Pack`, any case (`Animals Sound FX
-/// Pack`, `Ambient Music Pack Vol. 4-1705714678028.zip`; not `Backpack`).
+/// True if a folder or zip name looks like a vendor pack: a word is or ends in `pack` / `packs`, any case (`Animals
+/// Sound FX Pack`, `Ambient Music Pack Vol. 4-1705714678028.zip`, one-word `cosmosmusicpack`; not `Backpack`).
 pub fn looks_like_pack(name: &str) -> bool {
-    name_words(name).iter().any(|w| w == "pack")
+    name_words(name).iter().any(|w| {
+        let stem = w.strip_suffix('s').unwrap_or(w);
+        stem.ends_with("pack") && !stem.ends_with("backpack") && !stem.ends_with("jetpack")
+    })
+}
+
+/// Words of folder names that only describe a format or a variant, never a pack (`WAV`, `WAVE (Looped)`,
+/// `NEW VERSION`, `24bit 48kHz`, `Loops`, `Non Loops`).
+const FORMAT_WORDS: &[&str] = &[
+    "wav", "wave", "waves", "mp3", "flac", "ogg", "aif", "aiff", "m4a", "audio", "files", "loop",
+    "loops", "looped", "non", "new", "version", "versions", "stem", "stems", "bit", "16bit",
+    "24bit", "32bit", "khz", "44khz", "48khz", "96khz", "16", "24", "32", "44", "48", "96", "1",
+    "441", "44100", "48000",
+];
+
+/// True if a folder name is only a format / variant label (see [`FORMAT_WORDS`]), so it is skipped when looking for
+/// the pack of a loose file or song.
+pub fn is_format_folder(name: &str) -> bool {
+    let words = name_words(name);
+    !words.is_empty() && words.iter().all(|w| FORMAT_WORDS.contains(&w.as_str()))
 }
 
 /// Pack of a file (PLAN section 4, vendor pack) from its [`ancestors`], vendor timestamp stripped:
 ///
-/// 1. in a song (`in_song`: the file's folder is the song folder), the song folder's parent;
+/// 1. in a song (`in_song`: the file's folder is the song folder), the song folder's parent (format folders such as
+///    `WAV` skipped, see [`is_format_folder`]);
 /// 2. otherwise the nearest ancestor named like a pack ([`looks_like_pack`]) or saying SFX ([`pack_is_sfx`]), so
 ///    `Extracted/Animals Sound FX Pack/Animals Sound FX Pack/Non Loops/Birds General` gives `Animals Sound FX Pack`,
 ///    never the category folder or `Extracted`, and a nested `Fire Sound FX Pack Vol. 1.zip` > `Fire SFX.zip` gives
 ///    the inner `Fire SFX` (PLAN: the inner zip for nested entries);
-/// 3. otherwise the top folder inside the innermost zip, else that zip's name;
-/// 4. otherwise (a loose file) the file's folder, else `root_name` (the scanned root folder's name).
+/// 3. otherwise the innermost zip's name (a plugin zip, not its `Content` or versioned top folder), else the top
+///    folder inside it;
+/// 4. otherwise (a loose file) the nearest folder above the file that is not a format folder (`<pack>/WAV/x.wav`
+///    gives `<pack>`), else `root_name` (the scanned root folder's name).
 pub fn pack_of(ancestors: &[Ancestor<'_>], in_song: bool, root_name: &str) -> String {
     let cleaned = |a: &Ancestor<'_>| Some(clean_pack_name(a.name())).filter(|n| !n.is_empty());
+    let not_format =
+        |a: &&Ancestor<'_>| !(matches!(a, Ancestor::Folder(_)) && is_format_folder(a.name()));
     if in_song
-        && let [.., parent, Ancestor::Folder(_)] = ancestors
-        && let Some(pack) = cleaned(parent)
+        && let [above @ .., Ancestor::Folder(_)] = ancestors
+        && let Some(pack) = above.iter().rev().find(not_format).and_then(cleaned)
     {
         return pack;
     }
@@ -463,17 +487,14 @@ pub fn pack_of(ancestors: &[Ancestor<'_>], in_song: bool, root_name: &str) -> St
             let zip = ancestors
                 .iter()
                 .rposition(|a| matches!(a, Ancestor::Zip(_)))?;
-            ancestors[zip + 1..]
-                .first()
-                .and_then(cleaned)
-                .or_else(|| cleaned(&ancestors[zip]))
+            cleaned(&ancestors[zip]).or_else(|| ancestors[zip + 1..].first().and_then(cleaned))
         })
         .or_else(|| {
             // A song folder at the top of the root is not its own pack.
             if in_song {
                 None
             } else {
-                ancestors.last().and_then(cleaned)
+                ancestors.iter().rev().find(not_format).and_then(cleaned)
             }
         })
         .unwrap_or_else(|| clean_pack_name(root_name))
@@ -843,6 +864,48 @@ mod tests {
         assert!(looks_like_pack("pack"));
         assert!(!looks_like_pack("Backpack Sounds"));
         assert!(!looks_like_pack("Non Loops"));
+        // VC-25 leftovers (fixed in VC-09): one-word pack names, plugin zips, format folders.
+        assert!(looks_like_pack("cosmosmusicpack"));
+        assert!(looks_like_pack("Retro SoundPacks"));
+        assert_eq!(
+            pack(&["Game Music/cosmosmusicpack/x.wav"], false),
+            "cosmosmusicpack"
+        );
+        assert_eq!(
+            pack(
+                &[
+                    "Plugins/Auto Footsteps-1724795966950.zip",
+                    "AutoFootStepsPlugin_0.0.5/Content/Audio/Step A.wav"
+                ],
+                false
+            ),
+            "Auto Footsteps"
+        );
+        assert_eq!(
+            pack(&["Footsteps.zip", "Content/Step A.wav"], false),
+            "Footsteps"
+        );
+        for folder in ["WAV", "WAVE (Looped)", "NEW VERSION", "24bit 48kHz"] {
+            assert!(is_format_folder(folder), "{folder}");
+            assert_eq!(
+                pack(
+                    &[&format!(
+                        "Game Music/Bundle/Space Odyssey/{folder}/Track.wav"
+                    )],
+                    false
+                ),
+                "Space Odyssey"
+            );
+        }
+        assert_eq!(
+            pack(
+                &["Game Music/Space Odyssey/WAV/Odyssey (RT 1)/Odyssey Main.wav"],
+                true
+            ),
+            "Space Odyssey"
+        );
+        assert!(!is_format_folder("Birds General"));
+        assert!(!is_format_folder(""));
     }
 
     #[test]

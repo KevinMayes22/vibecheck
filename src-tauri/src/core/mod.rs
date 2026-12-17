@@ -114,6 +114,8 @@ pub struct Core {
     pub(crate) paths: AppPaths,
     pub(crate) host: Arc<dyn Host>,
     pub(crate) settings: Mutex<Settings>,
+    /// Lock order: `store`, then `index`. Never take `store` while holding the `index` write guard; use
+    /// [`Core::side_store`] there instead.
     pub(crate) store: Mutex<Store>,
     pub(crate) models: ModelManager,
     /// Manifest id of the model the app searches with.

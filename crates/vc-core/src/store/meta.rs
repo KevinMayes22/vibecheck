@@ -2,7 +2,7 @@
 
 use rusqlite::{OptionalExtension, params};
 
-use super::{GroupId, Result, RootId, Store, TrackKind};
+use super::{ContainerId, GroupId, Result, RootId, Store, TrackKind};
 
 /// A recorded per-file scan error.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,6 +11,9 @@ pub struct ScanError {
     pub id: i64,
     /// Root being scanned.
     pub root_id: RootId,
+    /// The on-disk zip the error was found in (its entries, inner zips or the zip itself), if any.
+    /// Such errors are kept while a scan skips the unchanged zip.
+    pub container_id: Option<ContainerId>,
     /// Human-readable location (path, or `zip > entry`).
     pub location: String,
     /// What went wrong.
@@ -118,23 +121,54 @@ impl Store {
         error: &str,
         at: i64,
     ) -> Result<()> {
+        self.add_scan_error_in(root_id, None, location, error, at)
+    }
+
+    /// Record a per-file scan error found inside the on-disk zip `container` (or the zip itself).
+    pub fn add_scan_error_in(
+        &self,
+        root_id: RootId,
+        container: Option<ContainerId>,
+        location: &str,
+        error: &str,
+        at: i64,
+    ) -> Result<()> {
         self.conn().execute(
-            "INSERT INTO scan_errors (root_id, location, error, at) VALUES (?1, ?2, ?3, ?4)",
-            params![root_id, location, error, at],
+            "INSERT INTO scan_errors (root_id, container_id, location, error, at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![root_id, container, location, error, at],
         )?;
         Ok(())
+    }
+
+    /// Start of a scan: clear the root's errors that are not tied to a zip (loose files and
+    /// folders are all looked at again). Zip errors stay until that zip is re-read.
+    pub fn clear_loose_scan_errors(&self, root_id: RootId) -> Result<usize> {
+        Ok(self.conn().execute(
+            "DELETE FROM scan_errors WHERE root_id = ?1 AND container_id IS NULL",
+            params![root_id],
+        )?)
+    }
+
+    /// A zip is about to be re-read: clear the errors found in it last time.
+    pub fn clear_container_scan_errors(&self, container: ContainerId) -> Result<usize> {
+        Ok(self.conn().execute(
+            "DELETE FROM scan_errors WHERE container_id = ?1",
+            params![container],
+        )?)
     }
 
     /// Errors of a root, newest first.
     pub fn list_scan_errors(&self, root_id: RootId) -> Result<Vec<ScanError>> {
         let mut stmt = self.conn().prepare(
-            "SELECT id, root_id, location, error, at FROM scan_errors
+            "SELECT id, root_id, location, error, at, container_id FROM scan_errors
              WHERE root_id = ?1 ORDER BY at DESC, id DESC",
         )?;
         let rows = stmt.query_map(params![root_id], |row| {
             Ok(ScanError {
                 id: row.get(0)?,
                 root_id: row.get(1)?,
+                container_id: row.get(5)?,
                 location: row.get(2)?,
                 error: row.get(3)?,
                 at: row.get(4)?,

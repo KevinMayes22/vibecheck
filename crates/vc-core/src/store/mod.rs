@@ -72,6 +72,7 @@ use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ToSql, Value
 
 pub use content::{
     Audio, AudioFacts, AudioSpec, Container, ContainerSource, GcReport, Location, LocationSource,
+    RecordedTrack,
 };
 pub use embeddings::{EMBEDDING_DIM, EmbeddingMatrix, WindowEmbedding};
 pub use groups::{Group, GroupMember, GroupMemberSpec, GroupSpec};

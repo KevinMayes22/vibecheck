@@ -843,9 +843,8 @@ fn non_finite_vectors_never_poison_the_scale() {
     lib.single("good", &[0.8]);
     lib.single("other", &[0.4, 0.2]);
     let (_, bad) = lib.single("bad", &[0.6]);
-    // A corrupt stored row (the store keeps what it is given).
+    // A corrupt stored row: the store refuses non-finite vectors, so damage the blob directly.
     let mut v = w(0.6, 9);
-    v[5] = f32::NAN;
     lib.store
         .replace_embeddings(
             bad,
@@ -854,6 +853,18 @@ fn non_finite_vectors_never_poison_the_scale() {
                 WindowEmbedding::from_f32(0.0, &v),
                 WindowEmbedding::from_f32(10.0, &w(0.3, 4)),
             ],
+        )
+        .unwrap();
+    v[5] = f32::NAN;
+    let blob: Vec<u8> = v
+        .iter()
+        .flat_map(|x| half::f16::from_f32(*x).to_le_bytes())
+        .collect();
+    lib.store
+        .conn()
+        .execute(
+            "UPDATE embeddings SET vector = ?1 WHERE audio_id = ?2 AND window_idx = 0",
+            rusqlite::params![blob, bad],
         )
         .unwrap();
     let mut idx = lib.index();
@@ -960,12 +971,12 @@ fn deltas_are_read_with_shared_access_and_applied_without_io() {
     let a = lib.audio(20.0, &[0.9]);
     lib.single_of(a, "P", "new", TrackKind::Music);
     let windows = lib.store.embedding_windows(a, MODEL).unwrap();
+    idx.set_vectors(a, &windows).unwrap();
     let delta = {
         let shared: &SearchIndex = &idx; // what a read lock gives
         shared.audio_delta(&lib.store, &[a]).unwrap()
     };
-    idx.set_vectors(a, &windows).unwrap();
-    idx.apply_delta(delta);
+    idx.apply_delta(delta).unwrap();
     assert_eq!(names(&idx.search(&e0(), &lib.opts())), ["new", "old"]);
     assert_matches_fresh(&lib, &idx, &lib.opts());
 
@@ -973,13 +984,37 @@ fn deltas_are_read_with_shared_access_and_applied_without_io() {
     let loc = lib.store.locations_for_audio(a).unwrap()[0].id;
     let report = lib.store.remove_location(loc).unwrap();
     let delta = idx.gc_delta(&lib.store, &report).unwrap();
-    idx.apply_delta(delta);
+    idx.apply_delta(delta).unwrap();
     assert_eq!(idx.window_count(), 1);
     assert_matches_fresh(&lib, &idx, &lib.opts());
 
     lib.store.set_pack_override("Pack", TrackKind::Sfx).unwrap();
-    idx.apply_delta(SearchIndex::reload_delta(&lib.store).unwrap());
+    let delta = idx.reload_delta(&lib.store).unwrap();
+    idx.apply_delta(delta).unwrap();
     assert_eq!(idx.search(&e0(), &lib.opts()).rows[0].kind, TrackKind::Sfx);
+}
+
+#[test]
+fn a_delta_read_before_another_update_is_refused() {
+    let mut lib = Lib::new();
+    lib.single("old", &[0.5]);
+    let mut idx = lib.index();
+    let a = lib.audio(20.0, &[0.9]);
+    lib.single_of(a, "P", "new", TrackKind::Music);
+    let windows = lib.store.embedding_windows(a, MODEL).unwrap();
+    let early = idx.audio_delta(&lib.store, &[a]).unwrap();
+    idx.set_vectors(a, &windows).unwrap();
+    let before = idx.generation();
+    assert!(matches!(
+        idx.apply_delta(early.clone()),
+        Err(SearchError::StaleDelta { .. })
+    ));
+    assert_eq!(idx.generation(), before, "a refused delta changes nothing");
+    let fresh = idx.audio_delta(&lib.store, &[a]).unwrap();
+    idx.apply_delta(fresh.clone()).unwrap();
+    // A delta can be applied once only.
+    assert!(idx.apply_delta(fresh).is_err());
+    assert_matches_fresh(&lib, &idx, &lib.opts());
 }
 
 #[test]

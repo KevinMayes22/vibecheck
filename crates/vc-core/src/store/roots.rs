@@ -271,7 +271,7 @@ impl Store {
             if n == 0 {
                 return Err(StoreError::NotFound("root"));
             }
-            s.gc_audio_ids(&lost, Some((id, Generation(i64::MAX))))
+            s.gc_audio_ids(&lost, id, Some(Generation(i64::MAX)))
         })
     }
 

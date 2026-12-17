@@ -164,7 +164,7 @@ For a bug report, attach the newest `vibecheck.log` and note what you were doing
 1. Windows Settings → **Apps → Installed apps → VibeCheck → Uninstall**, or run `%LOCALAPPDATA%\Programs\VibeCheck\uninstall.exe`.
 2. The uninstaller removes the program, shortcuts and its registry entries.
 
-**Your data is kept** unless you remove it yourself. To remove everything, delete these folders and the credential:
+**Your data is kept** unless you remove it. In the uninstaller, tick the **Delete app data** checkbox (or run the uninstaller with `/DELETEAPPDATA`) to remove the four folders below in one go. They are removed only on a real uninstall, never during an upgrade. The Credential Manager entry is not touched by the uninstaller. Otherwise delete the folders and the credential by hand:
 
 - `%LOCALAPPDATA%\VibeCheck`
 - `%APPDATA%\VibeCheck`
@@ -172,7 +172,7 @@ For a bug report, attach the newest `vibecheck.log` and note what you were doing
 - `%APPDATA%\uk.co.kmayes.vibecheck`
 - The `VibeCheck` entry in Windows Credential Manager, if you saved a token
 
-**Known issue:** the uninstaller's **Delete app data** checkbox currently removes only the two `uk.co.kmayes.vibecheck` folders. It does not remove `%LOCALAPPDATA%\VibeCheck` or `%APPDATA%\VibeCheck`, so delete those by hand as above.
+The audio files in your music folders are never touched.
 
 ## Troubleshooting
 

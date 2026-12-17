@@ -356,6 +356,20 @@ impl<'s, 'a> Reader<'s, 'a> {
                 Ok((size, crc)) if m.embedded => match self.claim_embedding(*size, *crc) {
                     None => return,
                     Some(true) => {
+                        // Content that failed to decode before (and no decoder has changed since): report the
+                        // remembered error instead of decoding it again on every rescan. It stays scheduled, so
+                        // other copies of it in this scan are not decoded either.
+                        let Some(known) = self.db(|s| s.decode_failure(*size, *crc)) else {
+                            return;
+                        };
+                        if let Some(message) = known {
+                            m.loaded = None;
+                            states.push(MemberState::Failed(
+                                ItemError::new(message, false).content(),
+                            ));
+                            duplicates.push(false);
+                            continue;
+                        }
                         if m.loaded.is_none() {
                             match fetch(i) {
                                 Ok(l) => m.loaded = Some(l),

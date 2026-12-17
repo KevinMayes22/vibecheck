@@ -68,6 +68,7 @@ pub fn run(args: &EvalArgs, db_arg: &Option<PathBuf>, models_dir: &Path) -> Resu
         .unwrap_or_else(|| std::env::temp_dir().join("vibecheck-eval"));
 
     let mut columns: Vec<Column> = Vec::new();
+    let mut searched: Vec<String> = Vec::new();
     for windows in &windowings {
         let key = windowing_key(windows);
         let db = db_arg
@@ -78,6 +79,8 @@ pub fn run(args: &EvalArgs, db_arg: &Option<PathBuf>, models_dir: &Path) -> Resu
         }
         let store = open_store(&db)?;
         check_windowing(&store, windows)?;
+        // The one root this run scanned: a reused DB may hold others, which must not be searched.
+        let mut eval_root = None;
         if !args.no_scan {
             let Some(folder) = &library else {
                 return fail(
@@ -88,6 +91,7 @@ pub fn run(args: &EvalArgs, db_arg: &Option<PathBuf>, models_dir: &Path) -> Resu
                 check_db_outside(&db, Path::new(&r.display_path))?;
             }
             let root = ensure_root(&store, folder)?;
+            eval_root = Some(root);
             for model in &models {
                 scan_roots(
                     &ScanSetup {
@@ -101,7 +105,11 @@ pub fn run(args: &EvalArgs, db_arg: &Option<PathBuf>, models_dir: &Path) -> Resu
                 )?;
             }
         }
-        let online = online_roots(&store)?;
+        let mut online = online_roots(&store)?;
+        if let Some(root) = eval_root {
+            online.retain(|r| *r == root);
+        }
+        searched.push(describe_roots(&store, &db, &online, eval_root.is_some())?);
         for model in &models {
             let index = SearchIndex::load(&store, &model.id, windows.clone())?;
             if index.audio_count() == 0 {
@@ -123,8 +131,48 @@ pub fn run(args: &EvalArgs, db_arg: &Option<PathBuf>, models_dir: &Path) -> Resu
             }
         }
     }
-    report(args, &file, &templates, &columns);
+    report(args, &file, &templates, &columns, &searched);
     Ok(())
+}
+
+/// One line naming the roots a database holds and which of them the eval searches. A database reused with another
+/// `--library` (or searched with `--no-scan`) can hold roots that are not the eval's own.
+fn describe_roots(
+    store: &vc_core::store::Store,
+    db: &Path,
+    searched: &std::collections::HashSet<vc_core::store::RootId>,
+    only_eval_root: bool,
+) -> Result<String> {
+    let roots = store.list_roots()?;
+    let names = |want: bool| -> Vec<String> {
+        roots
+            .iter()
+            .filter(|r| searched.contains(&r.id) == want)
+            .map(|r| r.display_path.clone())
+            .collect()
+    };
+    let (used, skipped) = (names(true), names(false));
+    let mut line = format!(
+        "{}: searching {}",
+        db.display(),
+        if used.is_empty() {
+            "no roots".to_owned()
+        } else {
+            used.join(", ")
+        }
+    );
+    if !skipped.is_empty() {
+        let why = if only_eval_root {
+            "other roots in this database, not searched"
+        } else {
+            "offline, not searched"
+        };
+        line.push_str(&format!("; {} ({why})", skipped.join(", ")));
+    }
+    if !only_eval_root && used.len() > 1 {
+        line.push_str("; --no-scan searches every online root of the database");
+    }
+    Ok(line)
 }
 
 /// The template variants to compare: each `--template` plus raw if `--raw`; with neither, just raw (the app's
@@ -231,7 +279,13 @@ fn rank_queries(
     Ok(ranks)
 }
 
-fn report(args: &EvalArgs, file: &QueryFile, templates: &[TemplateSet], columns: &[Column]) {
+fn report(
+    args: &EvalArgs,
+    file: &QueryFile,
+    templates: &[TemplateSet],
+    columns: &[Column],
+    searched: &[String],
+) {
     let music = file
         .queries
         .iter()
@@ -250,6 +304,10 @@ fn report(args: &EvalArgs, file: &QueryFile, templates: &[TemplateSet], columns:
             "all kinds"
         }
     );
+    println!("roots:");
+    for line in searched {
+        println!("  {line}");
+    }
     println!("templates:");
     for t in templates {
         let show = |x: &Option<String>| {

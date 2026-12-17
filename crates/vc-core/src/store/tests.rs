@@ -2791,17 +2791,59 @@ fn a_decode_failure_is_remembered_until_the_content_is_embedded() {
     let r = root(&s, v, "R");
     let g = s.begin_generation().unwrap();
     let (a, _) = track(&s, r, "a.wav", 1, g);
-    let group = s.upsert_group(&single(a, "a")).unwrap();
+    s.upsert_group(&single(a, "a")).unwrap();
     assert_eq!(s.audio_missing_embeddings(MODEL).unwrap(), vec![a]);
     let audio = s.get_audio(a).unwrap().unwrap().spec;
     s.record_decode_failure(audio.size, audio.crc32, "bad", 1)
         .unwrap();
     assert!(s.audio_missing_embeddings(MODEL).unwrap().is_empty());
-    let _ = group;
     embed(&s, a, 1.0);
     let left: i64 = s
         .conn()
         .query_row("SELECT COUNT(*) FROM decode_failures", [], |r| r.get(0))
         .unwrap();
     assert_eq!(left, 0);
+}
+
+#[test]
+fn decode_failures_are_forgotten_when_the_decoder_version_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vc.db");
+    let count = |s: &Store| -> i64 {
+        s.conn()
+            .query_row("SELECT COUNT(*) FROM decode_failures", [], |r| r.get(0))
+            .unwrap()
+    };
+    let s = Store::open(&path).unwrap();
+    assert_eq!(
+        s.get_meta("decoder_version").unwrap(),
+        Some(crate::audio::DECODER_VERSION.to_string())
+    );
+    s.record_decode_failure(10, 1, "bad", 1).unwrap();
+    s.record_decode_failure(11, 2, "bad", 1).unwrap();
+    // Same version: nothing is cleared, here or when the store is reopened.
+    assert!(
+        !s.sync_decoder_version(crate::audio::DECODER_VERSION)
+            .unwrap()
+    );
+    drop(s);
+    let s = Store::open(&path).unwrap();
+    assert_eq!(count(&s), 2);
+    // A different version (a decoder was added): the failures are forgotten and the new version is recorded.
+    let next = crate::audio::DECODER_VERSION + 1;
+    assert!(s.sync_decoder_version(next).unwrap());
+    assert_eq!(count(&s), 0);
+    assert_eq!(
+        s.get_meta("decoder_version").unwrap(),
+        Some(next.to_string())
+    );
+    s.record_decode_failure(10, 1, "bad", 2).unwrap();
+    assert!(!s.sync_decoder_version(next).unwrap());
+    assert_eq!(count(&s), 1);
+    // A database from before the version was recorded counts as a mismatch.
+    s.conn()
+        .execute("DELETE FROM meta WHERE key = 'decoder_version'", [])
+        .unwrap();
+    assert!(s.sync_decoder_version(next).unwrap());
+    assert_eq!(count(&s), 0);
 }

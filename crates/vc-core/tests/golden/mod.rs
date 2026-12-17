@@ -45,6 +45,96 @@ pub fn models_dir() -> PathBuf {
     root.join("models")
 }
 
+/// Set to `1` to turn every model skip into a failure (local runs that must exercise the ONNX graphs).
+pub const REQUIRE_MODELS_ENV: &str = "VC_REQUIRE_MODELS";
+
+/// Optional model directory: laion's own `tokenizer.json` (formatting differs from Xenova's). If the directory is
+/// there, its `tokenizer.json` must be too.
+pub const LAION_TOKENIZER_DIR: &str = "clap-htsat-unfused";
+
+/// SHA-256 of `fixtures/tokenizer/tokenizer.json` (Xenova's file, shipped by both models; see its SOURCES.md).
+pub const TOKENIZER_FIXTURE_SHA256: &str =
+    "dc239041d98de27ffc3975473a1a23e3db4c937b23c138c38bbc66588bd247e5";
+
+pub fn require_models() -> bool {
+    std::env::var(REQUIRE_MODELS_ENV).is_ok_and(|v| v.trim() == "1")
+}
+
+/// Reports a test that cannot run without the models: prints `SKIP` and returns, or fails under
+/// `VC_REQUIRE_MODELS=1`.
+pub fn skip(why: &str) {
+    assert!(
+        !require_models(),
+        "{REQUIRE_MODELS_ENV}=1 but {why} (set VC_MODELS_DIR; see tools/README.md)"
+    );
+    eprintln!("SKIP: {why} (set VC_MODELS_DIR; see tools/README.md)");
+}
+
+/// The models directory if it exists and is not empty; otherwise [`skip`]s and returns `None`. An empty directory
+/// counts as absent, so `VC_MODELS_DIR=<empty dir>` forces the no-models path.
+pub fn models_present() -> Option<PathBuf> {
+    let base = models_dir();
+    if has_content(&base) {
+        Some(base)
+    } else {
+        skip(&format!("no models at {}", base.display()));
+        None
+    }
+}
+
+/// True if `dir` exists and has at least one entry.
+pub fn has_content(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut it| it.next().is_some())
+}
+
+/// Every file the model tests expect under `base`: the four files of each golden model's directory, plus laion's
+/// `tokenizer.json` when its optional directory exists.
+pub fn expected_model_files(g: &Golden, base: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for name in g.model_names() {
+        let f = vc_core::model::ModelFiles::in_dir(&base.join(g.onnx_dir(&name)));
+        out.extend([f.audio, f.text, f.tokenizer, f.preprocessor]);
+    }
+    let laion = base.join(LAION_TOKENIZER_DIR);
+    if laion.is_dir() {
+        out.push(laion.join("tokenizer.json"));
+    }
+    out
+}
+
+/// Panics, listing every missing file, if the (non-empty) models directory is incomplete: one misnamed file must
+/// fail the run instead of silently skipping every model test.
+pub fn check_models_complete(g: &Golden, base: &Path) {
+    let missing: Vec<String> = expected_model_files(g, base)
+        .into_iter()
+        .filter(|p| !p.is_file())
+        .map(|p| p.display().to_string())
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "models directory {} is incomplete; missing:\n  {}\n(complete it per tools/README.md, or point \
+         VC_MODELS_DIR at an empty directory to skip the model tests)",
+        base.display(),
+        missing.join("\n  ")
+    );
+}
+
+/// `fixtures/tokenizer/tokenizer.json`, after checking its SHA-256 (a CRLF rewrite or an edit would change ids).
+pub fn tokenizer_fixture() -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let path = repo_root()
+        .join("fixtures")
+        .join("tokenizer")
+        .join("tokenizer.json");
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let hex: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(hex, TOKENIZER_FIXTURE_SHA256, "{}", path.display());
+    path
+}
+
 /// Serialises the heavy model tests (each loads two ONNX graphs and spins up its own thread pool).
 pub fn heavy_lock() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
@@ -84,19 +174,17 @@ impl Golden {
             .collect()
     }
 
-    /// Directory of the ONNX files of golden model `name`, if they are present locally.
+    /// Directory of the ONNX files of golden model `name`, or `None` (after [`skip`]) when there are no models.
+    /// Panics if the models directory has content but any expected file is missing ([`check_models_complete`]).
     pub fn model_dir(&self, name: &str) -> Option<PathBuf> {
-        let dir = models_dir().join(self.index["models"][name]["onnx_dir"].as_str().unwrap());
-        let files = vc_core::model::ModelFiles::in_dir(&dir);
-        if files.missing().is_empty() {
-            Some(dir)
-        } else {
-            eprintln!(
-                "SKIP: model {name} not present at {} (set VC_MODELS_DIR; see tools/README.md)",
-                dir.display()
-            );
-            None
-        }
+        let base = models_present()?;
+        check_models_complete(self, &base);
+        Some(base.join(self.onnx_dir(name)))
+    }
+
+    /// The models-directory subfolder of golden model `name`.
+    pub fn onnx_dir(&self, name: &str) -> &str {
+        self.index["models"][name]["onnx_dir"].as_str().unwrap()
     }
 
     /// `[n, 512]` golden embeddings of `model` (`kind`: audio_embeds, audio_embeds_onnx, text_embeds, ...).

@@ -358,6 +358,22 @@ impl Store {
         self.container_by_id(id)
     }
 
+    /// The stored inner zip at `entry_path` inside the on-disk zip `parent`, if any (nothing is created).
+    pub fn find_inner_container(
+        &self,
+        parent: ContainerId,
+        entry_path: &str,
+    ) -> Result<Option<ContainerId>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT id FROM containers WHERE parent_container_id = ?1 AND entry_path = ?2",
+                params![parent, entry_path],
+                |row| row.get(0).map(ContainerId),
+            )
+            .optional()?)
+    }
+
     /// Find or create a container and mark it seen in `seen`. A new container has no completed
     /// stat, so it is scanned; an existing one keeps its stat (compare with
     /// [`Container::is_unchanged`]). Only one level of nesting is allowed.

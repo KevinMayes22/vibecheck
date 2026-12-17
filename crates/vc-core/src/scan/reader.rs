@@ -16,7 +16,7 @@ use super::plan::{
     unix_secs,
 };
 use crate::archive::grouping::{self, FileGroup, Role};
-use crate::archive::{FileZipReader, Spool, ZipEntry, ZipReader, is_zip_path};
+use crate::archive::{ArchiveError, FileZipReader, Spool, ZipEntry, ZipReader, is_zip_path};
 use crate::audio::{self, LoadedSource, extension_of, has_supported_extension, is_junk_path};
 use crate::store::{
     AudioId, ContainerId, ContainerSource, GroupType, Location, LocationId, LocationSource, Store,
@@ -644,13 +644,19 @@ impl<'s, 'a> Reader<'s, 'a> {
         outer_ctx: &ZipCtx<'_>,
     ) -> bool {
         let display = format!("{} > {}", outer_ctx.display, entry.path);
+        let (root, generation) = (self.sh.root, self.sh.generation);
         if let Err(e) = outer.check_inner(entry) {
             let e = ItemError::from_archive(&e);
             self.sh
                 .record_error(Some(outer_ctx.error_container), &display, &e.message);
+            // Keep what an earlier scan stored inside it, like every other error path.
+            let parent = outer_ctx.container;
+            self.db(|s| match s.find_inner_container(parent, &entry.path)? {
+                Some(id) => s.mark_container_seen(id, generation),
+                None => Ok(()),
+            });
             return e.retry;
         }
-        let (root, generation) = (self.sh.root, self.sh.generation);
         let model = self.sh.model_id.clone();
         // An inner zip's "stat" is its (size, CRC32) in the outer central directory (it has no reliable mtime).
         let stat = (
@@ -736,43 +742,25 @@ impl<'s, 'a> Reader<'s, 'a> {
             .iter()
             .filter(|e| e.kind == crate::archive::EntryKind::Audio)
             .collect();
-        // One zip can list the same path twice; a location is unique per path, and playback finds an entry by
-        // path, so keep the entry `find` returns and report the others.
-        let mut by_path: HashMap<&str, usize> = HashMap::new();
-        for e in &audio {
-            *by_path.entry(e.path.as_str()).or_default() += 1;
-        }
-        let mut kept: Vec<&ZipEntry> = Vec::with_capacity(audio.len());
-        let mut dup_done: HashSet<&str> = HashSet::new();
-        for e in &audio {
-            if by_path.get(e.path.as_str()).copied().unwrap_or(0) < 2 {
-                kept.push(e);
-                continue;
-            }
-            if !dup_done.insert(e.path.as_str()) {
-                continue;
-            }
-            match reader.find(&e.path) {
-                Ok(found) => {
-                    if let Some(k) = audio.iter().find(|a| a.index == found.index) {
-                        kept.push(k);
-                    }
-                }
-                Err(err) => {
-                    self.sh.record_error(
-                        Some(ctx.error_container),
-                        &format!("{} > {}", ctx.display, e.path),
-                        &err.to_string(),
-                    );
-                }
-            }
+        let OnePerPath {
+            kept,
+            duplicated,
+            unresolved,
+        } = one_per_path(&audio, |path| reader.find(path));
+        for (path, err) in &unresolved {
             self.sh.record_error(
                 Some(ctx.error_container),
-                &format!("{} > {}", ctx.display, e.path),
+                &format!("{} > {path}", ctx.display),
+                &err.to_string(),
+            );
+        }
+        for path in &duplicated {
+            self.sh.record_error(
+                Some(ctx.error_container),
+                &format!("{} > {path}", ctx.display),
                 "the zip lists this path more than once; only one copy is indexed",
             );
         }
-        kept.sort_by_key(|e| e.index);
         self.sh
             .tracker
             .update(|p| p.files_found += kept.len() as u64);
@@ -785,6 +773,20 @@ impl<'s, 'a> Reader<'s, 'a> {
             .into_iter()
             .filter_map(|l| l.entry_path.clone().map(|p| (p, l)))
             .collect();
+        // A path whose copy could not be picked keeps what an earlier scan stored for it (error paths keep rows).
+        let keep: Vec<LocationId> = unresolved
+            .iter()
+            .filter_map(|(path, _)| existing.get(*path).map(|l| l.id))
+            .collect();
+        if !keep.is_empty() {
+            let generation = self.sh.generation;
+            if self
+                .db(|s| s.mark_locations_seen(&keep, generation))
+                .is_none()
+            {
+                return;
+            }
+        }
         let paths: Vec<&str> = kept.iter().map(|e| e.path.as_str()).collect();
         let max = self.sh.config.audio.max_input_bytes;
         for group in grouping::group_paths(&paths) {
@@ -838,5 +840,104 @@ impl<'s, 'a> Reader<'s, 'a> {
                 &mut fetch,
             );
         }
+    }
+}
+
+/// The audio entries of one zip, one per path.
+struct OnePerPath<'a> {
+    /// The entries to index, in zip order.
+    kept: Vec<&'a ZipEntry>,
+    /// Paths the zip lists more than once (one copy kept, unless the path is also unresolved).
+    duplicated: Vec<&'a str>,
+    /// Duplicated paths whose copy could not be picked: none of them is indexed.
+    unresolved: Vec<(&'a str, ArchiveError)>,
+}
+
+/// One zip can list the same path twice; a location is unique per path, and playback finds an entry by path, so keep
+/// the entry `find` returns.
+fn one_per_path<'a>(
+    audio: &[&'a ZipEntry],
+    mut find: impl FnMut(&str) -> Result<ZipEntry, ArchiveError>,
+) -> OnePerPath<'a> {
+    let mut by_path: HashMap<&str, usize> = HashMap::new();
+    for e in audio {
+        *by_path.entry(e.path.as_str()).or_default() += 1;
+    }
+    let mut out = OnePerPath {
+        kept: Vec::with_capacity(audio.len()),
+        duplicated: Vec::new(),
+        unresolved: Vec::new(),
+    };
+    let mut dup_done: HashSet<&str> = HashSet::new();
+    for e in audio {
+        if by_path.get(e.path.as_str()).copied().unwrap_or(0) < 2 {
+            out.kept.push(e);
+            continue;
+        }
+        if !dup_done.insert(e.path.as_str()) {
+            continue;
+        }
+        match find(&e.path) {
+            Ok(found) => {
+                if let Some(k) = audio.iter().find(|a| a.index == found.index) {
+                    out.kept.push(k);
+                }
+            }
+            Err(err) => out.unresolved.push((e.path.as_str(), err)),
+        }
+        out.duplicated.push(e.path.as_str());
+    }
+    out.kept.sort_by_key(|e| e.index);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive::EntryKind;
+
+    fn entry(index: usize, path: &str) -> ZipEntry {
+        ZipEntry {
+            index,
+            path: path.into(),
+            kind: EntryKind::Audio,
+            size: 1,
+            compressed_size: 1,
+            crc32: 0,
+            compression: "Stored".into(),
+            compression_supported: true,
+            encrypted: false,
+            mtime: None,
+        }
+    }
+
+    #[test]
+    fn one_per_path_keeps_the_copy_find_returns() {
+        let entries = [entry(0, "a.wav"), entry(1, "b.wav"), entry(2, "a.wav")];
+        let audio: Vec<&ZipEntry> = entries.iter().collect();
+        let r = one_per_path(&audio, |path| {
+            assert_eq!(path, "a.wav");
+            Ok(entries[2].clone())
+        });
+        let kept: Vec<usize> = r.kept.iter().map(|e| e.index).collect();
+        assert_eq!(kept, [1, 2]);
+        assert_eq!(r.duplicated, ["a.wav"]);
+        assert!(r.unresolved.is_empty());
+    }
+
+    #[test]
+    fn one_per_path_reports_a_path_find_cannot_resolve_and_keeps_no_copy() {
+        let entries = [entry(0, "a.wav"), entry(1, "b.wav"), entry(2, "a.wav")];
+        let audio: Vec<&ZipEntry> = entries.iter().collect();
+        let r = one_per_path(&audio, |path| {
+            Err(ArchiveError::EntryNotFound {
+                entry: path.to_owned(),
+            })
+        });
+        let kept: Vec<usize> = r.kept.iter().map(|e| e.index).collect();
+        assert_eq!(kept, [1]);
+        assert_eq!(r.duplicated, ["a.wav"]);
+        assert_eq!(r.unresolved.len(), 1);
+        assert_eq!(r.unresolved[0].0, "a.wav");
     }
 }

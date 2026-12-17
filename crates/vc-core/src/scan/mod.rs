@@ -71,7 +71,7 @@ use crate::store::{RootAvailability, RootId, Store};
 use crate::volumes::{RootState, VolumeProvider, root_status, suppress_error_dialogs};
 
 pub use progress::{ScanPhase, ScanProgress};
-pub use queue::{Enqueued, MissingRoot, QueueSnapshot, ScanEvent, ScanQueue};
+pub use queue::{Enqueued, MissingRoot, QueueSnapshot, ResolveMissingError, ScanEvent, ScanQueue};
 
 /// Windows per inference run (fastest on DirectML in VC-04's measurements).
 pub const DEFAULT_BATCH_WINDOWS: usize = 32;

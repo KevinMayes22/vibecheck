@@ -904,15 +904,35 @@ fn queue_runs_one_scan_at_a_time_without_duplicates() {
     queue.shutdown();
 }
 
-#[test]
-fn queue_holds_a_missing_root_for_confirmation_then_removes_it() {
+/// A scanned library whose root folder then vanished, after a queue scan reported it missing: the root awaits the
+/// user's decision.
+struct AwaitingMissing {
+    _tmp: tempfile::TempDir,
+    root_dir: PathBuf,
+    fake: Arc<FakeVolumes>,
+    key: String,
+    root: RootId,
+    db: PathBuf,
+    index: Arc<SharedIndex>,
+    queue: ScanQueue,
+    audio: i64,
+    indexed: usize,
+}
+
+fn awaiting_missing() -> AwaitingMissing {
     let lib = Lib::new();
     mixed(&lib);
     completed(&lib.scan());
     fs::remove_dir_all(&lib.root_dir).unwrap();
     lib.fake.remove_dir(&lib.key, "Music");
     let Lib {
-        ctx, root, _tmp, ..
+        ctx,
+        root,
+        _tmp,
+        root_dir,
+        fake,
+        key,
+        ..
     } = lib;
     let db = ctx.db_path.clone();
     let index = ctx.index.clone().unwrap();
@@ -929,18 +949,136 @@ fn queue_holds_a_missing_root_for_confirmation_then_removes_it() {
     let snap = queue.snapshot();
     assert_eq!(snap.awaiting_confirmation.len(), 1);
     assert_eq!(snap.awaiting_confirmation[0].root_id, root);
-    assert!(
-        Store::open(&db).unwrap().count_audio().unwrap() > 0,
-        "nothing deleted before confirmation"
-    );
+    let audio = Store::open(&db).unwrap().count_audio().unwrap();
+    assert!(audio > 0, "nothing deleted before confirmation");
+    let indexed = index.read().audio_count();
+    AwaitingMissing {
+        _tmp,
+        root_dir,
+        fake,
+        key,
+        root,
+        db,
+        index,
+        queue,
+        audio,
+        indexed,
+    }
+}
 
-    let gc = queue.resolve_missing_root(root, true).unwrap().unwrap();
+impl AwaitingMissing {
+    /// Nothing was deleted and the root still awaits a decision.
+    fn assert_untouched(&self) {
+        let s = Store::open(&self.db).unwrap();
+        assert_eq!(s.count_audio().unwrap(), self.audio);
+        assert!(s.get_root(self.root).unwrap().is_some());
+        assert_eq!(self.index.read().audio_count(), self.indexed);
+        let snap = self.queue.snapshot();
+        assert_eq!(snap.awaiting_confirmation.len(), 1);
+        assert_eq!(snap.awaiting_confirmation[0].root_id, self.root);
+    }
+}
+
+#[test]
+fn queue_holds_a_missing_root_for_confirmation_then_removes_it() {
+    let m = awaiting_missing();
+    let gc = m.queue.resolve_missing_root(m.root, true).unwrap().unwrap();
     assert_eq!(gc.audio_deleted, 11, "7 loose files and 4 zip entries");
-    let s = Store::open(&db).unwrap();
+    let s = Store::open(&m.db).unwrap();
     assert_eq!(s.count_audio().unwrap(), 0);
-    assert!(s.get_root(root).unwrap().is_none());
-    assert_eq!(index.read().audio_count(), 0);
-    assert!(queue.snapshot().awaiting_confirmation.is_empty());
+    assert!(s.get_root(m.root).unwrap().is_none());
+    assert_eq!(m.index.read().audio_count(), 0);
+    assert!(m.queue.snapshot().awaiting_confirmation.is_empty());
+}
+
+#[test]
+fn resolving_a_missing_root_whose_folder_is_back_deletes_nothing() {
+    let m = awaiting_missing();
+    fs::create_dir_all(&m.root_dir).unwrap();
+    m.fake.mkdir(&m.key, "Music");
+    let err = m.queue.resolve_missing_root(m.root, true).unwrap_err();
+    assert!(matches!(err, ResolveMissingError::NotMissing), "{err:?}");
+    m.assert_untouched();
+}
+
+#[test]
+fn resolving_a_missing_root_whose_drive_is_unplugged_deletes_nothing() {
+    let m = awaiting_missing();
+    m.fake.unplug(&m.key);
+    let err = m.queue.resolve_missing_root(m.root, true).unwrap_err();
+    assert!(matches!(err, ResolveMissingError::NotMissing), "{err:?}");
+    m.assert_untouched();
+}
+
+#[test]
+fn resolving_a_root_that_is_not_awaiting_is_refused() {
+    let m = awaiting_missing();
+    for remove in [true, false] {
+        let err = m
+            .queue
+            .resolve_missing_root(RootId(m.root.0 + 1000), remove)
+            .unwrap_err();
+        assert!(matches!(err, ResolveMissingError::NotAwaiting), "{err:?}");
+    }
+    m.assert_untouched();
+    // Keeping it resolves the prompt; a second answer is refused.
+    assert!(
+        m.queue
+            .resolve_missing_root(m.root, false)
+            .unwrap()
+            .is_none()
+    );
+    assert!(m.queue.snapshot().awaiting_confirmation.is_empty());
+    let err = m.queue.resolve_missing_root(m.root, true).unwrap_err();
+    assert!(matches!(err, ResolveMissingError::NotAwaiting), "{err:?}");
+    let s = Store::open(&m.db).unwrap();
+    assert_eq!(s.count_audio().unwrap(), m.audio);
+    assert!(s.get_root(m.root).unwrap().is_some());
+}
+
+#[test]
+fn inner_zip_that_became_unreadable_keeps_what_was_stored_inside_it() {
+    let lib = Lib::new();
+    let inner = zip_bytes(vec![Item::File("In/Deep.wav", sine(1230.0, 1.0))]);
+    lib.zip(
+        "Outer.zip",
+        vec![
+            Item::File("Inner.zip", inner.clone()),
+            Item::File("A.wav", sine(1240.0, 1.0)),
+        ],
+    );
+    completed(&lib.scan());
+    let nested = |s: &Store| {
+        s.list_groups()
+            .unwrap()
+            .iter()
+            .flat_map(|g| g.members.iter().map(|m| m.audio_id).collect::<Vec<_>>())
+            .flat_map(|a| s.locations_for_audio(a).unwrap())
+            .filter(|l| l.kind == LocationKind::Nested)
+            .count()
+    };
+    assert_eq!(nested(&lib.store()), 1);
+    // The inner zip is now encrypted: it fails its check before anything is read from it.
+    lib.zip(
+        "Outer.zip",
+        vec![
+            Item::Encrypted("Inner.zip", inner),
+            Item::File("A.wav", sine(1240.0, 1.0)),
+        ],
+    );
+    lib.bump_mtime("Outer.zip");
+    let r = lib.scan();
+    assert_eq!(pruned(&r), (0, 0, 0));
+    let s = lib.store();
+    assert_eq!(nested(&s), 1, "the stored entry is kept");
+    assert!(
+        s.list_scan_errors(lib.root)
+            .unwrap()
+            .iter()
+            .any(|e| e.location == "Outer.zip > Inner.zip" && e.error.contains("encrypted")),
+        "the failure is reported"
+    );
+    lib.assert_index_fresh();
 }
 
 #[test]

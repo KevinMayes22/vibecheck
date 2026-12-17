@@ -10,7 +10,7 @@ use std::thread::JoinHandle;
 
 use super::{ScanContext, ScanProgress, ScanReport, scan_root};
 use crate::store::{GcReport, RootId, Store, StoreError};
-use crate::volumes::suppress_error_dialogs;
+use crate::volumes::{RootState, VolumeError, root_status, suppress_error_dialogs};
 
 /// A root whose folder vanished from an online volume. Nothing was deleted; ask the user, then call
 /// [`ScanQueue::resolve_missing_root`].
@@ -20,6 +20,26 @@ pub struct MissingRoot {
     pub root_id: RootId,
     /// Where its folder was expected.
     pub path: PathBuf,
+}
+
+/// Why [`ScanQueue::resolve_missing_root`] refused. Nothing was deleted.
+#[derive(Debug, thiserror::Error)]
+pub enum ResolveMissingError {
+    /// The root is queued or being scanned.
+    #[error("the root is queued or being scanned")]
+    Busy,
+    /// The root is not awaiting a decision (wrong id, already resolved, or queued again since).
+    #[error("the root is not awaiting a decision")]
+    NotAwaiting,
+    /// The root's folder is not missing right now: its drive is offline, or the folder is back. Rescan it instead.
+    #[error("the folder is not missing: its drive is offline or the folder is back")]
+    NotMissing,
+    /// The library or the volume state could not be read.
+    #[error(transparent)]
+    Volume(#[from] VolumeError),
+    /// The removal failed.
+    #[error(transparent)]
+    Store(#[from] StoreError),
 }
 
 /// The queue's state.
@@ -199,33 +219,64 @@ impl ScanQueue {
 
     /// The user decided about a root whose folder vanished: `remove` deletes the root with its locations and
     /// collects the audio no other root holds (the search index is updated); otherwise it is kept as it is. Refused
-    /// while the root is queued or being scanned.
+    /// unless the root is awaiting a decision (see [`QueueSnapshot::awaiting_confirmation`]), and a removal is also
+    /// refused unless the folder is still missing right now (re-checked here: the drive may have been unplugged or the
+    /// folder restored since the scan), so nothing is deleted from a stale prompt.
+    ///
+    /// **Blocking** on a removal: resolves the root's volume (see [`root_status`]).
     pub fn resolve_missing_root(
         &self,
         root: RootId,
         remove: bool,
-    ) -> Result<Option<GcReport>, StoreError> {
-        {
-            let s = self.shared.lock();
-            if s.pending.contains(&root) || s.running.as_ref().is_some_and(|(r, _)| *r == root) {
-                return Err(StoreError::Invalid(
-                    "the root is queued or being scanned".into(),
-                ));
-            }
-        }
+    ) -> Result<Option<GcReport>, ResolveMissingError> {
+        self.check_awaiting(root)?;
         let report = if remove {
             let store = Store::open(&self.shared.ctx.db_path)?;
-            let report = store.remove_root(root)?;
+            let missing = root_status(&store, &*self.shared.ctx.volumes, root)?
+                .is_some_and(|status| matches!(status.state, RootState::Missing { .. }));
+            if !missing {
+                return Err(ResolveMissingError::NotMissing);
+            }
+            // Claim the decision (the state may have changed while the volume was resolved).
+            let claimed = {
+                let mut s = self.shared.lock();
+                Self::check_awaiting_in(&s, root)?;
+                let claimed: Vec<MissingRoot> =
+                    s.awaiting.extract_if(.., |m| m.root_id == root).collect();
+                claimed
+            };
+            let report = match store.remove_root(root) {
+                Ok(report) => report,
+                Err(e) => {
+                    // Still undecided: ask again.
+                    self.shared.lock().awaiting.extend(claimed);
+                    return Err(e.into());
+                }
+            };
             if let Some(index) = &self.shared.ctx.index {
                 let _ = index.commit_gc(&store, &report);
             }
             Some(report)
         } else {
+            self.shared.lock().awaiting.retain(|m| m.root_id != root);
             None
         };
-        self.shared.lock().awaiting.retain(|m| m.root_id != root);
         self.shared.emit_queue();
         Ok(report)
+    }
+
+    fn check_awaiting(&self, root: RootId) -> Result<(), ResolveMissingError> {
+        Self::check_awaiting_in(&self.shared.lock(), root)
+    }
+
+    fn check_awaiting_in(s: &State, root: RootId) -> Result<(), ResolveMissingError> {
+        if s.pending.contains(&root) || s.running.as_ref().is_some_and(|(r, _)| *r == root) {
+            return Err(ResolveMissingError::Busy);
+        }
+        if !s.awaiting.iter().any(|m| m.root_id == root) {
+            return Err(ResolveMissingError::NotAwaiting);
+        }
+        Ok(())
     }
 
     /// Cancels everything and waits for the worker to stop (closing the app mid-scan is safe: groups are committed

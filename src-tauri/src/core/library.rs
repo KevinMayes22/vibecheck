@@ -289,10 +289,14 @@ impl Core {
                 if let Some(index) = write(&self.index).as_mut()
                     && let Err(e) = index.apply_delta(delta)
                 {
-                    // Another update ran in between (VC-13b serialises them); re-read the whole catalog instead.
+                    // Another update ran in between (VC-13b serialises them); re-read the whole catalog instead,
+                    // from a separate connection: the store mutex is never taken while the index write guard is
+                    // held (the order elsewhere is store, then index).
                     tracing::warn!(error = %e, "stale search index delta; reloading the catalog");
-                    let store = lock(&self.store);
-                    if let Err(e) = index.reload_catalog(&store) {
+                    if let Err(e) = self
+                        .side_store()
+                        .and_then(|side| Ok(index.reload_catalog(&side)?))
+                    {
                         tracing::warn!(error = %e, "cannot update the search index");
                     }
                 }

@@ -818,9 +818,120 @@ fn zip_entries_play_from_the_extract_cache_and_reveal_and_extract_work() {
 
     let info = e.core.extract_cache_info().unwrap();
     assert!(info.bytes >= content.len() as u64);
+    // The file being played is pinned: clearing the cache leaves it under the player's `<audio>`...
     let cleared = e.core.extract_cache_clear().unwrap();
-    assert!(cleared.removed >= 1);
+    assert_eq!(cleared.removed, 0);
+    assert_eq!(fs::read(&cached).unwrap(), content);
+    // ...until the player moves on to another track (here a loose file, which needs no cache).
+    let (other, _) = e.loose_track(root, "next.wav", b"RIFFnext", 1);
+    assert_eq!(
+        e.core.prepare_audio("req-next", other).unwrap().source,
+        PreparedSourceDto::Loose
+    );
+    assert!(e.core.extract_cache_clear().unwrap().removed >= 1);
     assert_eq!(e.core.extract_cache_info().unwrap().bytes, 0);
+}
+
+/// An entry "Song/Main.wav" of `pack.zip` in the test library; returns its audio id.
+fn zipped_track(e: &Env, root: i64, content: &[u8]) -> i64 {
+    write_zip(
+        &e.mount.join("Music").join("pack.zip"),
+        &[("Song/Main.wav", content)],
+    );
+    let container = {
+        let store = lock(&e.core.store);
+        let generation = store.begin_generation().unwrap();
+        store
+            .ensure_container(
+                RootId(root),
+                &ContainerSource::OnDisk {
+                    rel_path: "pack.zip".into(),
+                },
+                generation,
+            )
+            .unwrap()
+    };
+    e.record(
+        root,
+        content,
+        LocationSource::Entry {
+            container_id: container.id,
+            entry_path: "Song/Main.wav".into(),
+        },
+        "Main",
+        0,
+    )
+    .0
+}
+
+#[test]
+fn drag_out_hands_the_os_a_backend_resolved_stable_file() {
+    let e = env();
+    let root = e.add_root();
+    let content: &[u8] = b"RIFF-zipped-audio";
+    let zipped = zipped_track(&e, root, content);
+    let (loose, _) = e.loose_track(root, "a.wav", b"RIFFaaaa", 1);
+
+    // Nothing is draggable until it was prepared, and only the prepared audio is.
+    assert!(matches!(
+        e.core.start_drag_out(zipped),
+        Err(AppError::InvalidArgument { .. })
+    ));
+    e.core.drag_out_prepare("d1", loose).unwrap();
+    assert!(matches!(
+        e.core.start_drag_out(zipped),
+        Err(AppError::InvalidArgument { .. })
+    ));
+    e.core.start_drag_out(loose).unwrap();
+    assert_eq!(
+        e.host.dragged.lock().unwrap().clone(),
+        vec![e.mount.join("Music").join("a.wav")],
+        "a loose file is dragged in place, never copied"
+    );
+
+    // A zip entry is dragged from a copy outside the extract cache, which survives the cache being emptied.
+    e.core.drag_out_prepare("d2", zipped).unwrap();
+    e.core.start_drag_out(zipped).unwrap();
+    let dragged = e.host.dragged.lock().unwrap().last().cloned().unwrap();
+    let paths = AppPaths::under(e.tmp.path());
+    assert!(dragged.starts_with(paths.dragout()));
+    assert!(!dragged.starts_with(paths.extracted()));
+    e.core.extract_cache_clear().unwrap();
+    assert_eq!(fs::read(&dragged).unwrap(), content);
+    // Dragging it again reuses the copy.
+    e.core.drag_out_prepare("d3", zipped).unwrap();
+    e.core.start_drag_out(zipped).unwrap();
+    assert_eq!(e.host.dragged.lock().unwrap().last(), Some(&dragged));
+    assert_eq!(fs::read_dir(dragged.parent().unwrap()).unwrap().count(), 1);
+}
+
+#[test]
+fn extract_to_refuses_the_apps_own_data_folders() {
+    let e = env();
+    let root = e.add_root();
+    let (audio, _) = e.loose_track(root, "a.wav", b"RIFFaaaa", 0);
+    let paths = AppPaths::under(e.tmp.path());
+    for dest in [
+        paths.extracted(),
+        paths.local.join("anything"),
+        paths.dragout(),
+        paths.roaming.clone(),
+    ] {
+        assert!(
+            matches!(
+                e.core.extract_audio_to("r", audio, &path_string(&dest)),
+                Err(AppError::InvalidArgument { .. })
+            ),
+            "{} must be refused",
+            dest.display()
+        );
+    }
+    assert_eq!(
+        fs::read_dir(paths.extracted().join("audio"))
+            .unwrap()
+            .count(),
+        0
+    );
 }
 
 #[test]

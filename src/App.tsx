@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { Toaster } from "./components/Toaster";
+import { connectPlayer } from "./player-store";
 import { useAppStore } from "./store";
 import { Settings } from "./screens/Settings";
 import { Setup } from "./screens/Setup";
@@ -16,6 +17,9 @@ export function App() {
       void done.then((unlisten) => unlisten());
     };
   }, [connect]);
+
+  // Row intents, "Preparing pack…" progress and the player's keys live as long as the app does.
+  useEffect(() => connectPlayer(), []);
 
   return (
     <>

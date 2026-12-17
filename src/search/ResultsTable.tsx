@@ -6,7 +6,6 @@ import {
   ChevronDown,
   ChevronUp,
   FolderOpen,
-  GripVertical,
   Pause,
   Play,
   ScanSearch,
@@ -16,6 +15,7 @@ import {
 } from "lucide-react";
 import type { ResultRowDto, RowMemberDto, TrackKindDto } from "../bindings";
 import { formatClock } from "../format";
+import { DragGrip } from "../components/DragGrip";
 import { useSearchStore } from "../search-store";
 import { CAPTION } from "../ui";
 
@@ -226,7 +226,7 @@ function ResultRow({ row, index, total }: { row: ResultRowDto; index: number; to
           <div
             className={`absolute right-0 top-1/2 -translate-y-1/2 items-center gap-1 pl-2 ${active ? "flex" : "hidden group-focus-within:flex group-hover:flex"} ${playing ? "bg-oxide-850" : "bg-oxide-900"}`}
           >
-            <RowActions row={row} offline={offline} onMore={() => moreLikeThis(row)} onStar={() => toggleStar(row)} onReveal={() => reveal(row, row.audio_id)} />
+            <RowActions row={row} title={title} offline={offline} onMore={() => moreLikeThis(row)} onStar={() => toggleStar(row)} onReveal={() => reveal(row, row.audio_id)} />
           </div>
         </div>
 
@@ -266,7 +266,7 @@ function ResultRow({ row, index, total }: { row: ResultRowDto; index: number; to
   );
 }
 
-function RowActions({ row, offline, onMore, onStar, onReveal }: { row: ResultRowDto; offline: boolean; onMore: () => void; onStar: () => void; onReveal: () => void }) {
+function RowActions({ row, title, offline, onMore, onStar, onReveal }: { row: ResultRowDto; title: string; offline: boolean; onMore: () => void; onStar: () => void; onReveal: () => void }) {
   const stop = (fn: () => void) => (e: { stopPropagation: () => void }) => {
     e.stopPropagation();
     fn();
@@ -282,13 +282,14 @@ function RowActions({ row, offline, onMore, onStar, onReveal }: { row: ResultRow
       <button type="button" aria-label={`Reveal ${row.name} in Explorer`} title="Reveal in Explorer" disabled={offline} onClick={stop(onReveal)} className={ICON_BUTTON}>
         <FolderOpen aria-hidden size={16} strokeWidth={1.75} />
       </button>
+      <DragGrip audioId={row.audio_id} label={title} disabled={offline} />
     </>
   );
 }
 
 function MemberRow({ row, member, last }: { row: ResultRowDto; member: RowMemberDto; last: boolean }) {
   const playing = useSearchStore((s) => s.playing?.audioId === member.audio_id);
-  const { play, reveal, drag } = useSearchStore.getState();
+  const { play, reveal } = useSearchStore.getState();
   const offline = !member.online;
   const name = `${row.name} ${member.label}`;
   return (
@@ -313,22 +314,7 @@ function MemberRow({ row, member, last }: { row: ResultRowDto; member: RowMember
         <button type="button" aria-label={`Reveal ${name} in Explorer`} title="Reveal in Explorer" disabled={offline} onClick={() => reveal(row, member.audio_id)} className={ICON_BUTTON}>
           <FolderOpen aria-hidden size={16} strokeWidth={1.75} />
         </button>
-        <span
-          role="button"
-          tabIndex={offline ? -1 : 0}
-          aria-disabled={offline}
-          aria-label={`Drag ${name}`}
-          draggable={!offline}
-          onDragStart={(e) => {
-            // The native file drag is started by the player (VC-18); here it is only an intent.
-            e.preventDefault();
-            if (!offline) drag(row, member.audio_id);
-          }}
-          className="flex h-6 cursor-grab items-center gap-0.5 rounded-xs border border-dashed border-bone-700 px-1 text-meta text-bone-300 hover:border-bone-500 hover:text-bone-100 aria-disabled:cursor-not-allowed aria-disabled:text-bone-700"
-        >
-          <GripVertical aria-hidden size={12} strokeWidth={1.75} />
-          <span className="hidden lg:inline">Drag</span>
-        </span>
+        <DragGrip audioId={member.audio_id} label={name} disabled={offline} text="Drag" />
       </span>
     </div>
   );

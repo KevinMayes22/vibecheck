@@ -289,6 +289,23 @@ pub async fn prepare_audio(
     blocking(&core, move |c| c.prepare_audio(&request_id, audio_id)).await
 }
 
+/// Gets the track ready for a native drag (a stable copy for a zip entry). Call it when the pointer goes down on a
+/// drag handle; `start_drag_out` then starts the drag.
+#[tauri::command]
+pub async fn drag_out_prepare(
+    core: CoreState<'_>,
+    request_id: String,
+    audio_id: i64,
+) -> Result<(), AppError> {
+    blocking(&core, move |c| c.drag_out_prepare(&request_id, audio_id)).await
+}
+
+/// Starts the native file drag of the track `drag_out_prepare` made ready. Returns when the drag ends.
+#[tauri::command]
+pub async fn start_drag_out(core: CoreState<'_>, audio_id: i64) -> Result<(), AppError> {
+    blocking(&core, move |c| c.start_drag_out(audio_id)).await
+}
+
 /// Opens Explorer with the track selected.
 #[tauri::command]
 pub async fn reveal_audio(

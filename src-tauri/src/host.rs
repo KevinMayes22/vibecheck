@@ -21,7 +21,12 @@ pub trait Host: Send + Sync + 'static {
     fn open_folder(&self, dir: &Path) -> Result<(), String>;
     /// Opens a web page in the default browser (only ever a manifest's model page).
     fn open_url(&self, url: &str) -> Result<(), String>;
+    /// Starts a native file drag of `path` out of the main window (returns when the drag ends).
+    fn start_drag(&self, path: &Path) -> Result<(), String>;
 }
+
+/// The picture under the cursor while dragging (the app icon).
+const DRAG_ICON: &[u8] = include_bytes!("../icons/32x32.png");
 
 /// [`Host`] on a running Tauri app.
 pub struct TauriHost<R: Runtime> {
@@ -87,6 +92,30 @@ impl<R: Runtime> Host for TauriHost<R> {
             .open_url(url, None::<&str>)
             .map_err(|e| e.to_string())
     }
+
+    fn start_drag(&self, path: &Path) -> Result<(), String> {
+        let window = self
+            .app
+            .get_webview_window("main")
+            .ok_or_else(|| "the window is gone".to_owned())?;
+        let files = vec![path.to_path_buf()];
+        let (tx, rx) = std::sync::mpsc::channel();
+        // The drag loop belongs to the window's thread; this one waits for it to finish.
+        self.app
+            .run_on_main_thread(move || {
+                let result = drag::start_drag(
+                    &window,
+                    drag::DragItem::Files(files),
+                    drag::Image::Raw(DRAG_ICON.to_vec()),
+                    |_, _| {},
+                    drag::Options::default(),
+                )
+                .map_err(|e| e.to_string());
+                let _ = tx.send(result);
+            })
+            .map_err(|e| e.to_string())?;
+        rx.recv().map_err(|e| e.to_string())?
+    }
 }
 
 #[cfg(test)]
@@ -104,6 +133,7 @@ pub(crate) mod testing {
         pub revealed: Mutex<Vec<PathBuf>>,
         pub opened: Mutex<Vec<PathBuf>>,
         pub urls: Mutex<Vec<String>>,
+        pub dragged: Mutex<Vec<PathBuf>>,
     }
 
     impl TestHost {
@@ -142,6 +172,13 @@ pub(crate) mod testing {
         fn open_url(&self, url: &str) -> Result<(), String> {
             if let Ok(mut u) = self.urls.lock() {
                 u.push(url.to_string());
+            }
+            Ok(())
+        }
+
+        fn start_drag(&self, path: &Path) -> Result<(), String> {
+            if let Ok(mut d) = self.dragged.lock() {
+                d.push(path.to_path_buf());
             }
             Ok(())
         }
